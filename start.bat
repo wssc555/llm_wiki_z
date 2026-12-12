@@ -1,7 +1,8 @@
 @echo off
 rem LLM Wiki headless service: serves the WebUI on http://127.0.0.1:19828 and
-rem opens the default browser. The console stays minimized but visible so bind
-rem errors and port conflicts are readable.
+rem opens the default browser. Runs in the foreground in this console so
+rem Ctrl+C stops the service cleanly; bind errors and port conflicts stay visible.
+rem On startup failure the window pauses so the error can be read.
 rem
 rem Builds the WebUI first so a fresh checkout works on first launch. Set
 rem LLM_WIKI_SKIP_BUILD=1 to reuse an existing dist\ build. Set
@@ -10,38 +11,51 @@ setlocal
 cd /d "%~dp0"
 
 call :build_webui
-if errorlevel 1 exit /b 1
+if errorlevel 1 goto :fail
 
 if "%LLM_WIKI_USE_PREBUILT%"=="1" (
-  if exist "bin\llm-wiki-server.exe" (
-    start "" /min "bin\llm-wiki-server.exe" %*
-    exit /b 0
-  )
-  if exist "target\release\llm-wiki-server.exe" (
-    start "" /min "target\release\llm-wiki-server.exe" %*
-    exit /b 0
-  )
+  if exist "bin\llm-wiki-server.exe" goto :run_prebuilt_bin
+  if exist "target\release\llm-wiki-server.exe" goto :run_prebuilt_target
 )
 
 where uv >nul 2>nul
-if %ERRORLEVEL%==0 (
-  start "" /min cmd /c "uv run --no-dev python -m llm_wiki_server %*"
-  exit /b 0
-)
+if not errorlevel 1 goto :run_uv
 
-if exist "bin\llm-wiki-server.exe" (
-  start "" /min "bin\llm-wiki-server.exe" %*
-  exit /b 0
-)
-if exist "target\release\llm-wiki-server.exe" (
-  start "" /min "target\release\llm-wiki-server.exe" %*
-  exit /b 0
-)
+if exist "bin\llm-wiki-server.exe" goto :run_prebuilt_bin
+if exist "target\release\llm-wiki-server.exe" goto :run_prebuilt_target
 
 echo Neither uv nor llm-wiki-server.exe was found.
-echo Install uv ^(https://docs.astral.sh/uv/^) and run:  uv sync
-pause
-exit /b 1
+goto :fail
+
+rem Keep the server in the foreground: Ctrl+C must reach uv/python/exe.
+:run_uv
+uv run --no-dev python -m llm_wiki_server %*
+goto :check_exit
+
+:run_prebuilt_bin
+"bin\llm-wiki-server.exe" %*
+goto :check_exit
+
+:run_prebuilt_target
+"target\release\llm-wiki-server.exe" %*
+goto :check_exit
+
+:check_exit
+if not errorlevel 1 exit /b 0
+set "LLM_WIKI_EXIT_CODE=%ERRORLEVEL%"
+echo.
+echo LLM Wiki exited with error %LLM_WIKI_EXIT_CODE%.
+goto :fail_pause
+
+:fail
+set "LLM_WIKI_EXIT_CODE=1"
+
+:fail_pause
+echo.
+echo Startup failed. See the error above.
+echo Press any key to close this window.
+pause >nul
+exit /b %LLM_WIKI_EXIT_CODE%
 
 :build_webui
 if "%LLM_WIKI_SKIP_BUILD%"=="1" (

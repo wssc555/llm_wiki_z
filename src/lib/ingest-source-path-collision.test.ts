@@ -159,9 +159,25 @@ import {
 } from "./ingest"
 import { streamChat } from "./llm-client"
 import { parseWithMineruResult } from "./mineru"
+import {
+  DEFAULT_PDF_ENGINE_CONFIG,
+  type MineruConfig,
+  type PdfEngineConfig,
+} from "@/stores/wiki-store"
 
 const mockStreamChat = vi.mocked(streamChat)
 const mockParseWithMineru = vi.mocked(parseWithMineruResult)
+
+/** A PDF engine configuration that selects MinerU with the given settings. */
+function mineruEngineConfig(
+  mineru: Partial<MineruConfig>,
+): PdfEngineConfig {
+  return {
+    ...DEFAULT_PDF_ENGINE_CONFIG,
+    activeEngine: "mineru",
+    mineru: { ...DEFAULT_PDF_ENGINE_CONFIG.mineru, ...mineru },
+  }
+}
 
 describe("autoIngest source summary paths", () => {
   let tmp: { path: string; cleanup: () => Promise<void> } | undefined
@@ -233,6 +249,10 @@ describe("autoIngest source summary paths", () => {
         backend: "cloud",
         token: "",
         modelVersion: "vlm",
+      },
+      pdfEngineConfig: {
+        ...DEFAULT_PDF_ENGINE_CONFIG,
+        activeEngine: "pdfium",
       },
     })
   })
@@ -998,6 +1018,10 @@ describe("autoIngest source summary paths", () => {
         token: "mineru-token",
         modelVersion: "vlm",
       },
+      pdfEngineConfig: mineruEngineConfig({
+        enabled: true,
+        token: "mineru-token",
+      }),
     })
     mockParseWithMineru.mockRejectedValueOnce(new Error("network failure from MinerU"))
     const updateSpy = vi.spyOn(useActivityStore.getState(), "updateItem")
@@ -1020,6 +1044,47 @@ describe("autoIngest source summary paths", () => {
     updateSpy.mockRestore()
   })
 
+  it("falls back to built-in PDF extraction when the engine returns empty markdown", async () => {
+    if (!tmp) throw new Error("missing temp project")
+    sourceMarkers = ["mineru empty output source"]
+    await writeFileRaw(`${tmp.path}/raw/sources/project-a/blank.pdf`, "pdf fallback text\n")
+    useWikiStore.setState({
+      mineruConfig: {
+        enabled: true,
+        token: "mineru-token",
+        modelVersion: "vlm",
+      },
+      pdfEngineConfig: mineruEngineConfig({
+        enabled: true,
+        token: "mineru-token",
+      }),
+    })
+    mockParseWithMineru.mockResolvedValueOnce({ markdown: "   \n  ", savedImages: [] })
+    const updateSpy = vi.spyOn(useActivityStore.getState(), "updateItem")
+
+    const written = await autoIngest(
+      tmp.path,
+      `${tmp.path}/raw/sources/project-a/blank.pdf`,
+      useWikiStore.getState().llmConfig,
+      undefined,
+      "project-a",
+    )
+
+    expect(written.length).toBeGreaterThan(0)
+    expect(mockParseWithMineru).toHaveBeenCalled()
+    expect(
+      updateSpy.mock.calls.some(([, updates]) =>
+        updates.detail?.includes("falling back to built-in PDF extraction"),
+      ),
+    ).toBe(true)
+    // The empty engine output must not be cached — a later ingest of the
+    // same source would otherwise keep reusing it instead of re-parsing.
+    await expect(
+      fs.access(`${tmp.path}/raw/sources/project-a/.cache/blank.pdf.mineru.txt`),
+    ).rejects.toThrow()
+    updateSpy.mockRestore()
+  })
+
   it("uses a configured local MinerU backend without a cloud token", async () => {
     if (!tmp) throw new Error("missing temp project")
     sourceMarkers = ["local mineru source"]
@@ -1031,6 +1096,11 @@ describe("autoIngest source summary paths", () => {
         token: "",
         modelVersion: "vlm",
       },
+      pdfEngineConfig: mineruEngineConfig({
+        enabled: true,
+        backend: "local",
+        token: "",
+      }),
     })
     mockParseWithMineru.mockResolvedValueOnce({
       markdown: "local MinerU markdown",
@@ -1057,6 +1127,10 @@ describe("autoIngest source summary paths", () => {
         token: "mineru-token",
         modelVersion: "vlm",
       },
+      pdfEngineConfig: mineruEngineConfig({
+        enabled: true,
+        token: "mineru-token",
+      }),
     })
     const controller = new AbortController()
     controller.abort()

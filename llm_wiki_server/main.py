@@ -16,7 +16,8 @@ Mirrors ``src-tauri/src/headless.rs`` (+ ``server_bind.rs`` + ``proxy.rs``):
   instead of leaving a browser tab pointing at the old process;
 * the default browser opens once the socket is bound (skipped for a LAN bind
   and for ``--no-browser``);
-* Ctrl+C is a graceful shutdown (uvicorn drains in-flight requests);
+* Ctrl+C is a graceful shutdown: SSE streams close first, then uvicorn drains
+  in-flight requests;
 * on Windows the console is switched to UTF-8 so CJK log lines do not mojibake.
 
 Run with ``uv run llm-wiki-server`` or ``uv run python -m llm_wiki_server``.
@@ -25,6 +26,7 @@ Run with ``uv run llm-wiki-server`` or ``uv run python -m llm_wiki_server``.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import errno
 import logging
@@ -35,7 +37,8 @@ import time
 import webbrowser
 from pathlib import Path
 
-from . import config, proxy as proxy_module
+from . import config
+from . import proxy as proxy_module
 
 BIND_RETRY_DELAY_SECS = 2.0
 MAX_BIND_RETRIES = 3
@@ -208,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
 
     bus = EventBus()
     app = create_app(settings, bus)
+    shutdown_event = asyncio.Event()
+    app.state.shutdown_event = shutdown_event
 
     @app.on_event("startup")
     async def _bind_loop() -> None:
@@ -238,7 +243,20 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
-    server = uvicorn.Server(
+    class _ShutdownAwareServer(uvicorn.Server):
+        """Signal app-level SSE streams before uvicorn starts its drain wait."""
+
+        def __init__(
+            self, config: uvicorn.Config, stop_event: asyncio.Event
+        ) -> None:
+            super().__init__(config)
+            self._stop_event = stop_event
+
+        async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+            self._stop_event.set()
+            await super().shutdown(sockets)
+
+    server = _ShutdownAwareServer(
         uvicorn.Config(
             app,
             host=settings.host,
@@ -247,13 +265,16 @@ def main(argv: list[str] | None = None) -> int:
             access_log=False,
             lifespan="on",
             timeout_graceful_shutdown=5,
-        )
+        ),
+        shutdown_event,
     )
     try:
         server.run(sockets=[sock])
     except KeyboardInterrupt:
         log.info("shutting down")
     finally:
+        shutdown_event.set()
+        bus.close()
         with contextlib.suppress(OSError):
             sock.close()
         clip.stop_clip_server()

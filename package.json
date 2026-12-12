@@ -10,8 +10,8 @@
     "build:webui": "npm --prefix mcp-server ci && npm run mcp:build && npm run build",
     "preview": "vite preview",
     "test": "npm run test:mocks && npm run test:llm",
-    "test:mocks": "vitest run --exclude='**/*.real-llm.test.ts' --exclude='**/mcp-server/**'",
-    "test:llm": "vitest run real-llm --no-file-parallelism --reporter=verbose",
+    "test:mocks": "node scripts/run-vitest.mjs run --exclude='**/*.real-llm.test.ts' --exclude='**/mcp-server/**'",
+    "test:llm": "node scripts/run-vitest.mjs run real-llm --no-file-parallelism --reporter=verbose",
     "mcp:build": "npm --prefix mcp-server run build",
     "mcp:test": "npm --prefix mcp-server test"
   },

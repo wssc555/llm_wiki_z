@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { ChevronDown, ChevronRight } from "lucide-react"
+import { ChevronDown, ChevronRight, Globe } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -11,6 +11,8 @@ import {
   type SearchProvider,
   type SearchProviderOverride,
 } from "@/stores/wiki-store"
+import { providerIconMaskStyle } from "../provider-icons"
+import { SEARCH_PROVIDER_ICONS } from "../search-provider-icons"
 import { normalizeAnyTxtConfig } from "@/lib/anytxt-search"
 import {
   SEARXNG_CATEGORY_OPTIONS,
@@ -322,6 +324,15 @@ export function WebSearchSection() {
                   className="min-w-0 flex-1 text-left"
                 >
                   <div className="flex items-center gap-2">
+                    {SEARCH_PROVIDER_ICONS[provider.id] ? (
+                      <span
+                        aria-hidden="true"
+                        className="h-4 w-4 shrink-0 bg-current opacity-70"
+                        style={providerIconMaskStyle(SEARCH_PROVIDER_ICONS[provider.id])}
+                      />
+                    ) : (
+                      <Globe aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    )}
                     <span className="truncate text-sm font-medium">{provider.label}</span>
                     {hasConfig && !isActive && (
                       <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">

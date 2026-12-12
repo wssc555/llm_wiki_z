@@ -10,9 +10,9 @@ import {
   listDirectory,
 } from "@/commands/fs"
 import { streamChat } from "@/lib/llm-client"
-import type { LlmConfig, ReasoningConfig } from "@/stores/wiki-store"
+import type { LlmConfig, PdfEngineId, ReasoningConfig } from "@/stores/wiki-store"
 import { useWikiStore } from "@/stores/wiki-store"
-import { parseWithMineruResult } from "@/lib/mineru"
+import { parsePdfWithEngine } from "@/lib/pdf-engines"
 import { useChatStore } from "@/stores/chat-store"
 import { useActivityStore } from "@/stores/activity-store"
 import { useReviewStore, type ReviewItem } from "@/stores/review-store"
@@ -212,14 +212,21 @@ async function sha256OfBase64(b64: string): Promise<string> {
     .join("")
 }
 
-async function savedImagesFromMineruMarkdown(
+/**
+ * Collect the images an engine wrote into the wiki from its Markdown.
+ *
+ * The media folder is scoped by engine (`media/<slug>/<engine>/…`), so the
+ * references are looked up per engine.
+ */
+async function savedImagesFromEngineMarkdown(
   projectPath: string,
   sourceSummarySlug: string,
   markdown: string,
+  engine: string,
 ): Promise<SavedImage[]> {
   const pp = normalizePath(projectPath)
-  const prefix = `media/${sourceSummarySlug}/mineru/`
-  const encodedPrefix = `media/${encodeMarkdownPathSegment(sourceSummarySlug)}/mineru/`
+  const prefix = `media/${sourceSummarySlug}/${engine}/`
+  const encodedPrefix = `media/${encodeMarkdownPathSegment(sourceSummarySlug)}/${engine}/`
   const refs: string[] = []
   const seen = new Set<string>()
 
@@ -238,7 +245,7 @@ async function savedImagesFromMineruMarkdown(
     const normalized = normalizePath(decoded.replace(/^\.\//, ""))
     if (!normalized.startsWith(prefix) && !normalized.startsWith(encodedPrefix)) continue
     const relPath = normalized.startsWith(encodedPrefix)
-      ? `media/${sourceSummarySlug}/mineru/${normalized.slice(encodedPrefix.length)}`
+      ? `media/${sourceSummarySlug}/${engine}/${normalized.slice(encodedPrefix.length)}`
       : normalized
     if (seen.has(relPath)) continue
     seen.add(relPath)
@@ -262,7 +269,7 @@ async function savedImagesFromMineruMarkdown(
       })
     } catch (err) {
       console.warn(
-        `[ingest:mineru] failed to read cached MinerU image "${relPath}":`,
+        `[ingest:pdf-engine] failed to read cached ${engine} image "${relPath}":`,
         err instanceof Error ? err.message : err,
       )
     }
@@ -292,9 +299,22 @@ function encodeMarkdownPathSegment(segment: string): string {
 }
 
 export function hasMineruImageRefs(content: string, sourceSummarySlug: string): boolean {
+  return hasEngineImageRefs(content, sourceSummarySlug, "mineru")
+}
+
+/**
+ * Does the Markdown reference images written by ``engine``?
+ *
+ * The media folder is scoped per engine, so the check is too.
+ */
+export function hasEngineImageRefs(
+  content: string,
+  sourceSummarySlug: string,
+  engine: string,
+): boolean {
   return (
-    content.includes(`media/${sourceSummarySlug}/mineru/`) ||
-    content.includes(`media/${encodeMarkdownPathSegment(sourceSummarySlug)}/mineru/`)
+    content.includes(`media/${sourceSummarySlug}/${engine}/`) ||
+    content.includes(`media/${encodeMarkdownPathSegment(sourceSummarySlug)}/${engine}/`)
   )
 }
 
@@ -733,51 +753,77 @@ async function autoIngestImpl(
     filesWritten: [],
   })
 
-  // ── MinerU preprocessing for PDF files ──
+  // ── PDF preprocessing with the configured engine ──
+  //
+  // `pdfium` (the default) keeps the original path: the source text is read
+  // through the normal file-read command, which extracts it with pdfium. Every
+  // other engine runs here instead and caches its Markdown next to the source.
   const lowerExt = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : ""
   const isPdf = lowerExt === "pdf"
-  const mineruCfg = useWikiStore.getState().mineruConfig
-  let mineruSucceeded = false
-  let mineruSavedImages: SavedImage[] = []
-  const mineruConfigured = mineruCfg.backend === "local" || Boolean(mineruCfg.token)
-  if (isPdf && mineruCfg.enabled && mineruConfigured) {
+  const engineCfg = useWikiStore.getState().pdfEngineConfig
+  const activeEngine = engineCfg.activeEngine
+  let engineSucceeded = false
+  let engineSavedImages: SavedImage[] = []
+  const engineConfigured =
+    activeEngine === "mineru"
+      ? engineCfg.mineru.backend === "local" || Boolean(engineCfg.mineru.token)
+      : activeEngine !== "pdfium"
+  if (isPdf && activeEngine !== "pdfium" && engineConfigured) {
     try {
       const cacheDir = sp.substring(0, sp.lastIndexOf("/"))
-      const cachePath = `${cacheDir}/.cache/${fileName}.txt`
-      activity.updateItem(activityId, { detail: "MinerU: parsing PDF..." })
-      console.log(`[ingest:mineru] submitting "${fileName}" to MinerU API`)
-      const mineruResult = await parseWithMineruResult(mineruCfg, sp, undefined, (msg) => {
-        activity.updateItem(activityId, { detail: `MinerU: ${msg}` })
-      }, signal, {
-        projectPath: pp,
-        sourceSummarySlug,
-      })
-      await createDirectory(`${cacheDir}/.cache`)
-      await writeFile(cachePath, mineruResult.markdown)
-      mineruSavedImages = mineruResult.savedImages
-      if (mineruSavedImages.length > 0) {
-        const extractionKey = await imageExtractionKey(pp, sp, sourceSummarySlug)
-        rememberImageExtractionByKey(extractionKey, Promise.resolve(mineruSavedImages))
+      // The cache file is scoped by engine: switching engines must never
+      // reuse another engine's parse.
+      const cachePath = `${cacheDir}/.cache/${fileName}.${activeEngine}.txt`
+      activity.updateItem(activityId, { detail: `${activeEngine}: parsing PDF...` })
+      console.log(`[ingest:pdf-engine] parsing "${fileName}" with ${activeEngine}`)
+      const engineResult = await parsePdfWithEngine(
+        engineCfg,
+        sp,
+        {
+          projectPath: pp,
+          sourceSummarySlug,
+          projectId: useWikiStore.getState().project?.id,
+        },
+        (msg) => {
+          activity.updateItem(activityId, { detail: `${activeEngine}: ${msg}` })
+        },
+        signal,
+      )
+      if (!engineResult.markdown.trim()) {
+        // A successful-but-empty parse is indistinguishable from a broken
+        // engine (misconfigured endpoint, stale models). Treat it as a
+        // failure so the built-in pdfium extraction takes over, instead of
+        // caching an empty result that every later ingest would reuse.
+        throw new Error("returned empty output")
       }
-      mineruSucceeded = true
+      await createDirectory(`${cacheDir}/.cache`)
+      await writeFile(cachePath, engineResult.markdown)
+      engineSavedImages = engineResult.savedImages
+      if (engineSavedImages.length > 0) {
+        const extractionKey = await imageExtractionKey(pp, sp, sourceSummarySlug)
+        rememberImageExtractionByKey(extractionKey, Promise.resolve(engineSavedImages))
+      }
+      engineSucceeded = true
       console.log(
-        `[ingest:mineru] cached MinerU output for "${fileName}" (${mineruResult.markdown.length} chars, images=${mineruSavedImages.length})`,
+        `[ingest:pdf-engine] cached ${activeEngine} output for "${fileName}" (${engineResult.markdown.length} chars, images=${engineSavedImages.length})`,
       )
     } catch (err) {
       throwIfIngestAborted(signal, activityId)
       const msg = trimInlineStatus(err instanceof Error ? err.message : String(err))
-      console.warn(`[ingest:mineru] MinerU parsing failed, falling back to pdfium: ${msg}`)
+      console.warn(
+        `[ingest:pdf-engine] ${activeEngine} parsing failed, falling back to pdfium: ${msg}`,
+      )
       activity.updateItem(activityId, {
-        detail: `MinerU failed, falling back to built-in PDF extraction: ${msg}`,
+        detail: `${activeEngine} failed, falling back to built-in PDF extraction: ${msg}`,
       })
     }
-    if (mineruSucceeded && !signal?.aborted) {
+    if (engineSucceeded && !signal?.aborted) {
       activity.updateItem(activityId, { detail: "Reading source..." })
     }
   }
 
   const [sourceContent, schema, purpose, index, overview] = await Promise.all([
-    tryReadSourceTextFile(sp),
+    tryReadSourceTextFile(sp, engineSucceeded ? activeEngine : undefined),
     tryReadFile(`${pp}/schema.md`),
     tryReadFile(`${pp}/purpose.md`),
     tryReadFile(`${pp}/wiki/index.md`),
@@ -795,11 +841,22 @@ async function autoIngestImpl(
       )
     }
   }
-  if (isPdf && mineruSavedImages.length === 0 && hasMineruImageRefs(sourceContent, sourceSummarySlug)) {
-    mineruSavedImages = await savedImagesFromMineruMarkdown(pp, sourceSummarySlug, sourceContent)
-    if (mineruSavedImages.length > 0) {
+  // The engine that produced the Markdown currently in hand — `null` when
+  // the built-in extraction was used, in which case there are no engine
+  // image references to honour.
+  const contentEngine = engineSucceeded ? activeEngine : null
+  const hasEngineRefs = (content: string): boolean =>
+    contentEngine !== null && hasEngineImageRefs(content, sourceSummarySlug, contentEngine)
+  if (isPdf && engineSavedImages.length === 0 && hasEngineRefs(sourceContent) && contentEngine) {
+    engineSavedImages = await savedImagesFromEngineMarkdown(
+      pp,
+      sourceSummarySlug,
+      sourceContent,
+      contentEngine,
+    )
+    if (engineSavedImages.length > 0) {
       const extractionKey = await imageExtractionKey(pp, sp, sourceSummarySlug)
-      rememberImageExtractionByKey(extractionKey, Promise.resolve(mineruSavedImages))
+      rememberImageExtractionByKey(extractionKey, Promise.resolve(engineSavedImages))
     }
   }
 
@@ -813,16 +870,18 @@ async function autoIngestImpl(
   // re-running them costs only the extraction time and converges the
   // source-summary page on the current pipeline's contract regardless
   // of when the file was first ingested.
-  const cachedFiles = await checkIngestCache(pp, sourceIdentity, sourceContent)
+  // The engine id is part of the cache key: switching engines must force a
+  // re-parse of every already-ingested PDF.
+  const cachedFiles = await checkIngestCache(pp, sourceIdentity, sourceContent, activeEngine)
   console.log(`[ingest:diag] cache check for "${sourceIdentity}":`, cachedFiles === null ? "MISS (full pipeline)" : `HIT (${cachedFiles.length} cached files)`)
   if (cachedFiles !== null) {
     return runCommit(async () => {
       throwIfIngestAborted(signal, activityId)
       try {
       console.log(`[ingest:diag] cache-hit branch: starting image extraction for ${sp}`)
-      const skipNativePdfImageExtraction = isPdf && hasMineruImageRefs(sourceContent, sourceSummarySlug)
+      const skipNativePdfImageExtraction = isPdf && hasEngineRefs(sourceContent)
       let savedImages = skipNativePdfImageExtraction
-        ? mineruSavedImages
+        ? engineSavedImages
         : await extractAndSaveSourceImages(pp, sp, sourceSummarySlug)
       const markdownImages = await extractAndSaveMarkdownImages(pp, sp, sourceContent, sourceSummarySlug)
       savedImages = [...savedImages, ...markdownImages]
@@ -926,11 +985,9 @@ async function autoIngestImpl(
   // and returns [] on any error.
   activity.updateItem(activityId, { detail: "Extracting embedded images..." })
   console.log(`[ingest:diag] full-pipeline branch: starting image extraction for ${sp}`)
-  const skipNativePdfImageExtraction = isPdf && (
-    hasMineruImageRefs(sourceContent, sourceSummarySlug)
-  )
+  const skipNativePdfImageExtraction = isPdf && hasEngineRefs(sourceContent)
   let savedImages = skipNativePdfImageExtraction
-    ? mineruSavedImages
+    ? engineSavedImages
     : await extractAndSaveSourceImages(pp, sp, sourceSummarySlug)
   const markdownImages = await extractAndSaveMarkdownImages(pp, sp, sourceContent, sourceSummarySlug)
   savedImages = [...savedImages, ...markdownImages]
@@ -1545,7 +1602,7 @@ async function autoIngestImpl(
     hardFailures.length === 0 &&
     unrecoveredTruncatedPaths.length === 0
   ) {
-    await saveIngestCache(pp, sourceIdentity, sourceContent, writtenPaths)
+    await saveIngestCache(pp, sourceIdentity, sourceContent, writtenPaths, activeEngine)
     await clearGenerationCheckpoint(generationProgressPath)
     if (longSourceCheckpointPath) {
       await clearLongSourceCheckpoint(longSourceCheckpointPath)
@@ -2829,12 +2886,17 @@ async function tryReadFile(path: string): Promise<string> {
   }
 }
 
-async function tryReadSourceTextFile(path: string): Promise<string> {
+async function tryReadSourceTextFile(path: string, engine?: string): Promise<string> {
   try {
-    return await readFile(path, { extractImages: false })
+    return await readFile(path, { extractImages: false, engine })
   } catch {
     return ""
   }
+}
+
+/** The PDF engine that is currently selected in the settings. */
+function activePdfEngineId(): PdfEngineId {
+  return useWikiStore.getState().pdfEngineConfig.activeEngine
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -3659,7 +3721,7 @@ export async function startIngest(
   })
 
   const [sourceContent, schema, purpose, index] = await Promise.all([
-    tryReadSourceTextFile(sp),
+    tryReadSourceTextFile(sp, activePdfEngineId() === "pdfium" ? undefined : activePdfEngineId()),
     tryReadFile(`${pp}/wiki/schema.md`),
     tryReadFile(`${pp}/wiki/purpose.md`),
     tryReadFile(`${pp}/wiki/index.md`),

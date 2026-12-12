@@ -46,7 +46,7 @@ import { InterfaceSection } from "./sections/interface-section"
 import { NetworkSection } from "./sections/network-section"
 import { ScheduledImportSection } from "./sections/scheduled-import-section"
 import { SourceWatchSection } from "./sections/source-watch-section"
-import { MineruSection } from "./sections/mineru-section"
+import { PdfEngineSection } from "./sections/pdf-engine-section"
 import { ApiServerSection } from "./sections/api-server-section"
 import { GeneralSection } from "./sections/general-section"
 import { ChangelogSection } from "./sections/changelog-section"
@@ -62,7 +62,7 @@ type CategoryId =
   | "network"
   | "source-watch"
   | "scheduled-import"
-  | "mineru"
+  | "pdfEngine"
   | "api-server"
   | "output"
   | "interface"
@@ -88,7 +88,7 @@ const CATEGORIES: Category[] = [
   { id: "network", labelKey: "settings.categories.network", icon: Network },
   { id: "source-watch", labelKey: "settings.categories.sourceWatch", icon: FolderSync },
   { id: "scheduled-import", labelKey: "settings.categories.scheduledImport", icon: Clock },
-  { id: "mineru", labelKey: "settings.categories.mineru", icon: FileText },
+  { id: "pdfEngine", labelKey: "settings.categories.pdfEngine", icon: FileText },
   { id: "api-server", labelKey: "settings.categories.apiServer", icon: Server },
   { id: "output", labelKey: "settings.categories.output", icon: Languages },
   { id: "interface", labelKey: "settings.categories.interface", icon: Palette },
@@ -107,6 +107,7 @@ function initialDraft(
   sourceWatch: ReturnType<typeof useWikiStore.getState>["sourceWatchConfig"],
   sourceWatchAllProjects: boolean,
   mineru: ReturnType<typeof useWikiStore.getState>["mineruConfig"],
+  pdfEngine: ReturnType<typeof useWikiStore.getState>["pdfEngineConfig"],
   apiConfig: ReturnType<typeof useWikiStore.getState>["apiConfig"],
   generalConfig: ReturnType<typeof useWikiStore.getState>["generalConfig"],
   maxHistoryMessages: number,
@@ -171,7 +172,12 @@ function initialDraft(
     scheduledImportInterval: scheduledImport.interval,
     sourceWatchConfig: normalizeSourceWatchConfig(sourceWatch),
     sourceWatchAllProjects,
-    mineruEnabled: mineru.enabled,
+    pdfEngine: pdfEngine.activeEngine,
+    pdfModelSource: pdfEngine.modelSource,
+    pdfDoclingEndpoint: pdfEngine.docling.endpoint || "",
+    pdfMarkerEndpoint: pdfEngine.marker.endpoint || "",
+    pdfPaddleocrLanguage: pdfEngine.paddleocr.language || "ch",
+    pdfPdfmuxQuality: pdfEngine.pdfmux.quality || "standard",
     mineruBackend: mineru.backend || "cloud",
     mineruLocalEndpoint:
       mineru.localEndpoint || "http://127.0.0.1:8000",
@@ -220,6 +226,8 @@ export function SettingsView() {
   const setSourceWatchAllProjects = useWikiStore((s) => s.setSourceWatchAllProjects)
   const mineruConfig = useWikiStore((s) => s.mineruConfig)
   const setMineruConfig = useWikiStore((s) => s.setMineruConfig)
+  const pdfEngineConfig = useWikiStore((s) => s.pdfEngineConfig)
+  const setPdfEngineConfig = useWikiStore((s) => s.setPdfEngineConfig)
   const apiConfig = useWikiStore((s) => s.apiConfig)
   const setApiConfig = useWikiStore((s) => s.setApiConfig)
   const generalConfig = useWikiStore((s) => s.generalConfig)
@@ -251,6 +259,7 @@ export function SettingsView() {
       sourceWatchConfig,
       sourceWatchAllProjects,
       mineruConfig,
+      pdfEngineConfig,
       apiConfig,
       generalConfig,
       maxHistoryMessages,
@@ -319,6 +328,7 @@ export function SettingsView() {
         sourceWatchConfig,
         sourceWatchAllProjects,
         mineruConfig,
+        pdfEngineConfig,
         apiConfig,
         generalConfig,
         maxHistoryMessages,
@@ -338,6 +348,7 @@ export function SettingsView() {
     sourceWatchConfig,
     sourceWatchAllProjects,
     mineruConfig,
+    pdfEngineConfig,
     apiConfig,
     generalConfig,
     maxHistoryMessages,
@@ -372,6 +383,8 @@ export function SettingsView() {
       saveSourceWatchAllProjects,
       saveMineruConfig,
       loadMineruConfig,
+      savePdfEngineConfig,
+      loadPdfEngineConfig,
       saveApiConfig,
       loadApiConfig,
       saveGeneralConfig,
@@ -435,7 +448,9 @@ export function SettingsView() {
       lastScan: scheduledImportConfig.lastScan,
     }
     const newMineruConfig = {
-      enabled: draft.mineruEnabled,
+      // MinerU is only "on" while it is the selected engine — the engine
+      // radio replaced the old enable checkbox.
+      enabled: draft.pdfEngine === "mineru",
       backend: draft.mineruBackend,
       localEndpoint: draft.mineruLocalEndpoint.trim(),
       localToken: draft.mineruLocalToken.trim(),
@@ -449,6 +464,15 @@ export function SettingsView() {
       localServerUrl: draft.mineruLocalServerUrl.trim(),
       token: draft.mineruToken.trim(),
       modelVersion: draft.mineruModelVersion,
+    }
+    const newPdfEngineConfig = {
+      activeEngine: draft.pdfEngine,
+      modelSource: draft.pdfModelSource,
+      mineru: newMineruConfig,
+      docling: { endpoint: draft.pdfDoclingEndpoint.trim() },
+      marker: { endpoint: draft.pdfMarkerEndpoint.trim() },
+      paddleocr: { language: draft.pdfPaddleocrLanguage.trim() || "ch" },
+      pdfmux: { quality: draft.pdfPdfmuxQuality },
     }
     const newApiConfig = {
       enabled: draft.apiEnabled,
@@ -477,6 +501,7 @@ export function SettingsView() {
     setScheduledImportConfig(newScheduledImport)
     setMaxHistoryMessages(draft.maxHistoryMessages)
     setMineruConfig(newMineruConfig)
+    setPdfEngineConfig(newPdfEngineConfig)
     setApiConfig(newApiConfig)
     setGeneralConfig(newGeneralConfig)
 
@@ -527,6 +552,7 @@ export function SettingsView() {
       }
 
       await saveMineruConfig(newMineruConfig)
+      await savePdfEngineConfig(newPdfEngineConfig)
 
       // The Rust side reads `apiConfig.{enabled,token,mcpEnabled,allowLanAccess}` from this
       // same `app-state.json` via a 5s cache, so saved changes propagate within
@@ -590,6 +616,7 @@ export function SettingsView() {
           persistedSourceWatchAllProjects,
           persistedScheduledImport,
           persistedMineru,
+          persistedPdfEngine,
           persistedApi,
           persistedGeneral,
           persistedZoom,
@@ -603,6 +630,7 @@ export function SettingsView() {
           loadSourceWatchAllProjects(),
           project ? loadScheduledImportConfig(project.path) : Promise.resolve(null),
           loadMineruConfig(),
+          loadPdfEngineConfig(),
           loadApiConfig(),
           loadGeneralConfig(),
           loadZoomLevel(),
@@ -619,6 +647,7 @@ export function SettingsView() {
         setScheduledImportConfig(resultValue(persistedScheduledImport, null) ?? scheduledImportConfig)
         setMaxHistoryMessages(maxHistoryMessages)
         setMineruConfig(resultValue(persistedMineru, null) ?? mineruConfig)
+        setPdfEngineConfig(resultValue(persistedPdfEngine, null) ?? pdfEngineConfig)
         setApiConfig(resultValue(persistedApi, null) ?? apiConfig)
         setGeneralConfig(resultValue(persistedGeneral, generalConfig))
         useZoomStore.getState().setLevel(resultValue(persistedZoom, useZoomStore.getState().level))
@@ -639,6 +668,7 @@ export function SettingsView() {
     sourceWatchAllProjects,
     scheduledImportConfig,
     mineruConfig,
+    pdfEngineConfig,
     apiConfig,
     generalConfig,
     maxHistoryMessages,
@@ -651,6 +681,7 @@ export function SettingsView() {
     setSourceWatchConfig,
     setSourceWatchAllProjects,
     setMineruConfig,
+    setPdfEngineConfig,
     setApiConfig,
     setGeneralConfig,
     setMaxHistoryMessages,
@@ -678,8 +709,8 @@ export function SettingsView() {
         return <SourceWatchSection draft={draft} setDraft={setDraft} projectReady={!!project} />
       case "scheduled-import":
         return <ScheduledImportSection draft={draft} setDraft={setDraft} />
-      case "mineru":
-        return <MineruSection draft={draft} setDraft={setDraft} />
+      case "pdfEngine":
+        return <PdfEngineSection draft={draft} setDraft={setDraft} />
       case "api-server":
         return <ApiServerSection draft={draft} setDraft={setDraft} />
       case "output":

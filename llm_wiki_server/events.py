@@ -89,3 +89,49 @@ def format_sse(event: str, payload: Any) -> str:
 
     data = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     return f"event: {event}\ndata: {data}\n\n"
+
+
+#: Sentinels returned by :func:`wait_sse_item`.
+SSE_TIMEOUT = object()
+SSE_SHUTDOWN = object()
+
+
+def app_shutdown_event(app: Any) -> asyncio.Event | None:
+    """Server-scoped shutdown signal, set before uvicorn drains connections."""
+    return getattr(app.state, "shutdown_event", None)
+
+
+async def wait_sse_item(
+    queue: asyncio.Queue[tuple[str, Any]],
+    wait_timeout: float,
+    shutdown: asyncio.Event | None = None,
+) -> Any:
+    """Wait for one queued SSE item, a heartbeat timeout, or server shutdown.
+
+    A plain ``wait_for(queue.get())`` cannot be interrupted until its timeout,
+    which is longer than uvicorn's graceful-shutdown window. Waiting on both
+    tasks lets an SSE stream close immediately on Ctrl+C instead of being
+    force-cancelled after five seconds (which logs an ASGI traceback).
+    """
+    if shutdown is None:
+        try:
+            return await asyncio.wait_for(queue.get(), wait_timeout)
+        except TimeoutError:
+            return SSE_TIMEOUT
+
+    get_task = asyncio.ensure_future(queue.get())
+    stop_task = asyncio.ensure_future(shutdown.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {get_task, stop_task}, timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if stop_task in done:
+            return SSE_SHUTDOWN
+        if get_task in done:
+            return get_task.result()
+        return SSE_TIMEOUT
+    finally:
+        for task in (get_task, stop_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(get_task, stop_task, return_exceptions=True)

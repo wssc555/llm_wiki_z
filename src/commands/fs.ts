@@ -11,11 +11,14 @@ interface RawProject {
 
 export async function readFile(
   path: string,
-  options?: { extractImages?: boolean },
+  options?: { extractImages?: boolean; engine?: string },
 ): Promise<string> {
   return invoke<string>("read_file", {
     path,
     extractImages: options?.extractImages,
+    // Scopes the server-side preprocessing cache to one PDF engine, so a
+    // parse produced by another engine is never reused.
+    engine: options?.engine,
   })
 }
 

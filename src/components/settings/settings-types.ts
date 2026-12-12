@@ -1,5 +1,5 @@
 import type { CustomApiMode } from "./llm-presets"
-import type { AzureModelFamily, CloseBehavior, MineruEffort, MineruLocalBackend, MineruModelVersion, MineruParseMethod, ReasoningConfig, SourceWatchConfig } from "@/stores/wiki-store"
+import type { AzureModelFamily, CloseBehavior, MineruEffort, MineruLocalBackend, MineruModelVersion, MineruParseMethod, PdfEngineId, PdfModelSource, PdfmuxQuality, ReasoningConfig, SourceWatchConfig } from "@/stores/wiki-store"
 
 /**
  * Shape of the draft state each section reads from and writes into.
@@ -83,8 +83,17 @@ export interface SettingsDraft {
   sourceWatchConfig: SourceWatchConfig
   sourceWatchAllProjects: boolean
 
-  // MinerU PDF parsing
-  mineruEnabled: boolean
+  // PDF parsing engine
+  /** The engine used for every PDF ingested from now on. */
+  pdfEngine: PdfEngineId
+  /** Mirror used for the model downloads. */
+  pdfModelSource: PdfModelSource
+  pdfDoclingEndpoint: string
+  pdfMarkerEndpoint: string
+  pdfPaddleocrLanguage: string
+  pdfPdfmuxQuality: PdfmuxQuality
+
+  // MinerU PDF parsing (the MinerU panel of the PDF engine section)
   mineruBackend: "cloud" | "local"
   mineruLocalEndpoint: string
   mineruLocalToken: string

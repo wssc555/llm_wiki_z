@@ -7,7 +7,7 @@ vi.mock("@/commands/fs", () => ({
   fileExists: vi.fn(),
 }))
 
-import { checkIngestCache, saveIngestCache } from "./ingest-cache"
+import { checkIngestCache, saveIngestCache, cacheEntryMatchesEngine } from "./ingest-cache"
 import { readFile, writeFile, fileExists } from "@/commands/fs"
 
 const mockReadFile = vi.mocked(readFile)
@@ -94,3 +94,80 @@ describe("ingest-cache — checkIngestCache", () => {
     expect(result).toBeNull()
   })
 })
+
+describe("ingest-cache — engine scoping", () => {
+  /** Round-trip helper: persists the cache in memory and reads it back. */
+  function seededCache() {
+    let persisted = ""
+    mockReadFile.mockImplementation(async () => persisted || JSON.stringify({ entries: {} }))
+    mockWriteFile.mockImplementation(async (_p: string, c: string) => {
+      persisted = c
+    })
+    mockFileExists.mockResolvedValue(true)
+    return () => persisted
+  }
+
+  it("records the engine that produced the entry", async () => {
+    const persisted = seededCache()
+    await saveIngestCache("/project", "foo.pdf", "hello", ["wiki/sources/foo.md"], "docling")
+    expect(JSON.parse(persisted()).entries["foo.pdf"].engine).toBe("docling")
+  })
+
+  it("returns null when the active engine differs from the cached one", async () => {
+    seededCache()
+    await saveIngestCache("/project", "foo.pdf", "hello", ["wiki/sources/foo.md"], "docling")
+    const result = await checkIngestCache("/project", "foo.pdf", "hello", "pymupdf")
+    expect(result).toBeNull()
+  })
+
+  it("returns the cached files when the engine is unchanged", async () => {
+    seededCache()
+    await saveIngestCache("/project", "foo.pdf", "hello", ["wiki/sources/foo.md"], "docling")
+    const result = await checkIngestCache("/project", "foo.pdf", "hello", "docling")
+    expect(result).toEqual(["wiki/sources/foo.md"])
+  })
+
+  it("treats a legacy entry (no engine field) as matching any engine", async () => {
+    let persisted = JSON.stringify({
+      entries: {
+        "foo.pdf": {
+          hash: await hashOf("hello"),
+          timestamp: 0,
+          filesWritten: ["wiki/sources/foo.md"],
+        },
+      },
+    })
+    mockReadFile.mockImplementation(async () => persisted)
+    mockFileExists.mockResolvedValue(true)
+
+    // The upgrade must not re-parse every source in every project.
+    expect(await checkIngestCache("/project", "foo.pdf", "hello", "docling")).toEqual([
+      "wiki/sources/foo.md",
+    ])
+    expect(await checkIngestCache("/project", "foo.pdf", "hello", "pdfium")).toEqual([
+      "wiki/sources/foo.md",
+    ])
+  })
+})
+
+describe("ingest-cache — cacheEntryMatchesEngine", () => {
+  it("matches a legacy entry against every engine", () => {
+    expect(cacheEntryMatchesEngine(undefined, "docling")).toBe(true)
+    expect(cacheEntryMatchesEngine(undefined, undefined)).toBe(true)
+  })
+
+  it("matches only the recorded engine", () => {
+    expect(cacheEntryMatchesEngine("docling", "docling")).toBe(true)
+    expect(cacheEntryMatchesEngine("docling", "marker")).toBe(false)
+    expect(cacheEntryMatchesEngine("docling", undefined)).toBe(false)
+  })
+})
+
+/** SHA-256 of a string, matching the cache's own hashing. */
+async function hashOf(content: string): Promise<string> {
+  const data = new TextEncoder().encode(content)
+  const digest = await crypto.subtle.digest("SHA-256", data)
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+}

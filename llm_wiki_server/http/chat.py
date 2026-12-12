@@ -29,7 +29,15 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, projects
 from ..errors import ApiError
-from ..events import SSE_HEARTBEAT_INTERVAL, SSE_QUEUE_CAPACITY, format_sse
+from ..events import (
+    SSE_HEARTBEAT_INTERVAL,
+    SSE_QUEUE_CAPACITY,
+    SSE_SHUTDOWN,
+    SSE_TIMEOUT,
+    app_shutdown_event,
+    format_sse,
+    wait_sse_item,
+)
 from . import security
 
 MAX_IN_FLIGHT_CHAT_STREAMS = 8
@@ -347,22 +355,35 @@ async def chat(request: Request, project_id: str) -> Response:
     async def stream():
         yield format_sse("meta", meta)
         task = asyncio.create_task(run_turn(app, prepared, queue))
+        shutdown = app_shutdown_event(app)
+        stopping = False
         try:
             while True:
-                try:
-                    name, payload = await asyncio.wait_for(
-                        queue.get(), timeout=SSE_HEARTBEAT_INTERVAL
-                    )
-                except TimeoutError:
+                item = await wait_sse_item(queue, SSE_HEARTBEAT_INTERVAL, shutdown)
+                if item is SSE_SHUTDOWN:
+                    stopping = True
+                    break
+                if item is SSE_TIMEOUT:
                     if task.done() and queue.empty():
                         break
                     yield ": keepalive\n\n"
                     continue
+                name, payload = item
                 yield format_sse(name, payload)
                 if task.done() and queue.empty():
                     break
-            terminal = await task
-            yield format_sse(terminal["event"], terminal["data"])
+            if stopping:
+                cancel_registry(app).cancel(
+                    prepared.project["id"], prepared.session_id, prepared.run_id
+                )
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+                yield format_sse("cancelled", {"message": "Server shutting down"})
+            else:
+                terminal = await task
+                yield format_sse(terminal["event"], terminal["data"])
         finally:
             if not task.done():
                 task.cancel()

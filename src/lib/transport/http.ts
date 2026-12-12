@@ -69,7 +69,12 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
     // ── Filesystem ────────────────────────────────────────────────────────
     case "read_file": {
       const response = await request(
-        apiPath("/fs/text", { path: String(params.path), extractImages: params.extractImages === true }),
+        apiPath("/fs/text", {
+          path: String(params.path),
+          extractImages: params.extractImages === true,
+          // Scopes the server-side preprocessing cache to one PDF engine.
+          engine: params.engine ? String(params.engine) : undefined,
+        }),
       )
       return (await response.text()) as T
     }
@@ -230,6 +235,30 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
       }
       return postJson<T>(`/projects/${projectSegment(args)}/search`, body)
     }
+
+    // ── PDF parsing engines ─────────────────────────────────────────────
+    case "pdf_parse":
+      return postJson<T>(`/projects/${projectSegment(args)}/pdf-parse`, {
+        engine: String(params.engine),
+        sourcePath: String(params.sourcePath),
+        options: params.options ?? {},
+      })
+    case "pdf_engines_status":
+      return requestJson<T>("/pdf-engines/status")
+    case "pdf_engine_download_models":
+      return postJson<T>(
+        `/pdf-engines/${encodeURIComponent(String(params.engine))}/models/download`,
+        { source: String(params.source ?? "official") },
+      )
+    case "pdf_engine_model_progress":
+      return requestJson<T>(
+        `/pdf-engines/${encodeURIComponent(String(params.engine))}/models/progress`,
+      )
+    case "pdf_engine_cancel_download":
+      return postJson<T>(
+        `/pdf-engines/${encodeURIComponent(String(params.engine))}/models/cancel`,
+        {},
+      )
 
     // ── Agent chat ────────────────────────────────────────────────────────
     // The server accepts `{"request": {...}, "llmConfig": {...}}` so a

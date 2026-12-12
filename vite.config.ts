@@ -4,16 +4,21 @@ import { defineConfig } from "vite"
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 
+// Project root. Use `import.meta.dirname` (not `__dirname`): Vite's native
+// config loader runs the config as a real ESM module and does not emulate
+// CJS globals, so `__dirname` breaks config loading there.
+const projectRoot = import.meta.dirname
+
 // Read version from package.json at config-load time so the Settings
 // UI can show the running app version without duplicating the string.
-const pkgJson = JSON.parse(readFileSync(path.resolve(__dirname, "package.json"), "utf-8"))
+const pkgJson = JSON.parse(readFileSync(path.resolve(projectRoot, "package.json"), "utf-8"))
 
 // https://vitejs.dev/config/
 export default defineConfig(async () => ({
   plugins: [react(), tailwindcss()],
 
   resolve: {
-    alias: { "@": path.resolve(__dirname, "./src") },
+    alias: { "@": path.resolve(projectRoot, "./src") },
   },
 
   define: {

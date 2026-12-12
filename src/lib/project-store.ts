@@ -1,6 +1,7 @@
 import { load } from "@/lib/transport"
 import type { WikiProject } from "@/types/wiki"
-import type { ApiConfig, CustomLlmPreset, GeneralConfig, LlmConfig, SearchApiConfig, EmbeddingConfig, MineruConfig, MultimodalConfig, OutputLanguage, ProjectLlmOverride, ProviderConfigs, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, TaskModelRoutingConfig } from "@/stores/wiki-store"
+import type { ApiConfig, CustomLlmPreset, GeneralConfig, LlmConfig, SearchApiConfig, EmbeddingConfig, MineruConfig, MultimodalConfig, OutputLanguage, PdfEngineConfig, ProjectLlmOverride, ProviderConfigs, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, TaskModelRoutingConfig } from "@/stores/wiki-store"
+import { migratePdfEngineState, normalizePdfEngineConfig } from "@/lib/pdf-engine-config"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { normalizePath } from "@/lib/path-utils"
 import { DEFAULT_ZOOM_LEVEL, clampZoomLevel } from "@/stores/zoom-store"
@@ -253,6 +254,42 @@ export async function loadMineruConfig(): Promise<MineruConfig | null> {
   const store = await getStore()
   const config = await store.get<MineruConfig>(MINERU_KEY)
   return config ? normalizeMineruConfig(config) : null
+}
+
+const PDF_ENGINE_CONFIG_KEY = "pdfEngineConfig"
+
+/**
+ * Persist the PDF engine selection.
+ *
+ * The legacy `mineruConfig` key is written alongside it (design doc §6.2
+ * rule 2): it stays on disk for one release cycle so a downgrade does not
+ * lose the MinerU settings.
+ */
+export async function savePdfEngineConfig(config: PdfEngineConfig): Promise<void> {
+  const store = await getStore()
+  const normalized = normalizePdfEngineConfig(config)
+  await store.set(PDF_ENGINE_CONFIG_KEY, normalized)
+  await store.set(MINERU_KEY, normalizeMineruConfig(normalized.mineru))
+}
+
+/**
+ * Load the PDF engine selection, migrating a legacy installation on the fly.
+ *
+ * Never returns `null` — a fresh install gets the defaults (pdfium).
+ */
+export async function loadPdfEngineConfig(): Promise<PdfEngineConfig> {
+  const store = await getStore()
+  const raw = await store.get<unknown>(PDF_ENGINE_CONFIG_KEY)
+  const legacy = await store.get<MineruConfig>(MINERU_KEY)
+  const migrated = migratePdfEngineState({
+    pdfEngineConfig: raw ?? undefined,
+    mineruConfig: legacy ?? undefined,
+  })
+  // Write the migrated shape back so the next launch is a plain read.
+  if (raw === null || raw === undefined) {
+    await store.set(PDF_ENGINE_CONFIG_KEY, migrated.pdfEngineConfig)
+  }
+  return migrated.pdfEngineConfig
 }
 
 // IMPORTANT: Keep this key in sync with the Rust setup hook

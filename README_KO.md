@@ -26,6 +26,7 @@
 ## 프로젝트 변경 사항
 
 - **Tauri 데스크톱 앱 제거** — 데스크톱 설치 프로그램은 더 이상 제공하지 않습니다. `start.bat`(Windows) 또는 `start.sh`(macOS/Linux)로 로컬 서비스를 실행한 뒤 브라우저에서 WebUI를 엽니다.
+- **멀티 엔진 PDF 파싱** — 기존의 "MinerU PDF" 설정이 통합된 **"PDF 파싱 엔진"** 셀렉터로 업그레이드되었습니다: Docling, Marker, PaddleOCR(PP-StructureV3), PyMuPDF, pdfmux 5가지 엔진이 추가되어 내장 pdfium 및 MinerU와 함께 총 7가지를 선택할 수 있습니다. 모델 원클릭 다운로드(중국 미러 또는 공식 소스)와 엔진별 인제스트 캐시를 지원합니다. 기본 엔진은 여전히 **pdfium**입니다.
 - 그 외 변경 사항은 모두 버그 수정과 UI 개선입니다.
 
 ---
@@ -38,7 +39,7 @@
 
 - **2단계 Chain-of-Thought 인제스트** — LLM이 먼저 분석한 뒤, 출처 추적성과 증분 캐시를 갖춘 Wiki 페이지를 생성합니다
 - **멀티모달 이미지 인제스트** — PDF에 포함된 이미지를 추출하고, Vision LLM으로 사실 기반 캡션을 생성하며, 이미지 인식 검색 결과와 라이트박스 미리보기, 원본 위치로 이동 기능을 제공합니다
-- **다중 형식 문서 파싱** — PDF, Office 문서, EPUB/MOBI, Org mode, 이미지, 미디어, 웹 클립, URL 일괄 가져오기를 지원하며 내장, 클라우드 또는 로컬 MinerU PDF 처리를 선택할 수 있습니다
+- **다중 형식 문서 파싱** — PDF, Office 문서, EPUB/MOBI, Org mode, 이미지, 미디어, 웹 클립, URL 일괄 가져오기를 지원하며 7가지 PDF 엔진(pdfium, MinerU, Docling, Marker, PaddleOCR, PyMuPDF, pdfmux) 중 선택 가능하고 모델을 원클릭으로 다운로드할 수 있습니다
 - **유연한 모델 설정** — 프로젝트별 모델 설정, Chat/Ingest 개별 라우팅, 사용자 지정 Provider, 요청 헤더, 스트리밍 출력을 지원합니다
 - **원본 자료 기반 검색** — “원본 자료만” 모드에서 가져온 원본 자료만을 근거로 답변합니다
 - **프로젝트 관리 및 마이그레이션** — 전체 프로젝트 아카이브를 장치 간에 가져오고 내보내며 기존 Wiki 페이지에서 인덱스를 다시 만들 수 있습니다
@@ -337,7 +338,7 @@ LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이�
 
 | 형식 | 방식 |
 |------|------|
-| PDF | 파일 캐싱이 포함된 내장 pdf-extract(Rust); 복잡한 레이아웃에는 MinerU Cloud, Local API 또는 Pipeline 모드 사용 가능 |
+| PDF | 파일 캐싱이 포함된 내장 pdfium; 복잡한 레이아웃을 위해 6가지 선택 엔진(MinerU, Docling, Marker, PaddleOCR, PyMuPDF, pdfmux) 지원 |
 | DOCX | docx-rs — headings, bold/italic, lists, tables → 구조화된 Markdown |
 | PPTX | ZIP + XML — slide-by-slide extraction with heading/list structure |
 | XLSX/XLS/ODS | calamine — proper cell types, multi-sheet support, Markdown tables |
@@ -346,7 +347,25 @@ LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이�
 | Video/Audio | 내장 player |
 | Web clips | Readability.js + Turndown.js → clean Markdown |
 
-> MinerU는 선택 기능입니다. 복잡한 PDF에는 MinerU Cloud, 공식 Local API 또는 로컬 Pipeline 모드를 사용할 수 있습니다. 로컬 모드는 파일을 외부로 전송하지 않으며 추출된 이미지는 프로젝트가 관리하는 `wiki/media`에 저장됩니다. 실패하면 내장 파서로 fallback합니다.
+> PDF 엔진은 **설정 → PDF 파싱 엔진**에서 선택합니다. 내장 **pdfium**이 기본값이며 설정이 필요 없습니다. **MinerU**(클라우드 또는 자체 호스팅 Local API), **Docling**, **Marker**, **PaddleOCR(PP-StructureV3)**, **PyMuPDF**, **pdfmux**는 선택 사항입니다. 로컬 엔진은 모든 처리를 사용자 머신에서 수행하며, 추출된 이미지는 프로젝트가 관리하는 `wiki/media/<소스>/<엔진>/` 디렉터리에 저장됩니다. 엔진이 실패하면 내장 파서로 fallback합니다.
+
+#### PDF 엔진 선택
+
+| 엔진 | 모델 필요 | 비고 |
+|------|----------|------|
+| **pdfium**(기본값) | 아니요 | 내장 추출기 — 빠르고 설정 불필요 |
+| **MinerU** | 아니요 | 클라우드 API 또는 자체 호스팅 `mineru-api`; 로컬 서비스는 모델을 자체 관리(mineru 2.x는 `MINERU_MODEL_SOURCE=modelscope` 지원, 기본값이 중국 미러) |
+| **Docling**(IBM) | 예(약 500 MB–1 GB) | 레이아웃 + 표 구조 모델; 설정 패널에서 원클릭 다운로드 |
+| **Marker** | 예(약 3 GB) | Surya 신경망 파이프라인; CPU에서는 느림 — `marker-api` 엔드포인트로 작업 위임 가능 |
+| **PaddleOCR** | 예(약 500 MB+) | PP-StructureV3; 중국어 스캔 문서에 강함 |
+| **PyMuPDF** | 아니요 | 빠른 네이티브 텍스트 추출 |
+| **pdfmux** | `[tables]`만 | 페이지별 신뢰도 점수가 있는 셀프 힐링 멀티채널 추출 |
+
+Docling과 Marker는 **원격 HTTP 엔드포인트**(`docling-serve` / `marker-api`)도 지원합니다 — 추론을 GPU 머신에서 처리하고 싶을 때 유용합니다.
+
+**모델 원클릭 다운로드.** 설정 패널에는 엔진별 상태 배지(미설치 / 모델 미다운로드 / 준비 완료)와 **모델 다운로드** 버튼이 표시됩니다. 다운로드 소스는 전역 옵션입니다: **중국 미러**(Hugging Face 계열은 `hf-mirror.com`, PaddleOCR은 Baidu BOS — 기본값) 또는 **공식 소스**. 가중치는 각 엔진의 자체 캐시 디렉터리에 저장되므로 오프라인 배포는 해당 디렉터리를 복사하면 됩니다.
+
+**엔진 전환.** 새 엔진은 이후 가져오는 PDF에 적용됩니다. 이미 인제스트된 PDF는 **원본 자료를 다시 스캔**할 때까지 기존 파싱 결과를 유지합니다 — 인제스트 캐시는 항목별로 사용 엔진을 기록하므로, 다시 스캔하면 새 엔진으로 재파싱됩니다.
 
 ### 16. Cascade Cleanup을 포함한 파일 삭제
 

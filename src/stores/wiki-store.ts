@@ -313,6 +313,75 @@ export interface MineruConfig {
   modelVersion: MineruModelVersion
 }
 
+/**
+ * Every PDF parsing engine the app can drive.
+ *
+ * - `pdfium` — the built-in extractor (pypdfium2). Always available, zero
+ *   configuration, and the default.
+ * - `mineru` — MinerU cloud or a self-hosted mineru-api. Driven from the
+ *   front end (it already speaks the HTTP protocol).
+ * - `docling` / `marker` — neural layout pipelines. They run in-process or
+ *   against a remote HTTP endpoint, and they need model weights on disk.
+ * - `paddleocr` — PaddleOCR PP-StructureV3. Needs model weights on disk.
+ * - `pymupdf` / `pdfmux` — lightweight, dependency-only engines.
+ */
+export type PdfEngineId =
+  | "pdfium"
+  | "mineru"
+  | "docling"
+  | "marker"
+  | "paddleocr"
+  | "pymupdf"
+  | "pdfmux"
+
+/** Where model weights are downloaded from. */
+export type PdfModelSource = "official" | "cn-mirror"
+
+/** pdfmux extraction quality tier. */
+export type PdfmuxQuality = "fast" | "standard" | "high"
+
+export interface PdfEngineConfig {
+  /** The engine used for every PDF ingested from now on. */
+  activeEngine: PdfEngineId
+  /** Mirror used for the model downloads. */
+  modelSource: PdfModelSource
+  /** MinerU settings — kept verbatim from the original MinerU section. */
+  mineru: MineruConfig
+  /** Docling: empty endpoint = run in-process. */
+  docling: { endpoint?: string }
+  /** Marker: empty endpoint = run in-process. */
+  marker: { endpoint?: string }
+  /** PaddleOCR OCR language. */
+  paddleocr: { language: string }
+  /** pdfmux quality tier. */
+  pdfmux: { quality: PdfmuxQuality }
+}
+
+/** The default PDF engine configuration. */
+export const DEFAULT_PDF_ENGINE_CONFIG: PdfEngineConfig = {
+  activeEngine: "pdfium",
+  modelSource: "cn-mirror",
+  mineru: {
+    enabled: false,
+    backend: "cloud",
+    localEndpoint: "http://127.0.0.1:8000",
+    localBackend: "hybrid-engine",
+    localEffort: "medium",
+    localParseMethod: "auto",
+    localLanguage: "ch",
+    localFormulaEnabled: true,
+    localTableEnabled: true,
+    localImageAnalysis: true,
+    localServerUrl: "",
+    token: "",
+    modelVersion: "vlm",
+  },
+  docling: { endpoint: "" },
+  marker: { endpoint: "" },
+  paddleocr: { language: "ch" },
+  pdfmux: { quality: "standard" },
+}
+
 interface MultimodalConfig {
   enabled: boolean
   /** Reuse `llmConfig` for caption calls. When true, the fields
@@ -447,6 +516,8 @@ interface WikiState {
   sourceWatchConfig: SourceWatchConfig
   sourceWatchAllProjects: boolean
   mineruConfig: MineruConfig
+  /** PDF parsing engine selection (replaces the MinerU-only switch). */
+  pdfEngineConfig: PdfEngineConfig
   apiConfig: ApiConfig
   generalConfig: GeneralConfig
   graphUiState: GraphUiState
@@ -481,6 +552,7 @@ interface WikiState {
   setSourceWatchConfig: (config: SourceWatchConfig) => void
   setSourceWatchAllProjects: (enabled: boolean) => void
   setMineruConfig: (config: MineruConfig) => void
+  setPdfEngineConfig: (config: PdfEngineConfig) => void
   setApiConfig: (config: ApiConfig) => void
   setGeneralConfig: (config: GeneralConfig) => void
   setGraphUiState: (state: GraphUiState | ((current: GraphUiState) => GraphUiState)) => void
@@ -705,6 +777,8 @@ export const useWikiStore = create<WikiState>((set) => ({
     modelVersion: "vlm",
   },
 
+  pdfEngineConfig: DEFAULT_PDF_ENGINE_CONFIG,
+
   // Default `enabled: true` preserves the pre-toggle behavior: anyone
   // who already had `LLM_WIKI_API_TOKEN` set or `apiConfig.token`
   // hand-edited keeps their working API. New users land in
@@ -741,6 +815,7 @@ export const useWikiStore = create<WikiState>((set) => ({
   setSourceWatchConfig: (sourceWatchConfig) => set({ sourceWatchConfig }),
   setSourceWatchAllProjects: (sourceWatchAllProjects) => set({ sourceWatchAllProjects }),
   setMineruConfig: (mineruConfig) => set({ mineruConfig }),
+  setPdfEngineConfig: (pdfEngineConfig) => set({ pdfEngineConfig }),
   setApiConfig: (apiConfig) => set({ apiConfig }),
   setGeneralConfig: (generalConfig) => set({ generalConfig }),
   setGraphUiState: (graphUiState) =>

@@ -11,10 +11,37 @@ interface CacheEntry {
   hash: string
   timestamp: number
   filesWritten: string[]
+  /**
+   * The PDF engine that produced this entry.
+   *
+   * Entries written before the multi-engine support existed have no engine
+   * field. Those are treated as {@link LEGACY_ENGINE_ID}, which matches any
+   * engine — otherwise the upgrade would silently re-parse every source in
+   * every project.
+   */
+  engine?: string
 }
 
 interface CacheData {
   entries: Record<string, CacheEntry> // keyed by source filename
+}
+
+/** Engine id used for cache entries written before multi-engine support. */
+export const LEGACY_ENGINE_ID = "legacy"
+
+/**
+ * Does a cache entry belong to the engine that is active now?
+ *
+ * A legacy entry (no engine recorded) matches everything — see the note on
+ * {@link CacheEntry.engine}.
+ */
+export function cacheEntryMatchesEngine(
+  entryEngine: string | undefined,
+  activeEngine: string | undefined,
+): boolean {
+  const recorded = entryEngine ?? LEGACY_ENGINE_ID
+  if (recorded === LEGACY_ENGINE_ID) return true
+  return recorded === (activeEngine ?? LEGACY_ENGINE_ID)
 }
 
 async function sha256(content: string): Promise<string> {
@@ -68,10 +95,20 @@ export async function checkIngestCache(
   projectPath: string,
   sourceFileName: string,
   sourceContent: string,
+  activeEngine?: string,
 ): Promise<string[] | null> {
   const cache = await loadCache(projectPath)
   const entry = cache.entries[sourceFileName]
   if (!entry) return null
+
+  // A different engine means a different parse — the cached files were
+  // produced by another extractor, so re-ingesting is required.
+  if (!cacheEntryMatchesEngine(entry.engine, activeEngine)) {
+    console.log(
+      `[ingest-cache] cache miss for ${sourceFileName}: engine changed (${entry.engine ?? LEGACY_ENGINE_ID} -> ${activeEngine})`,
+    )
+    return null
+  }
 
   const currentHash = await sha256(sourceContent)
   if (entry.hash !== currentHash) return null
@@ -106,6 +143,7 @@ export async function saveIngestCache(
   sourceFileName: string,
   sourceContent: string,
   filesWritten: string[],
+  activeEngine?: string,
 ): Promise<void> {
   const cache = await loadCache(projectPath)
   const hash = await sha256(sourceContent)
@@ -114,6 +152,8 @@ export async function saveIngestCache(
     hash,
     timestamp: Date.now(),
     filesWritten,
+    // Record the engine so a later engine switch forces a re-parse.
+    ...(activeEngine ? { engine: activeEngine } : {}),
   }
   await saveCache(projectPath, { entries: newEntries })
 }

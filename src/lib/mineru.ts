@@ -4,6 +4,11 @@ import { createDirectory, getFileSize, readFileAsBase64, writeFileBase64 } from 
 import { getHttpFetch } from "@/lib/http-fetch"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import type { SavedImage } from "@/lib/extract-source-images"
+import {
+  decodeAssetPath as decodeMineruPath,
+  normalizeAssetPath as normalizeMineruZipPath,
+  rewriteMarkdownImages,
+} from "@/lib/markdown-image-rewrite"
 
 const API_BASE = "https://mineru.net/api/v4"
 export const DEFAULT_LOCAL_MINERU_ENDPOINT = "http://127.0.0.1:8000"
@@ -262,22 +267,6 @@ function safeMineruAssetSegment(segment: string): string {
   return cleaned.slice(0, 80)
 }
 
-function normalizeMineruZipPath(path: string): string {
-  return normalizePath(path)
-    .replace(/^\.\/+/, "")
-    .split("/")
-    .filter((part) => part && part !== "." && part !== "..")
-    .join("/")
-}
-
-function decodeMineruPath(path: string): string {
-  try {
-    return decodeURIComponent(path)
-  } catch {
-    return path
-  }
-}
-
 function isMineruImagePath(path: string): boolean {
   const ext = getFileName(path).split(".").pop()?.toLowerCase() ?? ""
   return MINERU_IMAGE_EXTS.has(ext)
@@ -290,10 +279,6 @@ function mineruAssetRelPath(sourceSummarySlug: string, zipPath: string): string 
     .filter(Boolean)
   const safePath = safeParts.length > 0 ? safeParts.join("/") : "image.png"
   return `media/${sourceSummarySlug}/mineru/${safePath}`
-}
-
-function isExternalOrDataUrl(url: string): boolean {
-  return /^(https?:|data:|blob:|file:|tauri:|asset:)/i.test(url)
 }
 
 function decodeHtmlEntities(text: string): string {
@@ -380,61 +365,14 @@ function convertHtmlTablesToMarkdown(markdown: string): string {
     .join("")
 }
 
-function encodeMarkdownImageUrl(relPath: string): string {
-  return relPath
-    .split("/")
-    .map((part) =>
-      encodeURIComponent(part).replace(/[!'()*]/g, (char) =>
-        `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
-      ),
-    )
-    .join("/")
-}
-
+/**
+ * Rewrite MinerU image references onto the wiki-relative paths.
+ *
+ * Thin wrapper over the shared rewrite helper so the MinerU and the new
+ * engine paths resolve image targets in exactly the same way.
+ */
 function rewriteMineruMarkdownImages(markdown: string, pathMap: Map<string, string>): string {
-  const lookup = (rawUrl: string): string | null => {
-    if (!rawUrl || isExternalOrDataUrl(rawUrl)) return null
-    const cleaned = normalizeMineruZipPath(rawUrl.split("#")[0])
-    if (!cleaned) return null
-    const decoded = decodeMineruPath(cleaned)
-    return pathMap.get(cleaned) ?? pathMap.get(decoded) ?? pathMap.get(getFileName(decoded)) ?? null
-  }
-
-  const withMarkdownImages = markdown.replace(
-    /!\[([^\]]*)]\(((?:[^()]|\([^()]*\))*)\)/g,
-    (full, alt: string, target: string) => {
-      const trimmed = target.trim()
-      const candidates: Array<{ url: string; suffix: string }> = []
-      if (trimmed.startsWith("<") && trimmed.includes(">")) {
-        const end = trimmed.indexOf(">")
-        candidates.push({ url: trimmed.slice(1, end), suffix: trimmed.slice(end + 1) })
-      } else {
-        const titleMatch = trimmed.match(/^([\s\S]+?)(\s+["'][^"']*["']\s*)$/)
-        if (titleMatch) candidates.push({ url: titleMatch[1].trim(), suffix: titleMatch[2] })
-        candidates.push({ url: trimmed, suffix: "" })
-        const tokenMatch = trimmed.match(/^(\S+)([\s\S]*)$/)
-        if (tokenMatch) candidates.push({ url: tokenMatch[1], suffix: tokenMatch[2] })
-      }
-
-      for (const candidate of candidates) {
-        const rel = lookup(candidate.url)
-        if (!rel) continue
-        const rewrittenTarget = `${encodeMarkdownImageUrl(rel)}${candidate.suffix}`
-        return `![${alt}](${rewrittenTarget})`
-      }
-      return full
-    },
-  )
-
-  return withMarkdownImages.replace(
-    /<img\b[^>]*\bsrc=(["'])([^"']+)\1[^>]*>/gi,
-    (full, _quote: string, src: string) => {
-      const rel = lookup(src)
-      if (!rel) return full
-      const alt = full.match(/\balt=(["'])([^"']*)\1/i)?.[2] ?? ""
-      return `![${alt}](${encodeMarkdownImageUrl(rel)})`
-    },
-  )
+  return rewriteMarkdownImages(markdown, pathMap)
 }
 
 async function submitUrlTask(

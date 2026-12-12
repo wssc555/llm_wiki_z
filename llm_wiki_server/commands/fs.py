@@ -290,28 +290,30 @@ def _ascii_upper(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _cache_path_for(original: Path) -> Path:
+def _cache_path_for(original: Path, variant: str | None = None) -> Path:
+    """Path of the preprocessing cache for ``original``.
+
+    ``variant`` scopes the cache to one PDF engine: the file becomes
+    ``.cache/<name>.<engine>.txt`` so switching engines never reuses another
+    engine's parse. Without a variant the legacy ``.cache/<name>.txt`` path
+    is used.
+    """
     parent = original.parent if str(original.parent) else Path(".")
+    if variant:
+        return parent / ".cache" / f"{original.name}.{variant}.txt"
     return parent / ".cache" / f"{original.name}.txt"
 
 
-def _cache_format_path_for(original: Path) -> Path:
-    return _cache_path_for(original).with_suffix(".txt.parser")
+def _cache_format_path_for(original: Path, variant: str | None = None) -> Path:
+    return _cache_path_for(original, variant).with_suffix(".txt.parser")
 
 
 def _uses_anydoc_cache(original: Path) -> bool:
     return _file_extension(original) in OFFICE_EXTS
 
 
-def _read_cache(original: Path) -> str | None:
-    cache_path = _cache_path_for(original)
-    if _uses_anydoc_cache(original):
-        try:
-            marker = _cache_format_path_for(original).read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError):
-            return None
-        if marker != OFFICE_CACHE_FORMAT:
-            return None
+def _read_cache_file(original: Path, cache_path: Path) -> str | None:
+    """Read one cache file, honouring the freshness check."""
     try:
         original_modified = original.stat().st_mtime_ns
         cache_modified = cache_path.stat().st_mtime_ns
@@ -323,6 +325,33 @@ def _read_cache(original: Path) -> str | None:
         return cache_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _read_cache(original: Path, variant: str | None = None) -> str | None:
+    """Read the preprocessing cache for ``original``.
+
+    With a ``variant`` the engine-scoped cache file is preferred. The legacy
+    unscoped file may only be reused by MinerU — it is the only engine that
+    wrote it before the engine-scoped cache existed, so honouring it for any
+    other engine would hand it a parse it never produced.
+    """
+    if variant:
+        cached = _read_cache_file(original, _cache_path_for(original, variant))
+        if cached is not None:
+            return cached
+        if variant == "mineru":
+            return _read_cache_file(original, _cache_path_for(original))
+        return None
+
+    cache_path = _cache_path_for(original)
+    if _uses_anydoc_cache(original):
+        try:
+            marker = _cache_format_path_for(original).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if marker != OFFICE_CACHE_FORMAT:
+            return None
+    return _read_cache_file(original, cache_path)
 
 
 def read_preprocessed_cache(original: Path | str) -> str | None:
@@ -1347,11 +1376,11 @@ def _file_size_or_zero(path: Path) -> int:
         return 0
 
 
-def _read_file_sync(path: str, extract_images: bool | None) -> str:
+def _read_file_sync(path: str, extract_images: bool | None, cache_variant: str | None = None) -> str:
     p = Path(path)
     extension = _file_extension(p)
 
-    cached = _read_cache(p)
+    cached = _read_cache(p, cache_variant)
     if cached is not None:
         return cached
 
@@ -1392,9 +1421,17 @@ def _read_file_sync(path: str, extract_images: bool | None) -> str:
         ) from exc
 
 
-async def read_file(path: str, extract_images: bool | None = None) -> str:
-    """Read a file, extracting text for PDF/Office/Ebook and caching the result."""
-    return await asyncio.to_thread(_read_file_sync, path, extract_images)
+async def read_file(
+    path: str,
+    extract_images: bool | None = None,
+    cache_variant: str | None = None,
+) -> str:
+    """Read a file, extracting text for PDF/Office/Ebook and caching the result.
+
+    ``cache_variant`` scopes the preprocessing cache to one PDF engine, so
+    switching engines never reuses another engine's parse.
+    """
+    return await asyncio.to_thread(_read_file_sync, path, extract_images, cache_variant)
 
 
 def _preprocess_file_sync(path: str) -> str:

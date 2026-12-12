@@ -26,6 +26,7 @@
 ## 项目变更
 
 - **移除 Tauri 桌面端** —— 不再提供桌面安装包；使用 `start.bat`（Windows）或 `start.sh`（macOS / Linux）启动本地服务，并在浏览器中打开 WebUI。
+- **多引擎 PDF 解析** —— 原「MinerU PDF」设置升级为统一的**「PDF 解析引擎」**选择器：新增 Docling、Marker、PaddleOCR（PP-StructureV3）、PyMuPDF、pdfmux 五种引擎，与内置 pdfium、MinerU 共七种可选；支持模型一键下载（国内镜像或官方源）与按引擎的摄取缓存。默认引擎仍为 **pdfium**。
 - 其余修改均为 Bug 修复和界面优化。
 
 ---
@@ -38,7 +39,7 @@
 
 - **两步思维链摄入** — LLM 先分析再生成 Wiki 页面，来源可追溯，支持增量缓存
 - **多模态图片摄入** — 自动提取 PDF 内嵌图片，调用视觉模型生成事实性描述，搜索结果按图文分区，支持 lightbox 预览与跳转到原始文档对应位置
-- **多格式文档解析** — 支持 PDF、Office 文档、EPUB/MOBI、Org mode、图片、音视频、网页剪藏和批量 URL 导入，并提供内置、云端或本地 MinerU PDF 处理
+- **多格式文档解析** — 支持 PDF、Office 文档、EPUB/MOBI、Org mode、图片、音视频、网页剪藏和批量 URL 导入；七种 PDF 引擎（pdfium、MinerU、Docling、Marker、PaddleOCR、PyMuPDF、pdfmux）任选，模型一键下载
 - **灵活的模型配置** — 支持项目级模型配置、Chat/Ingest 独立模型路由，以及自定义 Provider、请求头和流式输出
 - **原始资料检索** — 可使用“只读原文”模式，仅依据导入的原始资料回答
 - **项目管理与迁移** — 支持完整项目归档的跨设备导入导出，并可根据现有 Wiki 页面重建索引
@@ -329,7 +330,7 @@ LLM Wiki 是一个本地服务 + 浏览器 WebUI 的应用，能将你的文档�
 
 | 格式 | 方法 |
 |------|------|
-| PDF | 内置 pdf-extract（Rust）+ 文件缓存；可选 MinerU 云端、Local API 或 Pipeline 模式解析复杂排版 |
+| PDF | 内置 pdfium + 文件缓存；六种可选引擎（MinerU、Docling、Marker、PaddleOCR、PyMuPDF、pdfmux）解析复杂排版 |
 | DOCX | docx-rs —— 标题、加粗/斜体、列表、表格 → 结构化 Markdown |
 | PPTX | ZIP + XML —— 逐页提取，保留标题/列表结构 |
 | XLSX/XLS/ODS | calamine —— 正确的单元格类型、多工作表支持、Markdown 表格 |
@@ -338,7 +339,25 @@ LLM Wiki 是一个本地服务 + 浏览器 WebUI 的应用，能将你的文档�
 | 视频/音频 | 内置播放器 |
 | 网页剪藏 | Readability.js + Turndown.js → 干净的 Markdown |
 
-> MinerU 是可选功能。复杂 PDF 可使用 MinerU 云端、官方 Local API 或本地 Pipeline 模式；本地模式无需上传文件，提取的图片会保存到项目管理的 `wiki/media` 目录。若 MinerU 失败，LLM Wiki 会回退到内置解析器。
+> PDF 解析引擎在**设置 → PDF 解析引擎**中选择。内置 **pdfium** 引擎是默认选项，无需任何配置。**MinerU**（云端或自托管 Local API）、**Docling**、**Marker**、**PaddleOCR（PP-StructureV3）**、**PyMuPDF** 与 **pdfmux** 均为可选。本地引擎全程在你自己机器上处理，提取的图片保存到项目管理的 `wiki/media/<资料>/<引擎>/` 目录。若引擎失败，LLM Wiki 会回退到内置解析器。
+
+#### PDF 引擎选择
+
+| 引擎 | 需要模型 | 说明 |
+|------|---------|------|
+| **pdfium**（默认） | 否 | 内置解析器——快速、零配置 |
+| **MinerU** | 否 | 云端 API 或自托管 `mineru-api`；本地服务自行管理模型（mineru 2.x 支持 `MINERU_MODEL_SOURCE=modelscope`，默认即国内源） |
+| **Docling**（IBM） | 是（约 500MB–1GB） | 版面与表格结构模型；设置页可一键下载 |
+| **Marker** | 是（约 3GB） | Surya 神经管线；CPU 较慢——可指向 `marker-api` 端点分摊算力 |
+| **PaddleOCR** | 是（约 500MB+） | PP-StructureV3；对中文扫描件表现突出 |
+| **PyMuPDF** | 否 | 快速原生文本提取 |
+| **pdfmux** | 仅 `[tables]` 需要 | 自愈式多通道提取，并给出逐页置信度 |
+
+Docling 与 Marker 也可运行在**远程 HTTP 端点**（`docling-serve` / `marker-api`）——当推理需要交给带 GPU 的机器时很有用。
+
+**模型一键下载。** 设置页为每个引擎显示状态徽标（未安装 / 未下载模型 / 已就绪）与**下载模型**按钮。下载源是全局选项：**国内镜像**（Hugging Face 模型走 hf-mirror.com，PaddleOCR 走百度 BOS，默认）或**官方源**。模型落在引擎自己的缓存目录，离线部署时拷贝该目录即可。
+
+**切换引擎。** 新引擎对之后导入的 PDF 生效；已摄取的 PDF 仍保留旧解析结果，直到你**重新扫描原始资料**——摄取缓存会记录产出该条目的引擎，因此重新扫描会用新引擎重新解析。
 
 ### 16. 文件删除级联清理
 

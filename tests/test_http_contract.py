@@ -17,17 +17,24 @@ Pins the §4.2 behaviour contract of the migration doc after the parity fixes:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-
-from llm_wiki_server import config, proxy as proxy_mod, projects
+from llm_wiki_server import config, projects
+from llm_wiki_server import proxy as proxy_mod
 from llm_wiki_server.agent.types import AgentChatRequest
-from llm_wiki_server.events import EventBus
+from llm_wiki_server.events import (
+    SSE_SHUTDOWN,
+    SSE_TIMEOUT,
+    EventBus,
+    wait_sse_item,
+)
 from llm_wiki_server.http import clip, create_app
 
 
@@ -254,3 +261,59 @@ def test_clip_project_feeds_registry(monkeypatch) -> None:
     clip.handle_set_project(json.dumps({"path": "G:/tmp-proj"}))
     entries = projects.load_projects(None)
     assert any(e["path"] == "G:/tmp-proj" and e["current"] for e in entries)
+
+
+# ── SSE shutdown wakeup ──────────────────────────────────────────────────
+
+
+async def test_wait_sse_item_returns_queued_item() -> None:
+    queue: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+    queue.put_nowait(("changed", 7))
+    assert await wait_sse_item(queue, 1.0) == ("changed", 7)
+
+
+async def test_wait_sse_item_times_out_without_shutdown() -> None:
+    queue: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+    assert await wait_sse_item(queue, 0.01) is SSE_TIMEOUT
+
+
+async def test_wait_sse_item_wakes_immediately_on_shutdown() -> None:
+    queue: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+    shutdown = asyncio.Event()
+    shutdown.set()
+    assert await wait_sse_item(queue, 60.0, shutdown) is SSE_SHUTDOWN
+
+
+async def test_wait_sse_item_prefers_shutdown_over_queued_item() -> None:
+    queue: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+    queue.put_nowait(("changed", 7))
+    shutdown = asyncio.Event()
+    shutdown.set()
+    assert await wait_sse_item(queue, 60.0, shutdown) is SSE_SHUTDOWN
+
+
+async def test_events_stream_closes_on_shutdown() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="llmwiki-sse-"))
+    settings = config.Settings(data_dir=tmp, web_token="tok-sse")
+    config.invalidate_app_state_cache()
+    app = create_app(settings, EventBus())
+    shutdown = asyncio.Event()
+    app.state.shutdown_event = shutdown
+
+    async def set_shutdown() -> None:
+        await asyncio.sleep(0.05)
+        shutdown.set()
+
+    stopper = asyncio.create_task(set_shutdown())
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+        client.stream("GET", "/api/v1/events?token=tok-sse") as response,
+    ):
+        assert response.status_code == 200
+        await stopper
+        lines = []
+        async with asyncio.timeout(1.0):
+            async for line in response.aiter_lines():
+                lines.append(line)
+        assert lines == []

@@ -26,6 +26,7 @@
 ## Project Changes
 
 - **Removed the Tauri desktop app** — desktop installers are no longer shipped. Run `start.bat` (Windows) or `start.sh` (macOS / Linux) to start the local service, then open the WebUI in your browser.
+- **Multi-engine PDF parsing** — the MinerU-only setting became a unified **PDF Parsing Engine** selector: Docling, Marker, PaddleOCR (PP-StructureV3), PyMuPDF, and pdfmux join the built-in pdfium and MinerU — seven engines in total. Adds one-click model download (China mirror or official source) and per-engine ingest caching. The default stays **pdfium**.
 - All other changes are bug fixes and UI improvements.
 
 ---
@@ -38,7 +39,7 @@
 
 - **Two-Step Chain-of-Thought Ingest** — LLM analyzes first, then generates wiki pages with source traceability and incremental cache
 - **Multimodal Image Ingestion** — extract embedded images from PDFs, generate factual captions with a vision LLM, surface them in image-aware search results with lightbox preview and jump-to-source
-- **Multi-format Document Parsing** — ingest PDF, Office documents, EPUB/MOBI, Org mode, images, media, web clips, and batches of URLs, with built-in, cloud, or local MinerU PDF processing
+- **Multi-format Document Parsing** — ingest PDF, Office documents, EPUB/MOBI, Org mode, images, media, web clips, and batches of URLs; pick one of seven PDF engines (pdfium, MinerU, Docling, Marker, PaddleOCR, PyMuPDF, pdfmux) with one-click model download
 - **Flexible Model Configuration** — configure models per project, route Chat and Ingest independently, and manage custom providers, headers, and streaming output
 - **Source-grounded Retrieval** — use Read Sources Only mode to answer exclusively from original imported material
 - **Project Management & Migration** — export and import complete project archives across devices, and rebuild the Wiki index from existing pages
@@ -329,7 +330,7 @@ The original focuses on text/markdown. We support structured extraction preservi
 
 | Format | Method |
 |--------|--------|
-| PDF | Built-in pdf-extract (Rust) with file caching; optional MinerU Cloud, Local API, or Pipeline parsing for complex layouts |
+| PDF | Built-in pdfium with file caching; six selectable engines (MinerU, Docling, Marker, PaddleOCR, PyMuPDF, pdfmux) for complex layouts |
 | DOCX | docx-rs — headings, bold/italic, lists, tables → structured Markdown |
 | PPTX | ZIP + XML — slide-by-slide extraction with heading/list structure |
 | XLSX/XLS/ODS | calamine — proper cell types, multi-sheet support, Markdown tables |
@@ -338,7 +339,25 @@ The original focuses on text/markdown. We support structured extraction preservi
 | Video/Audio | Built-in player |
 | Web clips | Readability.js + Turndown.js → clean Markdown |
 
-> MinerU is optional. Use MinerU Cloud, an official Local API endpoint, or Local Pipeline mode for complex PDFs. Local modes keep processing on your machine, and extracted images are stored in the project-managed `wiki/media` directory. If MinerU fails, LLM Wiki falls back to the built-in parser.
+> The PDF engine is selected in **Settings → PDF Parsing Engine**. The built-in **pdfium** engine is the default and needs no configuration. **MinerU** (Cloud or a self-hosted Local API), **Docling**, **Marker**, **PaddleOCR (PP-StructureV3)**, **PyMuPDF** and **pdfmux** are optional. Local engines keep processing on your machine, and extracted images are stored in the project-managed `wiki/media/<source>/<engine>/` directory. If an engine fails, LLM Wiki falls back to the built-in parser.
+
+#### PDF engine selection
+
+| Engine | Models needed | Notes |
+|--------|---------------|-------|
+| **pdfium** (default) | no | Built-in extractor — fast, zero configuration |
+| **MinerU** | no | Cloud API or a self-hosted `mineru-api`; the local service manages its own models (mineru 2.x supports `MINERU_MODEL_SOURCE=modelscope`, which is the China mirror by default) |
+| **Docling** (IBM) | yes (~500 MB–1 GB) | Layout + table structure models; one-click download in the settings panel |
+| **Marker** | yes (~3 GB) | Surya neural pipeline; slow on CPU — point it at a `marker-api` endpoint to offload the work |
+| **PaddleOCR** | yes (~500 MB+) | PP-StructureV3; strong on scanned Chinese documents |
+| **PyMuPDF** | no | Fast native text extraction |
+| **pdfmux** | only with `[tables]` | Self-healing multi-channel extraction with a per-page confidence score |
+
+Docling and Marker also run against a **remote HTTP endpoint** (`docling-serve` / `marker-api`) — useful when the inference should happen on a GPU machine.
+
+**One-click model download.** The settings panel shows a badge per engine (not installed / models not downloaded / ready) and a **Download models** button. The download source is a global option: the **China mirror** (`hf-mirror.com` for the Hugging Face models, Baidu BOS for PaddleOCR — the default) or the **official source**. The weights land in the engine's own cache directory, so an offline deployment is a matter of copying that directory.
+
+**Switching engines.** The new engine applies to PDFs imported from now on. PDFs that were already ingested keep their old parse until you **re-scan the original sources** — the ingest cache records the engine that produced each entry, so a re-scan re-parses them with the new engine.
 
 ### 16. File Deletion with Cascade Cleanup
 

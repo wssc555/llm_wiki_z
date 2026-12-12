@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2, Server } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { invoke } from "@/lib/transport"
 import { Input } from "@/components/ui/input"
@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useWikiStore, type LlmConfig, type ProviderOverride, type ReasoningConfig, type ReasoningMode } from "@/stores/wiki-store"
 import { availableLlmPresets, findLlmPreset, type CustomApiMode, type LlmPreset } from "../llm-presets"
+import { providerIconForPreset, providerIconMaskStyle } from "../provider-icons"
 import { ContextSizeSelector } from "../context-size-selector"
 import { disabledLlmConfig, resolveConfig } from "../preset-resolver"
 import { normalizeEndpoint } from "@/lib/endpoint-normalizer"
@@ -545,6 +546,7 @@ function PresetRow({
   onDelete,
 }: PresetRowProps) {
   const { t } = useTranslation()
+  const providerIcon = providerIconForPreset(preset.id)
   const ov = override ?? {}
   const model = ov.model ?? preset.defaultModel ?? ""
   const apiKey = ov.apiKey ?? ""
@@ -624,6 +626,15 @@ function PresetRow({
           className="min-w-0 flex-1 text-left"
         >
           <div className="flex items-center gap-2">
+            {providerIcon ? (
+              <span
+                aria-hidden="true"
+                className="h-4 w-4 shrink-0 bg-current opacity-70"
+                style={providerIconMaskStyle(providerIcon)}
+              />
+            ) : (
+              <Server aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
+            )}
             <span className="truncate text-sm font-medium">{preset.label}</span>
             {hasConfig && !isActive && (
               <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">

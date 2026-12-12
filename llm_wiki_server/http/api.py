@@ -9,10 +9,13 @@ missing optional module, never a normal code path.
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
+from collections import deque
 from pathlib import Path
 
 import httpx
@@ -20,12 +23,23 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import __version__, config, projects, proxy
+from ..commands import pdf_models, pdf_parse
 from ..commands.project import path_norm
 from ..errors import ApiError
-from ..events import SSE_HEARTBEAT_INTERVAL, EventBus, format_sse
+from ..events import (
+    SSE_HEARTBEAT_INTERVAL,
+    SSE_SHUTDOWN,
+    SSE_TIMEOUT,
+    EventBus,
+    app_shutdown_event,
+    format_sse,
+    wait_sse_item,
+)
 from ..storage import lance
 from ..wiki_pages import write_wiki_page_verified
 from . import security, static_files
+
+logger = logging.getLogger(__name__)
 
 API_PREFIX = "/api/v1"
 MAX_BODY_BYTES = 1024 * 1024
@@ -103,6 +117,22 @@ def _bool_param(request: Request, name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw in ("1", "true", "True")
+
+
+#: PDF engine ids accepted as a preprocessing-cache scope.
+_CACHE_VARIANTS = frozenset({"mineru", "docling", "marker", "paddleocr", "pymupdf", "pdfmux"})
+
+
+def _cache_variant_param(request: Request) -> str | None:
+    """The PDF engine whose preprocessing cache should be used, if any.
+
+    The value ends up in a file name, so only known engine ids are accepted.
+    """
+    raw = security.raw_query_param(request, "engine")
+    if raw is None:
+        return None
+    value = raw.strip().lower()
+    return value if value in _CACHE_VARIANTS else None
 
 
 # ── health ───────────────────────────────────────────────────────────────
@@ -637,7 +667,8 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
         if target_rel == "/text" and method == "GET":
             target = query_path(False)
             extract = _bool_param(request, "extractImages")
-            content = await fs_cmd.read_file(str(target), extract or None)
+            variant = _cache_variant_param(request)
+            content = await fs_cmd.read_file(str(target), extract or None, variant)
             return Response(content=content, media_type="text/plain; charset=utf-8")
 
         if target_rel == "/text" and method in ("PUT", "POST"):
@@ -907,17 +938,18 @@ async def events(request: Request) -> StreamingResponse:
 
     bus = bus_of(request)
     queue = bus.subscribe()
+    shutdown = app_shutdown_event(request.app)
 
     async def stream():
         try:
             while True:
-                try:
-                    name, payload = await asyncio.wait_for(
-                        queue.get(), timeout=SSE_HEARTBEAT_INTERVAL
-                    )
-                except TimeoutError:
+                item = await wait_sse_item(queue, SSE_HEARTBEAT_INTERVAL, shutdown)
+                if item is SSE_SHUTDOWN:
+                    break
+                if item is SSE_TIMEOUT:
                     yield ": keepalive\n\n"
                     continue
+                name, payload = item
                 yield format_sse(name, payload)
         finally:
             bus.unsubscribe(queue)
@@ -1019,6 +1051,125 @@ async def upstream_proxy(request: Request) -> Response:
 # The registry normally hands out UUIDs (``.llm-wiki/project.json``), but the
 # Rust server also accepted a project *path* as the id. A path contains slashes,
 # so a single ``{project_id}`` segment cannot match it once the URL is decoded.
+# ── PDF parsing engines ──────────────────────────────────────────────────
+#
+# These routes are declared *before* the ``/projects/{rest:path}`` catch-all
+# below, otherwise the catch-all would swallow ``pdf-parse``.
+
+
+@router.post(f"{API_PREFIX}/projects/{{project_id}}/pdf-parse")
+async def pdf_parse_document(request: Request, project_id: str) -> JSONResponse:
+    """Parse a PDF with the selected engine.
+
+    Body: ``{"engine": "...", "sourcePath": "...", "options": {...}}``.
+    """
+    project = _resolve_project(request, project_id)
+    body = await read_json(request)
+
+    engine_id = body.get("engine")
+    if not isinstance(engine_id, str) or not engine_id.strip():
+        raise ApiError(400, "Invalid JSON: missing field `engine`")
+    engine_id = engine_id.strip().lower()
+
+    source_path = body.get("sourcePath")
+    if not isinstance(source_path, str) or not source_path.strip():
+        raise ApiError(400, "Invalid JSON: missing field `sourcePath`")
+    source_path = source_path.strip()
+
+    options = body.get("options")
+    if not isinstance(options, dict):
+        options = {}
+
+    # Bounded: a huge PDF through a chatty engine (Docling logs per page) can
+    # emit hundreds of progress messages; only the tail is useful in the
+    # response, so keep the last N and let the logger carry the full history.
+    progress: deque[str] = deque(maxlen=50)
+
+    def _on_progress(message: str) -> None:
+        progress.append(message)
+        logger.info("[pdf-parse] %s: %s", engine_id, message)
+
+    def _parse_in_project() -> pdf_parse.PdfParseResult:
+        """Resolve the source path and parse it. Runs off the event loop."""
+        # The source must live inside the project — the same rule the
+        # filesystem bridge applies, so a parse request cannot read arbitrary
+        # files.
+        project_root = Path(project["path"]).resolve()
+        resolved = Path(source_path).resolve(strict=True)
+        if not resolved.is_relative_to(project_root):
+            raise ApiError(403, "Path is outside the project")
+        return pdf_parse.parse_pdf(engine_id, resolved, options, _on_progress)
+
+    try:
+        result = await asyncio.to_thread(_parse_in_project)
+    except pdf_parse.PdfEngineError as err:
+        raise ApiError(400, str(err)) from err
+    except ApiError:
+        raise
+    except FileNotFoundError as err:
+        raise ApiError(404, str(err)) from err
+    except (ValueError, RuntimeError) as err:
+        raise ApiError(400, str(err)) from err
+
+    return ok(
+        {
+            "engine": result.engine or engine_id,
+            "markdown": result.markdown,
+            "confidence": result.confidence,
+            "progress": list(progress),
+            "images": [
+                {
+                    "name": image.name,
+                    "source": image.source or image.name,
+                    "mime": image.mime,
+                    "data": base64.b64encode(image.data).decode("ascii"),
+                }
+                for image in result.images
+            ],
+        }
+    )
+
+
+@router.get(f"{API_PREFIX}/pdf-engines/status")
+async def pdf_engines_status(request: Request) -> JSONResponse:
+    """Availability + model readiness of every PDF engine."""
+    return ok(pdf_models.all_engine_status())
+
+
+@router.post(f"{API_PREFIX}/pdf-engines/{{engine}}/models/download")
+async def pdf_engine_download_models(request: Request, engine: str) -> JSONResponse:
+    """Start a background model download for ``engine``."""
+    body = await read_json(request)
+    source = body.get("source")
+    source = source if isinstance(source, str) else "official"
+    try:
+        task = pdf_models.start_download(engine, source)
+    except pdf_parse.PdfEngineError as err:
+        raise ApiError(400, str(err)) from err
+    return ok({"task": task})
+
+
+@router.get(f"{API_PREFIX}/pdf-engines/{{engine}}/models/progress")
+async def pdf_engine_download_progress(request: Request, engine: str) -> JSONResponse:
+    """Progress of the model download for ``engine``."""
+    try:
+        pdf_parse.get_adapter(engine)
+    except pdf_parse.PdfEngineError as err:
+        raise ApiError(404, str(err)) from err
+    task = pdf_models.get_task(engine)
+    return ok({"task": task.snapshot() if task else None})
+
+
+@router.post(f"{API_PREFIX}/pdf-engines/{{engine}}/models/cancel")
+async def pdf_engine_cancel_download(request: Request, engine: str) -> JSONResponse:
+    """Cancel a running model download."""
+    try:
+        task = pdf_models.cancel_download(engine)
+    except pdf_parse.PdfEngineError as err:
+        raise ApiError(400, str(err)) from err
+    return ok({"task": task})
+
+
 # This wildcard route re-splits the tail by known action suffixes so both id
 # shapes resolve to the same handlers.
 
