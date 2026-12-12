@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
-import { open } from "@tauri-apps/plugin-dialog"
+import { open } from "@/lib/transport"
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from "@/components/ui/dialog"
@@ -90,7 +90,7 @@ export function CreateProjectDialog({ open: isOpen, onOpenChange, onCreated }: C
       multiple: false,
       title: t("project.browse"),
     })
-    if (selected) {
+    if (selected && typeof selected === "string") {
       markEdited()
       setPath(selected)
     }

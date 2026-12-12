@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#项目变更">项目变更</a> •
   <a href="#这是什么">这是什么？</a> •
   <a href="#我们的修改与新增">功能特性</a> •
   <a href="#技术栈">技术栈</a> •
@@ -21,6 +22,11 @@
 <p align="center">
   <a href="README.md">English</a> | 中文 | <a href="README_JA.md">日本語</a> | <a href="README_KO.md">한국어</a>
 </p>
+
+## 项目变更
+
+- **移除 Tauri 桌面端** —— 不再提供桌面安装包；使用 `start.bat`（Windows）或 `start.sh`（macOS / Linux）启动本地服务，并在浏览器中打开 WebUI。
+- 其余修改均为 Bug 修复和界面优化。
 
 ---
 
@@ -54,9 +60,9 @@
 
 ## 这是什么？
 
-LLM Wiki 是一个跨平台桌面应用，能将你的文档自动转化为有组织、相互关联的知识库。与传统 RAG（每次查询都从头检索和回答）不同，LLM 会从你的资料中**增量构建并维护一个持久化的 Wiki**。知识只编译一次并持续更新，而非每次查询都重新推导。
+LLM Wiki 是一个本地服务 + 浏览器 WebUI 的应用，能将你的文档自动转化为有组织、相互关联的知识库。与传统 RAG（每次查询都从头检索和回答）不同，LLM 会从你的资料中**增量构建并维护一个持久化的 Wiki**。知识只编译一次并持续更新，而非每次查询都重新推导。
 
-本项目基于 [Karpathy 的 LLM Wiki 方法论](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) —— 一套使用 LLM 构建个人知识库的方法论。llm_wiki 由 [nash_su](https://x.com/nash_su) 创建和维护，并在保留核心理念的基础上，将其实现为完整桌面应用，加入了大量增强。
+本项目基于 [Karpathy 的 LLM Wiki 方法论](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) —— 一套使用 LLM 构建个人知识库的方法论。llm_wiki 由 [nash_su](https://x.com/nash_su) 创建和维护，并在保留核心理念的基础上，将其实现为完整的本地 Web 应用，加入了大量增强。
 
 <p align="center">
   <img src="assets/llm_wiki_arch.jpg" width="100%" alt="LLM Wiki 架构图">
@@ -85,9 +91,9 @@ LLM Wiki 是一个跨平台桌面应用，能将你的文档自动转化为有�
 
 ## 我们的修改与新增
 
-### 1. 从命令行到桌面应用
+### 1. 从命令行到 WebUI 应用
 
-原始设计是一个抽象的模式文档，设计上是复制粘贴给 LLM agent 使用的。我们将其构建为**完整的跨平台桌面应用**：
+原始设计是一个抽象的模式文档，设计上是复制粘贴给 LLM agent 使用的。我们将其构建为**完整的浏览器 WebUI 应用**：
 - **三栏布局**：知识树 / 文件树（左）+ 聊天（中）+ 预览（右）
 - **图标侧边栏** —— 在 Wiki、资料源、搜索、图谱、Lint、审核、深度研究、设置之间快速切换
 - **自定义可调面板** —— 左右面板支持拖拽调整大小，带最小/最大约束
@@ -358,15 +364,13 @@ LLM Wiki 是一个跨平台桌面应用，能将你的文档自动转化为有�
 
 - **路径规范化** —— 统一的 `normalizePath()` 在 22+ 个文件中使用，反斜杠 → 正斜杠
 - **Unicode 安全字符串处理** —— 基于字符而非字节的切片（防止中文文件名导致崩溃）
-- **macOS 关闭隐藏** —— 关闭按钮隐藏窗口（程序后台运行），点击 Dock 图标恢复，Cmd+Q 退出
-- **Windows/Linux 关闭确认** —— 关闭时弹出确认对话框，防止误操作导致数据丢失
-- **Tauri v2** —— macOS、Windows、Linux 原生桌面
-- **GitHub Actions CI/CD** —— 自动构建 macOS（Apple Silicon）、Windows（.msi）、Linux（.deb / .AppImage）
+- **浏览器 WebUI** —— macOS、Windows、Linux 上通过无头服务 + 默认浏览器访问
+- **跨平台启动脚本** —— `start.bat`（Windows）和 `start.sh`（macOS / Linux）启动本地服务并打开 WebUI
 
 ### 19. 其他新增
 
 - **国际化** —— 中英文界面（react-i18next）
-- **设置持久化** —— LLM 提供商、API 密钥、模型、上下文大小、语言通过 Tauri Store 保存
+- **设置持久化** —— LLM 提供商、API 密钥、模型、上下文大小、语言保存在服务端应用状态中
 - **Obsidian 配置** —— 自动生成 `.obsidian/` 目录及推荐设置
 - **Markdown 渲染** —— 带边框的 GFM 表格、代码块、聊天和预览中的 wikilink 处理
 - **多 LLM 提供商** —— OpenAI、Anthropic、Google、Ollama、自定义 —— 各有特定的流式传输和请求头
@@ -380,13 +384,13 @@ LLM Wiki 是一个跨平台桌面应用，能将你的文档自动转化为有�
 
 | 层级 | 技术 |
 |------|------|
-| 桌面 | Tauri v2（Rust 后端） |
+| 运行时 | Python 无头服务（FastAPI）+ 浏览器 WebUI |
 | 前端 | React 19 + TypeScript + Vite |
 | UI | shadcn/ui + Tailwind CSS v4 |
 | 编辑器 | Milkdown（基于 ProseMirror 的所见即所得） |
 | 图谱 | sigma.js + graphology + ForceAtlas2 |
 | 搜索 | 分词搜索 + 图谱关联度 + 可选向量（LanceDB） |
-| 向量数据库 | LanceDB（Rust，嵌入式，可选） |
+| 向量数据库 | LanceDB（Python，嵌入式，可选） |
 | 文档解析 | pdf-extract + MinerU 云端/本地 + docx-rs + calamine + EPUB/MOBI 提取 |
 | 国际化 | react-i18next |
 | 状态管理 | Zustand |
@@ -395,27 +399,26 @@ LLM Wiki 是一个跨平台桌面应用，能将你的文档自动转化为有�
 
 ## 安装
 
-### 预编译二进制文件
+### 使用 start.bat / start.sh 启动
 
-从 [Releases](https://github.com/nashsu/llm_wiki/releases) 下载：
-- **macOS**：`.dmg`（Apple Silicon）
-- **Windows**：`.msi`
-- **Linux**：`.deb` / `.AppImage`
-
-### 从源码构建
+前置条件：Node.js 20+、Python 3.12、uv。项目不再提供桌面安装包。
 
 ```bash
-# 前置条件：Node.js 20+, Rust 1.88+, protoc
-#   macOS：  brew install protobuf
-#   Linux：  sudo apt install protobuf-compiler
-#   Windows：choco install protoc
 git clone https://github.com/nashsu/llm_wiki.git
 cd llm_wiki
 npm install
-npm --prefix mcp-server ci && npm run mcp:build   # mcp-server/dist 会作为 Tauri 资源打包
-npm run tauri dev      # 开发模式
-npm run tauri build    # 生产构建
+npm --prefix mcp-server ci && npm run mcp:build   # 可选：构建 MCP Server
+uv sync
 ```
+
+在项目根目录启动本地服务，WebUI 地址为 `http://127.0.0.1:19828`，脚本会自动打开默认浏览器：
+
+```bash
+./start.sh    # macOS / Linux —— Ctrl+C 停止
+start.bat     # Windows —— 关闭控制台窗口停止
+```
+
+两个脚本都会先执行 `npm run build`（缺少 `node_modules/` 时自动安装依赖），确保首次启动即可使用 WebUI。设置 `LLM_WIKI_SKIP_BUILD=1` 可跳过构建、复用现有 `dist/`。
 
 ### Chrome 扩展
 

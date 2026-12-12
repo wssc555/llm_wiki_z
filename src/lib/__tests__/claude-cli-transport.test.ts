@@ -1,6 +1,6 @@
 import { beforeEach, describe, it, expect, vi } from "vitest"
 
-const tauriMocks = vi.hoisted(() => {
+const transportMocks = vi.hoisted(() => {
   const listeners: Record<string, (event: { payload: unknown }) => void> = {}
   return {
     invoke: vi.fn(async (_command: string, _payload?: unknown): Promise<unknown> => undefined),
@@ -19,12 +19,9 @@ const tauriMocks = vi.hoisted(() => {
   }
 })
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: tauriMocks.invoke,
-}))
-
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: tauriMocks.listen,
+vi.mock("@/lib/transport", () => ({
+  invoke: transportMocks.invoke,
+  listen: transportMocks.listen,
 }))
 
 import {
@@ -39,8 +36,8 @@ import { useWikiStore } from "@/stores/wiki-store"
 
 beforeEach(() => {
   vi.clearAllMocks()
-  tauriMocks.reset()
-  tauriMocks.invoke.mockResolvedValue(undefined)
+  transportMocks.reset()
+  transportMocks.invoke.mockResolvedValue(undefined)
   useWikiStore.setState({
     project: {
       id: "project-1",
@@ -179,7 +176,7 @@ describe("streamClaudeCodeCli", () => {
     }
     let settled = false
     let resolveSpawn: (() => void) | undefined
-    tauriMocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => {
+    transportMocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => {
       resolveSpawn = resolve
     }))
 
@@ -199,9 +196,9 @@ describe("streamClaudeCodeCli", () => {
     })
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
-    expect(tauriMocks.invoke).toHaveBeenCalledWith(
+    expect(transportMocks.invoke).toHaveBeenCalledWith(
       "claude_cli_spawn",
       expect.objectContaining({
         model: "claude-sonnet-4-6",
@@ -212,7 +209,7 @@ describe("streamClaudeCodeCli", () => {
 
     expect(resolveSpawn).toBeTypeOf("function")
     let spawnSettled = false
-    void Promise.resolve(tauriMocks.invoke.mock.results[0]?.value).then(() => {
+    void Promise.resolve(transportMocks.invoke.mock.results[0]?.value).then(() => {
       spawnSettled = true
     })
     resolveSpawn?.()
@@ -220,8 +217,8 @@ describe("streamClaudeCodeCli", () => {
     expect(spawnSettled).toBe(true)
     expect(settled).toBe(false)
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `claude-cli:${payload.streamId}`,
       JSON.stringify({
         type: "stream_event",
@@ -231,7 +228,7 @@ describe("streamClaudeCodeCli", () => {
         },
       }),
     )
-    tauriMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
+    transportMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
 
     await stream
 
@@ -262,21 +259,21 @@ describe("streamClaudeCodeCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+      expect(transportMocks.invoke).toHaveBeenCalledWith(
         "claude_cli_spawn",
         expect.objectContaining({ isolateLocalConfig: true }),
       )
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `claude-cli:${payload.streamId}`,
       JSON.stringify({
         type: "assistant",
         message: { content: [{ type: "text", text: "ok" }] },
       }),
     )
-    tauriMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
+    transportMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
 
     await stream
   })
@@ -302,21 +299,21 @@ describe("streamClaudeCodeCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+      expect(transportMocks.invoke).toHaveBeenCalledWith(
         "claude_cli_spawn",
         expect.objectContaining({ workingDirectory: "/Users/me/wiki-project" }),
       )
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `claude-cli:${payload.streamId}`,
       JSON.stringify({
         type: "assistant",
         message: { content: [{ type: "text", text: "ok" }] },
       }),
     )
-    tauriMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
+    transportMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
 
     await stream
   })
@@ -342,8 +339,8 @@ describe("streamClaudeCodeCli", () => {
       callbacks,
     )
 
-    expect(tauriMocks.invoke).not.toHaveBeenCalledWith("claude_cli_spawn", expect.anything())
-    expect(tauriMocks.listen).not.toHaveBeenCalled()
+    expect(transportMocks.invoke).not.toHaveBeenCalledWith("claude_cli_spawn", expect.anything())
+    expect(transportMocks.listen).not.toHaveBeenCalled()
     expect(callbacks.onError).toHaveBeenCalledTimes(1)
     expect(callbacks.onError.mock.calls[0]?.[0]).toMatchObject({
       message: expect.stringMatching(/working directory/),
@@ -371,11 +368,11 @@ describe("streamClaudeCodeCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(`claude-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
 
     await stream
 
@@ -412,8 +409,8 @@ describe("streamClaudeCodeCli", () => {
       controller.signal,
     )
 
-    expect(tauriMocks.invoke).not.toHaveBeenCalled()
-    expect(tauriMocks.listen).not.toHaveBeenCalled()
+    expect(transportMocks.invoke).not.toHaveBeenCalled()
+    expect(transportMocks.listen).not.toHaveBeenCalled()
     expect(callbacks.onDone).toHaveBeenCalledTimes(1)
     expect(callbacks.onError).not.toHaveBeenCalled()
   })

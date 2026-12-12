@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#プロジェクトの変更">変更履歴</a> •
   <a href="#これは何ですか">これは何ですか？</a> •
   <a href="#変更点と追加機能">主な機能</a> •
   <a href="#技術スタック">技術スタック</a> •
@@ -21,6 +22,11 @@
 <p align="center">
   <a href="README.md">English</a> | <a href="README_CN.md">中文</a> | 日本語 | <a href="README_KO.md">한국어</a>
 </p>
+
+## プロジェクトの変更
+
+- **Tauri デスクトップアプリを廃止** —— デスクトップ用インストーラーの提供を終了しました。`start.bat`（Windows）または `start.sh`（macOS / Linux）でローカルサービスを起動し、ブラウザで WebUI を開いてください。
+- その他の変更はすべてバグ修正と UI 改善です。
 
 ---
 
@@ -54,9 +60,9 @@
 
 ## これは何ですか？
 
-LLM Wiki は、手元の文書を整理された相互リンク付きの知識ベースへ自動変換するクロスプラットフォームのデスクトップアプリです。従来の RAG のように毎回ゼロから検索して回答するのではなく、LLM が資料から**永続的な Wiki を増分的に構築・維持**します。知識は一度コンパイルされた後は継続的に更新され、質問のたびに再推論する必要はありません。
+LLM Wiki は、手元の文書を整理された相互リンク付きの知識ベースへ自動変換する、ローカルサービス＋ブラウザ WebUI のアプリです。従来の RAG のように毎回ゼロから検索して回答するのではなく、LLM が資料から**永続的な Wiki を増分的に構築・維持**します。知識は一度コンパイルされた後は継続的に更新され、質問のたびに再推論する必要はありません。
 
-このプロジェクトは、LLM を使ってパーソナル知識ベースを構築する方法論である [Karpathy の LLM Wiki パターン](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) に基づいています。llm_wiki は [nash_su](https://x.com/nash_su) によって作成・メンテナンスされ、コアアイデアを実用的なデスクトップアプリとして実装し、大幅な拡張を加えています。
+このプロジェクトは、LLM を使ってパーソナル知識ベースを構築する方法論である [Karpathy の LLM Wiki パターン](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) に基づいています。llm_wiki は [nash_su](https://x.com/nash_su) によって作成・メンテナンスされ、コアアイデアをローカル Web アプリとして実装し、大幅な拡張を加えています。
 
 <p align="center">
   <img src="assets/llm_wiki_arch.jpg" width="100%" alt="LLM Wiki アーキテクチャ">
@@ -85,9 +91,9 @@ LLM Wiki は、手元の文書を整理された相互リンク付きの知識�
 
 ## 変更点と追加機能
 
-### 1. CLI からデスクトップアプリへ
+### 1. CLI から WebUI アプリへ
 
-元の設計は、LLM エージェントにコピーして使う想定の抽象的なパターン文書でした。本プロジェクトでは、それを**完全なクロスプラットフォームのデスクトップアプリ**として実装しています。
+元の設計は、LLM エージェントにコピーして使う想定の抽象的なパターン文書でした。本プロジェクトでは、それを**ブラウザで動くローカル Web アプリ**として実装しています。
 
 - **3 カラムレイアウト**: 知識ツリー / ファイルツリー（左）+ チャット（中央）+ プレビュー（右）
 - **アイコンサイドバー** — Wiki、ソース、検索、グラフ、Lint、レビュー、Deep Research、設定をワンクリックで切り替え
@@ -366,15 +372,12 @@ LLM Wiki は、手元の文書を整理された相互リンク付きの知識�
 
 - **パス正規化** — 22 以上のファイルで統一の `normalizePath()` を利用し、バックスラッシュ → スラッシュに変換
 - **Unicode セーフな文字列処理** — バイトベースではなく文字ベースでスライス（CJK ファイル名でのクラッシュを防止）
-- **macOS のクローズ＝隠す** — 閉じるボタンでウィンドウを隠す（アプリはバックグラウンドで継続）。Dock アイコンクリックで復元、Cmd+Q で終了
-- **Windows / Linux の終了確認** — 終了時に確認ダイアログを表示し、誤操作によるデータ消失を防止
-- **Tauri v2** — macOS、Windows、Linux のネイティブデスクトップ
-- **GitHub Actions による CI/CD** — macOS（Apple Silicon）、Windows（.msi）、Linux（.deb / .AppImage）の自動ビルド
+- **クロスプラットフォーム起動スクリプト** — `start.bat`（Windows）と `start.sh`（macOS / Linux）でローカルサービスを起動し、WebUI を開く
 
 ### 19. その他の追加機能
 
 - **多言語対応** — 英語と中国語の UI（react-i18next）
-- **設定の永続化** — LLM プロバイダー、API キー、モデル、コンテキストサイズ、言語を Tauri Store で保存
+- **設定の永続化** — LLM プロバイダー、API キー、モデル、コンテキストサイズ、言語をサーバー側のアプリ状態に保存
 - **Obsidian 設定** — 推奨設定入りの `.obsidian/` ディレクトリを自動生成
 - **Markdown レンダリング** — 枠線付きの GFM テーブル、整形されたコードブロック、チャットとプレビュー内での wikilink 処理
 - **マルチプロバイダー LLM 対応** — OpenAI、Anthropic、Google、Ollama、カスタム。プロバイダーごとにストリーミングとヘッダーを調整
@@ -388,7 +391,7 @@ LLM Wiki は、手元の文書を整理された相互リンク付きの知識�
 
 | レイヤー | 技術 |
 |----------|------|
-| デスクトップ | Tauri v2（Rust バックエンド） |
+| ランタイム | Python ヘッドレスサービス（FastAPI）+ ブラウザ WebUI |
 | フロントエンド | React 19 + TypeScript + Vite |
 | UI | shadcn/ui + Tailwind CSS v4 |
 | エディタ | Milkdown（ProseMirror ベースの WYSIWYG） |
@@ -403,28 +406,26 @@ LLM Wiki は、手元の文書を整理された相互リンク付きの知識�
 
 ## インストール
 
-### ビルド済みバイナリ
+### start.bat / start.sh で起動
 
-[Releases](https://github.com/nashsu/llm_wiki/releases) からダウンロードできます。
-
-- **macOS**: `.dmg`（Apple Silicon）
-- **Windows**: `.msi`
-- **Linux**: `.deb` / `.AppImage`
-
-### ソースからビルド
+前提条件: Node.js 20+、Python 3.12、uv。デスクトップ用インストーラーは提供されません。
 
 ```bash
-# 前提条件: Node.js 20+, Rust 1.88+, protoc
-#   macOS:   brew install protobuf
-#   Linux:   sudo apt install protobuf-compiler
-#   Windows: choco install protoc
 git clone https://github.com/nashsu/llm_wiki.git
 cd llm_wiki
 npm install
-npm --prefix mcp-server ci && npm run mcp:build   # mcp-server/dist は Tauri リソースとして同梱されます
-npm run tauri dev      # 開発モード
-npm run tauri build    # 本番ビルド
+npm --prefix mcp-server ci && npm run mcp:build   # 任意: MCP Server をビルド
+uv sync
 ```
+
+プロジェクトのルートでローカルサービスを起動します。WebUI は `http://127.0.0.1:19828` で配信され、既定のブラウザが自動で開きます。
+
+```bash
+./start.sh    # macOS / Linux — Ctrl+C で停止
+start.bat     # Windows — コンソールを閉じると停止
+```
+
+どちらのスクリプトも最初に `npm run build` を実行します（`node_modules/` が無い場合は依存関係を自動インストール）。そのため初回起動から WebUI が利用できます。既存の `dist/` を使い回す場合は `LLM_WIKI_SKIP_BUILD=1` を設定してください。
 
 ### Chrome 拡張
 

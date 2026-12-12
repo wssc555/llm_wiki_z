@@ -14,7 +14,7 @@
  * covers 95% of the value.
  */
 
-import { getHttpFetch, isFetchNetworkError } from "./tauri-fetch"
+import { getHttpFetch, isFetchNetworkError } from "./http-fetch"
 
 /** The subset of the GitHub release API response we care about. */
 /**

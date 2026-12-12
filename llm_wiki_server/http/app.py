@@ -1,0 +1,163 @@
+"""ASGI application assembly.
+
+The Rust server hand-rolled its request pipeline on ``tiny_http``; here the same
+order is expressed as one HTTP middleware:
+
+1. CORS preflight (``OPTIONS``) — never rate limited, never authenticated;
+2. body-size cap from ``Content-Length`` (413 before reading a byte);
+3. kill switch (``apiConfig.enabled == false`` → 503, ``/health`` exempt);
+4. token check (``allowUnauthenticated`` relaxes reads only);
+5. rate limit (120 req/s, ``/health`` and static assets exempt).
+
+Static assets skip 2–5: one page load legitimately fires dozens of requests and
+the bundle itself carries no secrets (only loopback ``index.html`` does).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .. import config
+from ..errors import ApiError
+from ..events import EventBus
+from . import api, dialog, file_history, maintenance, security
+
+API_PREFIX = api.API_PREFIX
+
+_SERVICE_PREFIX = f"{API_PREFIX}/projects/"
+_API_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+
+#: Uploaded project archives (Settings → Maintenance → Import) — the only
+#: endpoint that legitimately carries a large binary body.
+MAX_IMPORT_ARCHIVE_BODY_BYTES = 512 * 1024 * 1024
+
+
+def _body_limit(method: str, path: str) -> int:
+    if method == "POST" and path.endswith("/chat"):
+        return api.MAX_CHAT_BODY_BYTES
+    if method == "POST" and path.endswith("/pages/write"):
+        return api.MAX_PAGE_WRITE_BODY_BYTES
+    if method in ("PUT", "POST") and path.endswith("/fs/text"):
+        return api.MAX_FILE_CONTENT_BYTES
+    if method == "POST" and path.endswith("/import-archive"):
+        return MAX_IMPORT_ARCHIVE_BODY_BYTES
+    return api.MAX_BODY_BYTES
+
+
+def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAPI:
+    app = FastAPI(
+        title="LLM Wiki",
+        version=_service_version(),
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.settings = settings
+    app.state.events = bus or EventBus()
+    app.state.api_status = "running"
+    app.state.limiter = security.RateLimiter()
+
+    @app.middleware("http")
+    async def pipeline(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        path = request.url.path
+        method = request.method
+        origin = request.headers.get("origin")
+
+        if method == "OPTIONS":
+            headers = security.api_cors_headers(origin)
+            headers["Access-Control-Max-Age"] = "600"
+            return Response(status_code=204, headers=headers)
+
+        is_api = path.startswith(API_PREFIX)
+        is_health = path in ("/health", f"{API_PREFIX}/health")
+
+        if is_api or is_health:
+            declared = request.headers.get("content-length")
+            if (
+                declared is not None
+                and declared.isdigit()
+                and int(declared) > _body_limit(method, path)
+            ):
+                return _error(413, "Request body is too large", origin)
+
+            if not is_health:
+                if not config.api_enabled(settings):
+                    return _error(
+                        503, "API server is disabled in Settings → API Server", origin
+                    )
+                if not security.is_authorized(settings, request):
+                    return _error(401, "Unauthorized", origin)
+                limiter: security.RateLimiter = request.app.state.limiter
+                if limiter.should_limit(path) and not limiter.allow():
+                    return _error(429, "Too many requests", origin)
+
+        # Rust answers unsupported methods with the JSON envelope, never
+        # Starlette's ``{"detail": ...}``: API paths accept the five verbs above,
+        # everything else is a GET/HEAD-only static asset.
+        if not is_health:
+            allowed = _API_METHODS if is_api else ("GET", "HEAD")
+            if method not in allowed:
+                return _error(405, "Method not allowed", origin)
+
+        return await call_next(request)
+
+    # `dialog.router` must be registered BEFORE `api.router`: api ends with a
+    # `{rest:path}` catch-all that would swallow `/api/v1/dialog/*` into a
+    # JSON 404 otherwise (route matching follows include order).
+    app.include_router(dialog.router)
+    # Same story for maintenance (concrete `/projects/{id}/rebuild-index`,
+    # `/export-archive`, `/import-archive` routes).
+    app.include_router(maintenance.router)
+    # And for file history (Settings → Maintenance history card, editor
+    # version panel): concrete `/projects/{id}/file-history/*` routes.
+    app.include_router(file_history.router)
+    # `api.router` owns the whole `/api/v1/projects/{rest}` namespace: it ends
+    # with a wildcard dispatcher that parses the action suffix and delegates to
+    # `reviews` / `graph`. Registering those modules' routers here as well would
+    # be dead code — the wildcard matches first for every id shape.
+    app.include_router(api.router)
+
+    @app.exception_handler(ApiError)
+    async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+        return _error(exc.status, exc.message, request.headers.get("origin"))
+
+    # Starlette answers router-level mismatches (e.g. GET /api/v1/proxy, which
+    # is POST-only) with ``{"detail": ...}``. The Rust server always speaks the
+    # JSON envelope, so remap every HTTPException through it.
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        message = str(exc.detail) if exc.detail else "Request failed"
+        return _error(exc.status_code, message, request.headers.get("origin"))
+
+    @app.exception_handler(LookupError)
+    async def lookup_error_handler(request: Request, exc: LookupError) -> JSONResponse:
+        return _error(404, str(exc), request.headers.get("origin"))
+
+    @app.exception_handler(Exception)
+    async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
+        import logging
+
+        logging.getLogger(__name__).exception("Unhandled API error on %s", request.url.path)
+        return _error(500, "Internal API server error", request.headers.get("origin"))
+
+    return app
+
+
+def _error(status: int, message: str, origin: str | None) -> JSONResponse:
+    return JSONResponse(
+        {"ok": False, "error": message},
+        status_code=status,
+        headers=security.api_cors_headers(origin),
+    )
+
+
+def _service_version() -> str:
+    from .. import __version__
+
+    return __version__

@@ -1,7 +1,18 @@
 import { useEffect, useState } from "react"
-import { FolderOpen, Plus, Clock, X } from "lucide-react"
+import { FolderOpen, Plus, Clock, X, Languages } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { getRecentProjects, removeFromRecentProjects } from "@/lib/project-store"
+import {
+  Select,
+  SelectTrigger,
+  SelectValue,
+  SelectPortal,
+  SelectPositioner,
+  SelectPopup,
+  SelectItem,
+  SelectItemText,
+} from "@/components/ui/select"
+import { getRecentProjects, removeFromRecentProjects, saveLanguage } from "@/lib/project-store"
+import { UI_LANGUAGES } from "@/lib/ui-languages"
 import type { WikiProject } from "@/types/wiki"
 import { useTranslation } from "react-i18next"
 
@@ -16,12 +27,17 @@ export function WelcomeScreen({
   onOpenProject,
   onSelectProject,
 }: WelcomeScreenProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [recentProjects, setRecentProjects] = useState<WikiProject[]>([])
 
   useEffect(() => {
     getRecentProjects().then(setRecentProjects).catch(() => {})
   }, [])
+
+  async function handleLanguageChange(lang: string) {
+    await i18n.changeLanguage(lang)
+    await saveLanguage(lang).catch(() => {})
+  }
 
   async function handleRemoveRecent(e: React.MouseEvent, path: string) {
     e.stopPropagation()
@@ -30,8 +46,36 @@ export function WelcomeScreen({
     setRecentProjects(updated)
   }
 
+  const currentLang =
+    UI_LANGUAGES.find(
+      (l) => i18n.language === l.value || i18n.language.startsWith(`${l.value}-`),
+    )?.value ?? UI_LANGUAGES[0].value
+
   return (
-    <div className="flex h-full items-center justify-center bg-background">
+    <div className="relative flex h-full items-center justify-center bg-background">
+      <div className="absolute right-4 top-4 flex items-center gap-2">
+        <Languages className="h-4 w-4 text-muted-foreground" aria-hidden />
+        <Select
+          value={currentLang}
+          onValueChange={(value) => handleLanguageChange(String(value))}
+          items={UI_LANGUAGES}
+        >
+          <SelectTrigger className="w-28">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectPortal>
+            <SelectPositioner align="end">
+              <SelectPopup>
+                {UI_LANGUAGES.map((l) => (
+                  <SelectItem key={l.value} value={l.value}>
+                    <SelectItemText>{l.label}</SelectItemText>
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </SelectPositioner>
+          </SelectPortal>
+        </Select>
+      </div>
       <div className="flex flex-col items-center gap-8 px-4">
         <div className="text-center">
           <h1 className="text-3xl font-bold">{t("app.title")}</h1>

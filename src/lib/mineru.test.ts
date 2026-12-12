@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const mockHttpFetch = vi.fn<(url: string, opts?: RequestInit) => Promise<Response>>()
 
-vi.mock("@/lib/tauri-fetch", () => ({
+vi.mock("@/lib/http-fetch", () => ({
   getHttpFetch: () => Promise.resolve(mockHttpFetch),
 }))
 

@@ -29,7 +29,9 @@
     "settingsShortcut": " (Cmd/Ctrl+,)",
     "switchProject": "Cambia progetto",
     "updateAvailable": "Aggiornamento disponibile",
-    "updateAvailableSuffix": " · aggiorna"
+    "updateAvailableSuffix": " · aggiorna",
+    "expandSidebar": "Espandi navigazione",
+    "collapseSidebar": "Comprimi navigazione"
   },
   "updateBanner": {
     "message": "La versione {{version}} è disponibile",
@@ -545,7 +547,9 @@
           "add": "Aggiungi un provider personalizzato",
           "defaultName": "Provider personalizzato {{number}}",
           "name": "Nome del provider",
-          "delete": "Elimina il provider personalizzato"
+          "delete": "Elimina il provider personalizzato",
+          "dialogTitle": "Aggiungi provider personalizzato",
+          "dialogDescription": "Compila i dettagli dell'endpoint; le opzioni avanzate si modificano in seguito espandendo questa voce."
         },
         "expand": "Espandi la configurazione",
         "collapse": "Comprimi",
@@ -921,6 +925,7 @@
           "import": "Importa un progetto",
           "rebuilt": "Indice ricostruito con {{pages}} pagine in {{groups}} gruppi.",
           "exported": "Progetto esportato in {{path}}",
+          "exportDownloaded": "Download di {{name}} avviato",
           "imported": "{{name}} importato. Cambia progetto per aprirlo."
         },
         "history": {

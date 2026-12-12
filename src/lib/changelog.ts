@@ -11,8 +11,7 @@
  *     CI tweaks, and pure test work go in commit messages, not
  *     here — keep this readable for end users.
  *   - When releasing a new version: prepend a new entry with the
- *     same shape, then bump package.json / tauri.conf.json /
- *     Cargo.toml / Cargo.lock as usual.
+ *     same shape, then bump package.json as usual.
  */
 
 export interface ChangelogEntry {

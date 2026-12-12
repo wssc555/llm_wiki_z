@@ -1,11 +1,11 @@
 import type { LlmConfig } from "@/stores/wiki-store"
 import { isAzureOpenAiEndpoint } from "@/lib/azure-openai"
 import { getProviderConfig, type RequestOverrides } from "./llm-providers"
-import { getHttpFetch, isFetchNetworkError } from "./tauri-fetch"
+import { getHttpFetch, isFetchNetworkError } from "./http-fetch"
 import { countReasoningCharsInLine, extractReasoningTextFromLine } from "./reasoning-detector"
 
 export type { ChatMessage, ContentBlock, RequestOverrides } from "./llm-providers"
-export { isFetchNetworkError } from "./tauri-fetch"
+export { isFetchNetworkError } from "./http-fetch"
 
 export interface StreamCallbacks {
   onToken: (token: string) => void

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const storage = vi.hoisted(() => new Map<string, unknown>())
 const save = vi.hoisted(() => vi.fn(async () => undefined))
 
-vi.mock("@tauri-apps/plugin-store", () => ({
+vi.mock("@/lib/transport", () => ({
   load: vi.fn(async () => ({
     get: async <T>(key: string) => storage.get(key) as T | undefined,
     set: async (key: string, value: unknown) => {

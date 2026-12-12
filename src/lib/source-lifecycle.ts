@@ -7,6 +7,7 @@ import {
   listDirectory,
   readFile,
   writeFile,
+  writeFileBase64,
 } from "@/commands/fs"
 import type { WikiProject, FileNode } from "@/types/wiki"
 import type { LlmConfig } from "@/stores/wiki-store"
@@ -371,6 +372,79 @@ export async function importSourceFiles(
   })
 
   return { imported: importedPaths, skipped }
+}
+
+/**
+ * Browser variant of {@link importSourceFiles}. The WebUI has no native
+ * file picker, so the caller hands over browser `File` objects (from an
+ * `<input type="file">`) and each one is written into `raw/sources` as
+ * base64 over the HTTP transport. Applies the same filter chain and
+ * ingest-enqueue behavior as the desktop import.
+ */
+export async function importBrowserFiles(
+  project: WikiProject,
+  files: File[],
+  llmConfig: LlmConfig,
+  sourceWatchConfig?: SourceWatchConfig,
+): Promise<SourceImportResult> {
+  const pp = normalizePath(project.path)
+  const importedPaths: string[] = []
+  const skipped: SkippedSourceImport[] = []
+  const cfg = normalizeSourceWatchConfig(sourceWatchConfig)
+  // Same intent rule as the desktop import: a file the user picked
+  // explicitly must bypass the watcher's includeExtensions allow-list.
+  const explicitImportConfig = { ...cfg, includeExtensions: [] }
+  const maxBytes = cfg.maxFileSizeMb * 1024 * 1024
+
+  // A fresh project may not have raw/sources yet; the write below would
+  // 404 without it.
+  await createDirectory(`${pp}/raw/sources`).catch(() => {})
+
+  for (const file of files) {
+    const name = file.name || "unknown"
+    const relPath = `raw/sources/${name}`
+    if (isSensitiveConfigSourceFile(relPath)) {
+      skipped.push({ name, reason: "sensitive-config" })
+      continue
+    }
+    if (!isPathAllowedBySourceWatch(relPath, explicitImportConfig)) {
+      skipped.push({ name, reason: "excluded" })
+      continue
+    }
+    if (!isIngestableSourcePath(relPath)) {
+      skipped.push({ name, reason: "unsupported-type" })
+      continue
+    }
+    if (file.size > maxBytes) {
+      skipped.push({ name, reason: "too-large", detail: formatMegabytes(file.size) })
+      continue
+    }
+    const destPath = await getUniqueDestPath(`${pp}/raw/sources`, name)
+    try {
+      await writeFileBase64(destPath, await fileToBase64(file))
+      importedPaths.push(destPath)
+    } catch (err) {
+      console.error(`Failed to import ${name}:`, err)
+      skipped.push({ name, reason: "copy-failed", detail: errorDetail(err) })
+    }
+  }
+
+  await enqueueSourceIngest(project, importedPaths, llmConfig, {
+    parsingConcurrency: cfg.parsingConcurrency,
+  })
+
+  return { imported: importedPaths, skipped }
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  // Chunked conversion keeps large files off the argument-size limit.
+  const chunk = 0x8000
+  let binary = ""
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
 }
 
 export async function importSourceFolder(

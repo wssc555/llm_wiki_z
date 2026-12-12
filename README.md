@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#project-changes">Changes</a> •
   <a href="#what-is-this">What is this?</a> •
   <a href="#what-we-changed--added">Features</a> •
   <a href="#tech-stack">Tech Stack</a> •
@@ -21,6 +22,11 @@
 <p align="center">
   English | <a href="README_CN.md">中文</a> | <a href="README_JA.md">日本語</a> | <a href="README_KO.md">한국어</a>
 </p>
+
+## Project Changes
+
+- **Removed the Tauri desktop app** — desktop installers are no longer shipped. Run `start.bat` (Windows) or `start.sh` (macOS / Linux) to start the local service, then open the WebUI in your browser.
+- All other changes are bug fixes and UI improvements.
 
 ---
 
@@ -54,9 +60,9 @@
 
 ## What is this?
 
-LLM Wiki is a cross-platform desktop application that turns your documents into an organized, interlinked knowledge base — automatically. Instead of traditional RAG (retrieve-and-answer from scratch every time), the LLM **incrementally builds and maintains a persistent wiki** from your sources. Knowledge is compiled once and kept current, not re-derived on every query.
+LLM Wiki is a local service with a browser WebUI that turns your documents into an organized, interlinked knowledge base — automatically. Instead of traditional RAG (retrieve-and-answer from scratch every time), the LLM **incrementally builds and maintains a persistent wiki** from your sources. Knowledge is compiled once and kept current, not re-derived on every query.
 
-This project is based on [Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) — a methodology for building personal knowledge bases using LLMs. llm_wiki is created and maintained by [nash_su](https://x.com/nash_su), who implemented the core ideas as a full desktop application with significant enhancements.
+This project is based on [Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) — a methodology for building personal knowledge bases using LLMs. llm_wiki is created and maintained by [nash_su](https://x.com/nash_su), who implemented the core ideas as a full local web application with significant enhancements.
 
 <p align="center">
   <img src="assets/llm_wiki_arch.jpg" width="100%" alt="LLM Wiki Architecture">
@@ -85,9 +91,9 @@ The core architecture follows Karpathy's design faithfully:
 
 ## What We Changed & Added
 
-### 1. From CLI to Desktop Application
+### 1. From CLI to WebUI Application
 
-The original is an abstract pattern document designed to be copy-pasted to an LLM agent. We built it into a **full cross-platform desktop application** with:
+The original is an abstract pattern document designed to be copy-pasted to an LLM agent. We built it into a **full browser-based application** with:
 - **Three-column layout**: Knowledge Tree / File Tree (left) + Chat (center) + Preview (right)
 - **Icon sidebar** for switching between Wiki, Sources, Search, Graph, Lint, Review, Deep Research, Settings
 - **Custom resizable panels** — drag-to-resize left and right panels with min/max constraints
@@ -358,15 +364,13 @@ The original is platform-agnostic (abstract pattern). We handle concrete cross-p
 
 - **Path normalization** — unified `normalizePath()` used across 22+ files, backslash → forward slash
 - **Unicode-safe string handling** — char-based slicing instead of byte-based (prevents crashes on CJK filenames)
-- **macOS close-to-hide** — close button hides window (app stays running in background), click dock icon to restore, Cmd+Q to quit
-- **Windows/Linux close confirmation** — confirmation dialog before quitting to prevent accidental data loss
-- **Tauri v2** — native desktop on macOS, Windows, Linux
-- **GitHub Actions CI/CD** — automated builds for macOS (Apple Silicon), Windows (.msi), Linux (.deb / .AppImage)
+- **Browser WebUI** — headless service + default browser on macOS, Windows, Linux
+- **Cross-platform launch scripts** — `start.bat` (Windows) and `start.sh` (macOS / Linux) start the service and open the WebUI
 
 ### 19. Other Additions
 
 - **i18n** — English + Chinese interface (react-i18next)
-- **Settings persistence** — LLM provider, API key, model, context size, language saved via Tauri Store
+- **Settings persistence** — LLM provider, API key, model, context size, language saved in server-side app state
 - **Obsidian config** — auto-generated `.obsidian/` directory with recommended settings
 - **Markdown rendering** — GFM tables with borders, proper code blocks, wikilink processing in chat and preview
 - **Multi-provider LLM support** — OpenAI, Anthropic, Google, Ollama, Custom — each with provider-specific streaming and headers
@@ -380,13 +384,13 @@ The original is platform-agnostic (abstract pattern). We handle concrete cross-p
 
 | Layer | Technology |
 |-------|-----------|
-| Desktop | Tauri v2 (Rust backend) |
+| Runtime | Python headless service (FastAPI) + browser WebUI |
 | Frontend | React 19 + TypeScript + Vite |
 | UI | shadcn/ui + Tailwind CSS v4 |
 | Editor | Milkdown (ProseMirror-based WYSIWYG) |
 | Graph | sigma.js + graphology + ForceAtlas2 |
 | Search | Tokenized search + graph relevance + optional vector (LanceDB) |
-| Vector DB | LanceDB (Rust, embedded, optional) |
+| Vector DB | LanceDB (Python, embedded, optional) |
 | Documents | pdf-extract + MinerU Cloud/Local + docx-rs + calamine + EPUB/MOBI extraction |
 | i18n | react-i18next |
 | State | Zustand |
@@ -395,27 +399,26 @@ The original is platform-agnostic (abstract pattern). We handle concrete cross-p
 
 ## Installation
 
-### Pre-built Binaries
+### Launch with start.bat / start.sh
 
-Download from [Releases](https://github.com/nashsu/llm_wiki/releases):
-- **macOS**: `.dmg` (Apple Silicon)
-- **Windows**: `.msi`
-- **Linux**: `.deb` / `.AppImage`
-
-### Build from Source
+Prerequisites: Node.js 20+, Python 3.12, uv. No desktop installers are provided.
 
 ```bash
-# Prerequisites: Node.js 20+, Rust 1.88+, protoc
-#   macOS:  brew install protobuf
-#   Linux:  sudo apt install protobuf-compiler
-#   Windows: choco install protoc
 git clone https://github.com/nashsu/llm_wiki.git
 cd llm_wiki
 npm install
-npm --prefix mcp-server ci && npm run mcp:build   # mcp-server/dist is bundled as a Tauri resource
-npm run tauri dev      # Development
-npm run tauri build    # Production build
+npm --prefix mcp-server ci && npm run mcp:build   # optional MCP server
+uv sync
 ```
+
+Start the local service from the project root; it serves the WebUI at `http://127.0.0.1:19828` and opens your default browser:
+
+```bash
+./start.sh    # macOS / Linux — Ctrl+C to stop
+start.bat     # Windows — close the console window to stop
+```
+
+Both scripts run `npm run build` first (installing dependencies automatically if `node_modules/` is missing), so the WebUI works on first launch. Set `LLM_WIKI_SKIP_BUILD=1` to reuse an existing `dist/` build.
 
 ### Chrome Extension
 
@@ -448,7 +451,7 @@ LLM Wiki ships a built-in local HTTP API at `http://127.0.0.1:19828` (token-prot
 - `PATCH /api/v1/projects/{id}/reviews/{reviewId}` — update one Review item (JSON body `{ "resolved": true, "action": "label" }`; `resolved` defaults to true, pass false to reopen)
 - `POST /api/v1/projects/{id}/reviews/resolve` — bulk-resolve Review items (JSON body `{ "ids": [...], "action": "label" }`), returns `{ resolved, notFound, count }`; the Review tab's Refresh button re-reads the result from disk
 - `POST /api/v1/projects/{id}/search` — **hybrid** retrieval (keyword + vector) returning `mode`, `tokenHits`, `vectorHits`, per-result `vectorScore`
-- `POST /api/v1/projects/{id}/chat` — backend Agent chat endpoint for wiki/source/web/AnyTXT retrieval. JSON requests remain non-streaming by default; send `"stream": true` or `Accept: text/event-stream` for SSE events (`meta`, incremental `agent`, then `done`, `cancelled`, or `error`). The terminal `done` frame contains the complete aggregate response, so clients should not render both message deltas and the final message as separate answers. `mode: "deep"` broadens evidence collection, while the full Deep Research workspace remains available in the desktop UI
+- `POST /api/v1/projects/{id}/chat` — backend Agent chat endpoint for wiki/source/web/AnyTXT retrieval. JSON requests remain non-streaming by default; send `"stream": true` or `Accept: text/event-stream` for SSE events (`meta`, incremental `agent`, then `done`, `cancelled`, or `error`). The terminal `done` frame contains the complete aggregate response, so clients should not render both message deltas and the final message as separate answers. `mode: "deep"` broadens evidence collection, while the full Deep Research workspace remains available in the WebUI
 - `GET /api/v1/projects/{id}/graph` — wikilinks graph; supports `q`, `nodeType`, `limit` (max 1000), `offset`, and `edgeScope=page|filtered`, and returns `totalCount` / `hasMore` for large projects
 - `POST /api/v1/projects/{id}/sources/rescan` — trigger a backend rescan
 - `POST /api/v1/projects/{id}/pages/embed` — index one externally created or updated `wiki/*.md` page without rebuilding the whole vector database

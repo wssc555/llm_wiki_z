@@ -1,0 +1,739 @@
+/**
+ * Browser implementation of the transport capabilities.
+ *
+ * Everything here talks to the Python headless service over HTTP/SSE.
+ * Commands without a server route raise {@link WebUiUnsupportedError} instead
+ * of failing silently, so gaps are visible rather than mysterious.
+ */
+
+import { apiBase, apiPath, apiToken, apiUrl, authHeaders, WebUiUnsupportedError } from "./runtime"
+
+type Args = Record<string, unknown> | undefined
+
+// ── HTTP helpers ──────────────────────────────────────────────────────────
+
+async function request(path: string, init: RequestInit = {}): Promise<Response> {
+  const response = await fetch(`${apiBase()}${path}`, {
+    ...init,
+    headers: { ...authHeaders(), ...(init.headers ?? {}) },
+  })
+  if (!response.ok) {
+    const message = await readErrorMessage(response)
+    throw new Error(message)
+  }
+  return response
+}
+
+async function readErrorMessage(response: Response): Promise<string> {
+  const text = await response.text().catch(() => "")
+  if (!text) return `${response.status} ${response.statusText}`.trim()
+  try {
+    const parsed = JSON.parse(text) as { error?: string; message?: string }
+    return parsed.error ?? parsed.message ?? text
+  } catch {
+    return text
+  }
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await request(path, init)
+  return (await response.json()) as T
+}
+
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  return requestJson<T>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  })
+}
+
+function projectSegment(args: Args): string {
+  const raw =
+    (args?.projectId as string | undefined) ??
+    (args?.projectPath as string | undefined) ??
+    (args?.project_path as string | undefined) ??
+    "current"
+  return encodeURIComponent(raw)
+}
+
+// ── invoke ────────────────────────────────────────────────────────────────
+
+/**
+ * Command router. Each entry mirrors one `#[tauri::command]` the desktop build
+ * exposes; the HTTP shape is the REST equivalent.
+ */
+export async function invoke<T>(command: string, args?: Args): Promise<T> {
+  const params = (args ?? {}) as Record<string, unknown>
+  switch (command) {
+    // ── Filesystem ────────────────────────────────────────────────────────
+    case "read_file": {
+      const response = await request(
+        apiPath("/fs/text", { path: String(params.path), extractImages: params.extractImages === true }),
+      )
+      return (await response.text()) as T
+    }
+    case "write_file":
+      await request(apiPath("/fs/text", { path: String(params.path) }), {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: String(params.contents ?? ""),
+      })
+      return undefined as T
+    case "write_file_atomic":
+      await request(apiPath("/fs/text", { path: String(params.path), atomic: true }), {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: String(params.contents ?? ""),
+      })
+      return undefined as T
+    case "write_file_base64":
+      await request(apiPath("/fs/text", { path: String(params.path), encoding: "base64" }), {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: String(params.base64 ?? ""),
+      })
+      return undefined as T
+    case "read_file_as_base64":
+      return requestJson<T>(apiPath("/fs/base64", { path: String(params.path) }))
+    case "list_directory": {
+      return requestJson<T>(
+        apiPath("/fs/list", {
+          path: String(params.path),
+          includeHidden: params.includeHidden === true,
+          maxDepth: typeof params.maxDepth === "number" ? params.maxDepth : undefined,
+        }),
+      )
+    }
+    case "create_directory":
+      await postJson("/fs/dir", { path: String(params.path) })
+      return undefined as T
+    case "copy_file":
+      await postJson("/fs/copy", {
+        source: String(params.source),
+        destination: String(params.destination),
+      })
+      return undefined as T
+    case "copy_directory":
+      await postJson("/fs/copy", {
+        source: String(params.source),
+        destination: String(params.destination),
+        recursive: true,
+      })
+      return undefined as T
+    case "delete_file":
+      await request(apiPath("/fs", { path: String(params.path) }), { method: "DELETE" })
+      return undefined as T
+    case "preprocess_file": {
+      const response = await request(apiPath("/fs/preprocess", { path: String(params.path) }), {
+        method: "POST",
+      })
+      return (await response.text()) as T
+    }
+    case "file_exists": {
+      try {
+        await requestJson(apiPath("/fs/stat", { path: String(params.path) }))
+        return true as T
+      } catch {
+        return false as T
+      }
+    }
+    case "get_file_size":
+      return (await requestJson<{ size: number }>(apiPath("/fs/stat", { path: String(params.path) })))
+        .size as T
+    case "get_file_modified_time":
+      return (
+        await requestJson<{ modified: number }>(apiPath("/fs/stat", { path: String(params.path) }))
+      ).modified as T
+    case "get_file_md5":
+      return (
+        await requestJson<{ md5: string | null }>(
+          apiPath("/fs/stat", { path: String(params.path), md5: true }),
+        )
+      ).md5 as T
+
+    // ── Projects ──────────────────────────────────────────────────────────
+    case "open_project":
+      return (
+        await postJson<{ project: T }>("/projects/open", { path: String(params.path) })
+      ).project
+    case "create_project":
+      return (
+        await postJson<{ project: T }>("/projects/create", {
+          name: String(params.name),
+          path: String(params.path),
+        })
+      ).project
+
+    // ── Maintenance ───────────────────────────────────────────────────────
+    // Desktop parity for Settings → Maintenance. Export/import use the
+    // dedicated helpers below (the browser owns the "save as" step), but the
+    // rebuild command keeps the desktop invoke shape: { pages, groups }.
+    case "rebuild_wiki_index": {
+      const result = await postJson<{ ok: boolean; pages: number; groups: number }>(
+        `/projects/${projectSegment(args)}/rebuild-index`,
+        {},
+      )
+      return { pages: result.pages, groups: result.groups } as T
+    }
+    case "open_project_folder":
+      await postJson("/dialog/open-folder", { path: String(params.path) })
+      return undefined as T
+    case "agent_list_skills":
+      return requestJson<T>(
+        apiPath("/skills", { path: String(params.projectPath ?? params.path ?? "") }),
+      ).then((body) => {
+        // Server answers { ok, skills[] }; the desktop command returned the
+        // bare array, so unwrap to keep callers transport-agnostic.
+        const payload = body as unknown as { ok?: boolean; skills?: T }
+        return payload.skills !== undefined ? payload.skills : (body as T)
+      })
+
+    // ── File history ──────────────────────────────────────────────────────
+    // Settings → Maintenance history card + editor version panel. Mirrors the
+    // desktop commands over /projects/{id}/file-history/*.
+    case "get_file_history_settings":
+      return requestJson<{ settings: T }>(
+        `/projects/${projectSegment(args)}/file-history/settings`,
+      ).then((body) => body.settings)
+    case "set_file_history_settings":
+      return postJson<{ settings: T }>(
+        `/projects/${projectSegment(args)}/file-history/settings`,
+        { settings: params.settings },
+      ).then((body) => body.settings)
+    case "get_file_history_stats":
+      return requestJson<{ stats: T }>(
+        `/projects/${projectSegment(args)}/file-history/stats`,
+      ).then((body) => body.stats)
+    case "clear_file_history":
+      await postJson(`/projects/${projectSegment(args)}/file-history/clear`, {})
+      return undefined as T
+    case "list_file_history":
+      return requestJson<{ entries: T }>(
+        apiPath(`/projects/${projectSegment(args)}/file-history/entries`, {
+          path: String(params.filePath ?? ""),
+        }),
+      ).then((body) => body.entries)
+    case "restore_file_history":
+      return postJson<{ content: string }>(
+        `/projects/${projectSegment(args)}/file-history/restore`,
+        { path: String(params.filePath ?? ""), entryId: String(params.entryId ?? "") },
+      ).then((body) => body.content as T)
+
+    // ── Retrieval ─────────────────────────────────────────────────────────
+    case "search_project": {
+      const body = {
+        query: String(params.query ?? ""),
+        topK: params.topK,
+        includeContent: params.includeContent,
+        queryEmbedding: params.queryEmbedding,
+      }
+      return postJson<T>(`/projects/${projectSegment(args)}/search`, body)
+    }
+
+    // ── Agent chat ────────────────────────────────────────────────────────
+    // The server accepts `{"request": {...}, "llmConfig": {...}}` so a
+    // per-turn model override (changed but not yet saved) still applies.
+    case "agent_start_turn":
+      return postJson<T>(`/projects/${projectSegment(args)}/chat`, {
+        request: params.request ?? {},
+        llmConfig: params.llmConfig,
+      })
+    case "agent_cancel_turn":
+      return postJson<T>(
+        `/projects/${projectSegment(args)}/chat/${encodeURIComponent(String(params.sessionId ?? ""))}/cancel`,
+        {},
+      )
+    case "agent_start_turn_stream":
+      return streamAgentTurn(String(params.projectId ?? "current"), params) as Promise<T>
+
+    // ── Service introspection ─────────────────────────────────────────────
+    case "api_server_status": {
+      const health = await requestJson<{ status?: string }>("/health")
+      return (health.status ?? "running") as T
+    }
+    case "api_server_reload_config":
+      return "ok" as T
+    case "set_proxy_env":
+      return "ok" as T
+
+    // ── File sync ─────────────────────────────────────────────────────────
+    // The server also auto-starts the watcher after open/create; an explicit
+    // start re-runs the same rescan with the UI's source-watch config.
+    case "start_project_file_watcher":
+      return (
+        await postJson<{ state: T }>(
+          `/projects/${projectSegment(args)}/file-sync/start`,
+          { sourceWatchConfig: params.sourceWatchConfig },
+        )
+      ).state
+    case "rescan_project_files":
+      return (
+        await postJson<{ state: T }>(
+          `/projects/${projectSegment(args)}/file-sync/rescan`,
+          { sourceWatchConfig: params.sourceWatchConfig },
+        )
+      ).state
+    case "stop_project_file_watcher":
+      await postJson(`/projects/${projectSegment(args)}/file-sync/stop`, {})
+      return undefined as T
+
+    // ── Clip bridge (127.0.0.1:19827, inside the headless process) ────────
+    // The desktop command reads an in-process daemon atomic; the browser can
+    // only probe the bridge itself. /status answers {"ok":true,version} when
+    // our server owns the port — anything else means the port is occupied by
+    // something else, and a dead port surfaces as a network error.
+    case "clip_server_status": {
+      try {
+        const res = await fetch("http://127.0.0.1:19827/status", {
+          headers: authHeaders(),
+        })
+        if (!res.ok) return "port_conflict" as T
+        const body = (await res.json().catch(() => null)) as { ok?: boolean } | null
+        return body?.ok === true ? ("running" as T) : ("port_conflict" as T)
+      } catch {
+        return "error" as T
+      }
+    }
+
+    default:
+      throw new WebUiUnsupportedError(command)
+  }
+}
+
+// ── Project archive (Settings → Maintenance export/import) ────────────────
+
+/**
+ * Download the project archive as a browser file. Replaces the desktop
+ * "save dialog + server-side write" flow: the server streams the zip and the
+ * browser's own download UI handles the destination, so the button always
+ * produces visible feedback.
+ */
+export async function downloadProjectArchive(
+  projectId: string,
+  fileName: string,
+): Promise<void> {
+  const response = await request(
+    `/projects/${encodeURIComponent(projectId)}/export-archive`,
+  )
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  try {
+    const anchor = document.createElement("a")
+    anchor.href = url
+    anchor.download = fileName
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+  } finally {
+    // Revoke on the next tick — Chrome truncates downloads revoked too early.
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  }
+}
+
+/**
+ * Upload an exported ``.llmwiki.zip`` and extract it into
+ * ``<destination>/<name>`` on the server machine. Returns the imported
+ * project path so the caller can open it right away.
+ */
+export async function uploadProjectArchive(
+  file: File,
+  name: string,
+  destination: string,
+): Promise<string> {
+  const result = await requestJson<{ ok: boolean; path: string }>(
+    apiPath("/projects/import-archive", { name, destination }),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: file,
+    },
+  )
+  return result.path
+}
+
+// ── Event bus (SSE) ───────────────────────────────────────────────────────
+
+export type UnlistenFn = () => void
+
+type Handler = (event: { payload: unknown }) => void
+
+const listeners = new Map<string, Set<Handler>>()
+const attachedNames = new Set<string>()
+let eventSource: EventSource | null = null
+
+function dispatch(event: string, payload: unknown): void {
+  const handlers = listeners.get(event)
+  if (!handlers) return
+  for (const handler of [...handlers]) {
+    try {
+      handler({ payload })
+    } catch (err) {
+      console.error(`[transport] listener for "${event}" threw:`, err)
+    }
+  }
+}
+
+function ensureEventSource(): void {
+  if (eventSource || typeof EventSource === "undefined") return
+  const token = apiToken()
+  const url = `${apiBase()}/events${token ? `?token=${encodeURIComponent(token)}` : ""}`
+  eventSource = new EventSource(url)
+  eventSource.onerror = () => {
+    // EventSource reconnects on its own; log once per failure for diagnosis.
+    console.warn("[transport] event stream disconnected; retrying")
+  }
+  for (const name of attachedNames) attachEventName(name)
+}
+
+function attachEventName(name: string): void {
+  if (!eventSource) return
+  eventSource.addEventListener(name, (event) => {
+    const message = event as MessageEvent<string>
+    try {
+      dispatch(name, JSON.parse(message.data))
+    } catch {
+      dispatch(name, message.data)
+    }
+  })
+}
+
+export async function listen<T>(
+  event: string,
+  handler: (event: { payload: T }) => void,
+): Promise<UnlistenFn> {
+  const handlers = listeners.get(event) ?? new Set<Handler>()
+  const wrapped = handler as unknown as Handler
+  handlers.add(wrapped)
+  listeners.set(event, handlers)
+  if (!attachedNames.has(event)) {
+    attachedNames.add(event)
+    ensureEventSource()
+    attachEventName(event)
+  }
+  return () => {
+    handlers.delete(wrapped)
+  }
+}
+
+// ── Agent turn streaming ──────────────────────────────────────────────────
+
+const AGENT_EVENT = "agent-event"
+
+/**
+ * Drive `/projects/:id/chat` with `text/event-stream` and re-dispatch the
+ * frames through the same `listen("agent-event")` channel the desktop build
+ * uses, so callers stay transport-agnostic.
+ */
+async function streamAgentTurn(projectId: string, args: Args): Promise<string> {
+  const params = (args ?? {}) as Record<string, unknown>
+  const response = await request(`/projects/${encodeURIComponent(projectId)}/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({
+      request: params.request ?? {},
+      llmConfig: params.llmConfig,
+      // The server also accepts `Accept: text/event-stream`, but the explicit
+      // flag keeps the intent unambiguous for intermediaries.
+      stream: true,
+    }),
+  })
+  if (!response.body) throw new Error("Streaming responses are not supported in this browser")
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let sessionId = ""
+  let runId = ""
+
+  const handleFrame = (frame: string) => {
+    const lines = frame.split("\n")
+    let name = "message"
+    const dataLines: string[] = []
+    for (const line of lines) {
+      if (line.startsWith("event:")) name = line.slice(6).trim()
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart())
+    }
+    if (dataLines.length === 0) return
+    let payload: unknown
+    try {
+      payload = JSON.parse(dataLines.join("\n"))
+    } catch {
+      return
+    }
+    if (name === "meta") {
+      const meta = payload as { sessionId?: string; runId?: string }
+      sessionId = meta.sessionId ?? sessionId
+      runId = meta.runId ?? runId
+      return
+    }
+    if (name === "agent") {
+      dispatch(AGENT_EVENT, { sessionId, runId, event: payload })
+      return
+    }
+    // Terminal frames (`done` / `error` / `cancelled`) share the agent event
+    // shape so the UI can close the conversation from either path.
+    dispatch(AGENT_EVENT, { sessionId, runId, event: payload, terminal: name })
+  }
+
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let boundary = buffer.indexOf("\n\n")
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary)
+      buffer = buffer.slice(boundary + 2)
+      handleFrame(frame)
+      boundary = buffer.indexOf("\n\n")
+    }
+  }
+  if (buffer.trim()) handleFrame(buffer)
+  return sessionId
+}
+
+// ── Asset URLs ────────────────────────────────────────────────────────────
+
+export function convertFileSrc(path: string, _protocol?: string): string {
+  return apiUrl("/files/raw", { path })
+}
+
+// ── Native dialogs (degraded in the browser) ──────────────────────────────
+
+const DIALOG_UNAVAILABLE =
+  "Native file and folder pickers are not available in the browser build yet. Use the desktop app for this action."
+
+interface WebOpenDialogOptions {
+  directory?: boolean
+  multiple?: boolean
+  title?: string
+  defaultPath?: string
+  filters?: Array<{ name: string; extensions: string[] }>
+  createDirectories?: boolean
+}
+
+interface WebSaveDialogOptions {
+  defaultPath?: string
+  filters?: Array<{ name: string; extensions: string[] }>
+}
+
+interface WebMessageOptions {
+  title?: string
+  kind?: "info" | "warning" | "error"
+}
+
+/**
+ * Browser dialog. Folder picking is served by the headless machine itself
+ * (`POST /dialog/directory` — usually the same desktop as this tab), so the
+ * native OS picker opens on click. File picking has no server counterpart yet
+ * and stays degraded.
+ */
+export async function openDialog(
+  options?: WebOpenDialogOptions,
+): Promise<string | string[] | null> {
+  const opts = options ?? {}
+  if (!opts.directory) {
+    console.warn(`[transport] ${DIALOG_UNAVAILABLE}`)
+    return null
+  }
+  try {
+    const result = await postJson<{ path: string | null }>("/dialog/directory", {
+      title: opts.title ?? "",
+      initialDir: opts.defaultPath ?? "",
+    })
+    return result.path
+  } catch (err) {
+    console.warn("[transport] server-side folder picker failed:", err)
+    // Surface the failure instead of silently returning null — a silent
+    // no-op reads as "the button is broken" (see create-project dialog).
+    if (typeof window !== "undefined") {
+      window.alert(err instanceof Error ? err.message : String(err))
+    }
+    return null
+  }
+}
+
+export async function saveDialog(_options?: WebSaveDialogOptions): Promise<null> {
+  console.warn(`[transport] ${DIALOG_UNAVAILABLE}`)
+  return null
+}
+
+export async function messageDialog(message: string, _options?: WebMessageOptions): Promise<boolean> {
+  if (typeof window !== "undefined") window.alert(message)
+  return true
+}
+
+// ── External opener ───────────────────────────────────────────────────────
+
+export async function openUrl(url: string, _openWith?: string): Promise<void> {
+  if (typeof window === "undefined") return
+  window.open(url, "_blank", "noopener,noreferrer")
+}
+
+export async function openPath(path: string, _openWith?: string): Promise<void> {
+  console.warn(`[transport] cannot reveal "${path}" from a browser tab`)
+}
+
+// ── Store (server-side app-state.json) ────────────────────────────────────
+
+export interface StoreLike {
+  get<T>(key: string): Promise<T | null>
+  set(key: string, value: unknown): Promise<void>
+  save(): Promise<void>
+  delete(key: string): Promise<boolean>
+  has(key: string): Promise<boolean>
+  entries<T>(): Promise<[string, T][]>
+  clear(): Promise<void>
+}
+
+class HttpStore implements StoreLike {
+  private data: Record<string, unknown> = {}
+  private readonly ready: Promise<void>
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private flushing: Promise<void> | null = null
+  /** Keys removed locally since the last flush; drives `replace` semantics. */
+  private pendingDeletes = new Set<string>()
+
+  constructor() {
+    this.ready = this.load()
+  }
+
+  private async load(): Promise<void> {
+    try {
+      const response = await requestJson<{ state?: Record<string, unknown> }>("/state")
+      this.data = response.state ?? {}
+    } catch (err) {
+      console.warn("[transport] failed to load app state:", err)
+    }
+  }
+
+  async get<T>(key: string): Promise<T | null> {
+    await this.ready
+    const value = this.data[key]
+    return (value ?? null) as T | null
+  }
+
+  async set(key: string, value: unknown): Promise<void> {
+    await this.ready
+    this.data[key] = value
+    this.scheduleSave()
+  }
+
+  async save(): Promise<void> {
+    await this.ready
+    await this.flush()
+  }
+
+  async delete(key: string): Promise<boolean> {
+    await this.ready
+    const existed = key in this.data
+    delete this.data[key]
+    this.pendingDeletes.add(key)
+    this.scheduleSave()
+    return existed
+  }
+
+  async has(key: string): Promise<boolean> {
+    await this.ready
+    return key in this.data
+  }
+
+  async entries<T>(): Promise<[string, T][]> {
+    await this.ready
+    return Object.entries(this.data) as [string, T][]
+  }
+
+  async clear(): Promise<void> {
+    await this.ready
+    this.pendingDeletes = new Set(Object.keys(this.data))
+    this.data = {}
+    this.scheduleSave()
+  }
+
+  private scheduleSave(): void {
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = setTimeout(() => {
+      this.timer = null
+      void this.flush()
+    }, 150)
+  }
+
+  /**
+   * Flushes as a shallow merge by default so concurrent tabs (and Rust-side
+   * writers) never clobber each other's keys. `replace` is only sent when
+   * deletions must propagate — that is the one case a merge cannot express.
+   */
+  private async flush(): Promise<void> {
+    if (this.flushing) return this.flushing
+    const replace = this.pendingDeletes.size > 0
+    const payload = { state: this.data, replace }
+    this.flushing = request(`/state`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(() => {
+        this.pendingDeletes.clear()
+      })
+      .catch((err) => {
+        console.error("[transport] failed to persist app state:", err)
+      })
+      .finally(() => {
+        this.flushing = null
+      })
+    return this.flushing
+  }
+}
+
+const stores = new Map<string, HttpStore>()
+
+export async function loadStore(name: string, _options?: unknown): Promise<StoreLike> {
+  const existing = stores.get(name)
+  if (existing) return existing
+  const store = new HttpStore()
+  stores.set(name, store)
+  return store
+}
+
+// ── Autostart (unsupported in the WebUI) ──────────────────────────────────
+
+export async function isAutostartEnabled(): Promise<boolean> {
+  return false
+}
+
+export async function enableAutostart(): Promise<void> {}
+
+export async function disableAutostart(): Promise<void> {}
+
+// ── Window theme (CSS media query replaces the native window) ─────────────
+
+export type Theme = "light" | "dark"
+
+interface WindowLike {
+  theme(): Promise<Theme | null>
+  setTheme(theme: Theme): Promise<void>
+  setBackgroundColor(color: string): Promise<void>
+  onThemeChanged(handler: (event: { payload: Theme }) => void): Promise<UnlistenFn>
+}
+
+export function getCurrentWindow(): WindowLike {
+  return {
+    async theme() {
+      if (typeof window === "undefined") return null
+      return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+    },
+    async setTheme() {
+      // The DOM class on <html> already drives the whole palette.
+    },
+    async setBackgroundColor() {
+      // No native window to paint.
+    },
+    async onThemeChanged(handler) {
+      if (typeof window === "undefined") return () => {}
+      const query = window.matchMedia("(prefers-color-scheme: dark)")
+      const listener = () => handler({ payload: query.matches ? "dark" : "light" })
+      query.addEventListener("change", listener)
+      return () => query.removeEventListener("change", listener)
+    },
+  }
+}

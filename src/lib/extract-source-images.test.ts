@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
 }))
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }))
+vi.mock("@/lib/transport", () => ({ invoke: mocks.invoke }))
 vi.mock("@/commands/fs", () => ({
   copyFile: mocks.copyFile,
   createDirectory: mocks.createDirectory,

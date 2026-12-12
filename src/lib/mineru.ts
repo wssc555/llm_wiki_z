@@ -1,7 +1,7 @@
 import JSZip from "jszip"
 import type { MineruConfig } from "@/stores/wiki-store"
 import { createDirectory, getFileSize, readFileAsBase64, writeFileBase64 } from "@/commands/fs"
-import { getHttpFetch } from "@/lib/tauri-fetch"
+import { getHttpFetch } from "@/lib/http-fetch"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import type { SavedImage } from "@/lib/extract-source-images"
 

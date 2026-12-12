@@ -10,17 +10,11 @@
  *     the server. Catches regressions where future refactors strip
  *     or rename the Origin header anywhere in the pipeline.
  *
- *   ✗ plugin-http v2.5.x merge semantics: under Node, `tauri-fetch`
+ *   ✗ Browser fetch merge semantics: under Node, `http-fetch`
  *     falls back to `globalThis.fetch` (undici), which never
- *     auto-injects Origin. So the "user-set Origin overrides
- *     plugin-http auto-injection" claim isn't exercised here —
- *     that's verified by reading
- *     `node_modules/@tauri-apps/plugin-http/dist-js/index.js`
- *     line 71-75 (browser-default headers only fill keys the user
- *     hasn't already set) plus a manual Windows packet capture
- *     against a real desktop build. This test catches regressions
- *     on OUR side; the upstream plugin behavior is verified
- *     out-of-band.
+ *     auto-injects Origin. This test only catches regressions on
+ *     our side — in the browser the service's `/api/v1/proxy`
+ *     forwards the headers we set verbatim.
  *
  * Lives in a `.real-llm.` file so it's excluded from the fast
  * mocked suite — it stands up a real listening socket and
@@ -32,7 +26,7 @@ import type { AddressInfo } from "node:net"
 
 // streamChat doesn't touch Tauri commands or fs, but the module graph
 // pulls them in transitively. Stub for sanity.
-vi.mock("@tauri-apps/api/core", () => ({
+vi.mock("@/lib/transport", () => ({
   invoke: vi.fn().mockResolvedValue(undefined),
 }))
 vi.mock("@/commands/fs", () => ({

@@ -123,7 +123,7 @@ const mocks = vi.hoisted(() => {
   }
 })
 
-vi.mock("@tauri-apps/api/event", () => ({
+vi.mock("@/lib/transport", () => ({
   listen: mocks.listen,
 }))
 

@@ -3,6 +3,7 @@ import { Label } from "@/components/ui/label"
 import { Plus, Minus } from "lucide-react"
 import type { SettingsDraft, DraftSetter } from "../settings-types"
 import type { AppTheme } from "@/lib/theme"
+import { UI_LANGUAGES } from "@/lib/ui-languages"
 import { useState, useEffect } from "react"
 import { MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL, ZOOM_STEP, clampZoomLevel, roundZoomLevel } from "@/stores/zoom-store"
 
@@ -11,13 +12,6 @@ interface Props {
   setDraft: DraftSetter
   onThemeChange?: (theme: AppTheme) => void
 }
-
-const UI_LANGUAGES = [
-  { value: "en", label: "English" },
-  { value: "it", label: "Italiano" },
-  { value: "zh", label: "中文" },
-  { value: "ru", label: "Русский" },
-]
 
 const THEMES = [
   { value: "light" as const, labelKey: "settings.sections.interface.themeLight" },

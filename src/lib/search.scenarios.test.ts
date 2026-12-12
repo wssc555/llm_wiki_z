@@ -9,7 +9,7 @@ import { useWikiStore } from "@/stores/wiki-store"
 
 const mockInvoke = vi.fn()
 
-vi.mock("@tauri-apps/api/core", () => ({
+vi.mock("@/lib/transport", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }))
 

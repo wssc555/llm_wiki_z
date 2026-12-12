@@ -1,18 +1,15 @@
 /**
  * Tests for `resolveMarkdownImageSrc`.
  *
- * Tauri's `convertFileSrc` is mocked to a deterministic identity
- * wrapper so we can assert the path that goes IN, not the actual
- * Tauri-side URL shape (which differs across platforms — `asset://`
- * on macOS, `https://asset.localhost/` on Windows, etc.).
+ * `convertFileSrc` is mocked to a deterministic identity wrapper so we can
+ * assert the path that goes IN, not the actual service URL shape.
  */
 import { describe, it, expect, vi } from "vitest"
 
-// Hoisted mock — all calls to convertFileSrc return `tauri-asset:<path>`
-// so tests can assert the input path was assembled correctly without
-// caring about Tauri's per-platform URL scheme.
-vi.mock("@tauri-apps/api/core", () => ({
-  convertFileSrc: (path: string) => `tauri-asset:${path}`,
+// Hoisted mock — all calls to convertFileSrc return `asset:<path>`
+// so tests can assert the input path was assembled correctly.
+vi.mock("@/lib/transport", () => ({
+  convertFileSrc: (path: string) => `asset:${path}`,
 }))
 
 import { resolveMarkdownImageSrc } from "./markdown-image-resolver"
@@ -46,25 +43,25 @@ describe("resolveMarkdownImageSrc", () => {
     //   ![](media/<source-slug>/img-1.png)
     expect(
       resolveMarkdownImageSrc("media/rope-paper/img-1.png", PROJECT),
-    ).toBe("tauri-asset:/Users/me/MyWiki/wiki/media/rope-paper/img-1.png")
+    ).toBe("asset:/Users/me/MyWiki/wiki/media/rope-paper/img-1.png")
   })
 
   it("strips a leading ./ for cleanliness", () => {
     expect(
       resolveMarkdownImageSrc("./media/foo/img-2.png", PROJECT),
-    ).toBe("tauri-asset:/Users/me/MyWiki/wiki/media/foo/img-2.png")
+    ).toBe("asset:/Users/me/MyWiki/wiki/media/foo/img-2.png")
   })
 
   it("resolves nested paths (e.g. user-organized subfolders) under wiki/ root", () => {
     expect(
       resolveMarkdownImageSrc("entities/transformer/diagram.png", PROJECT),
-    ).toBe("tauri-asset:/Users/me/MyWiki/wiki/entities/transformer/diagram.png")
+    ).toBe("asset:/Users/me/MyWiki/wiki/entities/transformer/diagram.png")
   })
 
   it("converts an absolute POSIX path only when it stays inside the project", () => {
     expect(
       resolveMarkdownImageSrc("/Users/me/MyWiki/raw/assets/screenshot.png", PROJECT),
-    ).toBe("tauri-asset:/Users/me/MyWiki/raw/assets/screenshot.png")
+    ).toBe("asset:/Users/me/MyWiki/raw/assets/screenshot.png")
   })
 
   it("decodes percent-encoded CJK in absolute in-project paths", () => {
@@ -73,7 +70,7 @@ describe("resolveMarkdownImageSrc", () => {
         "/Users/me/MyWiki/wiki/media/%E4%B8%AD%E6%96%87/x.png",
         PROJECT,
       ),
-    ).toBe("tauri-asset:/Users/me/MyWiki/wiki/media/中文/x.png")
+    ).toBe("asset:/Users/me/MyWiki/wiki/media/中文/x.png")
   })
 
   it("decodes percent-encoded CJK when the project path itself contains CJK", () => {
@@ -82,7 +79,7 @@ describe("resolveMarkdownImageSrc", () => {
         "/Users/me/%E6%88%91%E7%9A%84Wiki/wiki/media/x.png",
         "/Users/me/我的Wiki",
       ),
-    ).toBe("tauri-asset:/Users/me/我的Wiki/wiki/media/x.png")
+    ).toBe("asset:/Users/me/我的Wiki/wiki/media/x.png")
   })
 
   it("does not convert an absolute POSIX path outside the project", () => {
@@ -107,7 +104,7 @@ describe("resolveMarkdownImageSrc", () => {
         "C:/Users/me/MyWiki/raw/assets/x.png",
         "C:/Users/me/MyWiki",
       ),
-    ).toBe("tauri-asset:C:/Users/me/MyWiki/raw/assets/x.png")
+    ).toBe("asset:C:/Users/me/MyWiki/raw/assets/x.png")
   })
 
   it("does not convert a Windows drive-letter path outside the project", () => {
@@ -139,7 +136,7 @@ describe("resolveMarkdownImageSrc", () => {
         "media/x/y.png",
         "C:\\Users\\me\\MyWiki",
       ),
-    ).toBe("tauri-asset:C:/Users/me/MyWiki/wiki/media/x/y.png")
+    ).toBe("asset:C:/Users/me/MyWiki/wiki/media/x/y.png")
   })
 
   it("returns empty string verbatim for empty src", () => {
@@ -157,7 +154,7 @@ describe("resolveMarkdownImageSrc", () => {
           PROJECT,
           `${PROJECT}/raw/sources`,
         ),
-      ).toBe("tauri-asset:/Users/me/MyWiki/raw/assets/abc123.png")
+      ).toBe("asset:/Users/me/MyWiki/raw/assets/abc123.png")
     })
 
     it("resolves ../assets/boards (whiteboard screenshots) correctly", () => {
@@ -167,7 +164,7 @@ describe("resolveMarkdownImageSrc", () => {
           PROJECT,
           `${PROJECT}/raw/sources`,
         ),
-      ).toBe("tauri-asset:/Users/me/MyWiki/raw/assets/boards/WB1.jpg")
+      ).toBe("asset:/Users/me/MyWiki/raw/assets/boards/WB1.jpg")
     })
 
     it("resolves a same-directory relative path against the file dir", () => {
@@ -177,7 +174,7 @@ describe("resolveMarkdownImageSrc", () => {
           PROJECT,
           `${PROJECT}/wiki/concepts`,
         ),
-      ).toBe("tauri-asset:/Users/me/MyWiki/wiki/concepts/diagram.png")
+      ).toBe("asset:/Users/me/MyWiki/wiki/concepts/diagram.png")
     })
 
     it("strips a leading ./ before joining to the file dir", () => {
@@ -187,13 +184,13 @@ describe("resolveMarkdownImageSrc", () => {
           PROJECT,
           `${PROJECT}/raw/sources`,
         ),
-      ).toBe("tauri-asset:/Users/me/MyWiki/raw/sources/img.png")
+      ).toBe("asset:/Users/me/MyWiki/raw/sources/img.png")
     })
 
     it("accepts a project-relative currentFileDir and anchors it under the project", () => {
       expect(
         resolveMarkdownImageSrc("../assets/x.png", PROJECT, "raw/sources"),
-      ).toBe("tauri-asset:/Users/me/MyWiki/raw/assets/x.png")
+      ).toBe("asset:/Users/me/MyWiki/raw/assets/x.png")
     })
 
     it("normalizes backslashes in currentFileDir", () => {
@@ -203,7 +200,7 @@ describe("resolveMarkdownImageSrc", () => {
           "C:\\Users\\me\\MyWiki",
           "C:\\Users\\me\\MyWiki\\raw\\sources",
         ),
-      ).toBe("tauri-asset:C:/Users/me/MyWiki/raw/assets/x.png")
+      ).toBe("asset:C:/Users/me/MyWiki/raw/assets/x.png")
     })
 
     it("does not convert a file-relative path that escapes the project", () => {
@@ -221,10 +218,10 @@ describe("resolveMarkdownImageSrc", () => {
     it("still uses wiki-root fallback when no currentFileDir is given", () => {
       // The canonical generated-wiki case is unchanged.
       expect(resolveMarkdownImageSrc("media/slug/img-1.png", PROJECT)).toBe(
-        "tauri-asset:/Users/me/MyWiki/wiki/media/slug/img-1.png",
+        "asset:/Users/me/MyWiki/wiki/media/slug/img-1.png",
       )
       expect(resolveMarkdownImageSrc("../media/slug/img-1.png", PROJECT)).toBe(
-        "tauri-asset:/Users/me/MyWiki/wiki/media/slug/img-1.png",
+        "asset:/Users/me/MyWiki/wiki/media/slug/img-1.png",
       )
     })
 
@@ -241,7 +238,7 @@ describe("resolveMarkdownImageSrc", () => {
           `${PROJECT}/wiki/sources`,
         ),
       ).toBe(
-        "tauri-asset:/Users/me/MyWiki/wiki/media/易配置平台2.0培训-1/001-abc.jpg",
+        "asset:/Users/me/MyWiki/wiki/media/易配置平台2.0培训-1/001-abc.jpg",
       )
       expect(
         resolveMarkdownImageSrc(
@@ -250,7 +247,7 @@ describe("resolveMarkdownImageSrc", () => {
           `${PROJECT}/wiki/sources`,
         ),
       ).toBe(
-        "tauri-asset:/Users/me/MyWiki/wiki/media/易配置平台2.0培训-1/001-abc.jpg",
+        "asset:/Users/me/MyWiki/wiki/media/易配置平台2.0培训-1/001-abc.jpg",
       )
     })
 
@@ -264,7 +261,7 @@ describe("resolveMarkdownImageSrc", () => {
       expect(
         resolveMarkdownImageSrc(encoded, PROJECT, `${PROJECT}/wiki/sources`),
       ).toBe(
-        "tauri-asset:/Users/me/MyWiki/wiki/media/易配置平台2.0培训-1/001-GTuhw460rheJYBb4dnccLxYDngd.jpg",
+        "asset:/Users/me/MyWiki/wiki/media/易配置平台2.0培训-1/001-GTuhw460rheJYBb4dnccLxYDngd.jpg",
       )
     })
 
@@ -277,7 +274,7 @@ describe("resolveMarkdownImageSrc", () => {
           PROJECT,
           `${PROJECT}/raw/sources`,
         ),
-      ).toBe("tauri-asset:/Users/me/MyWiki/raw/assets/图片.png")
+      ).toBe("asset:/Users/me/MyWiki/raw/assets/图片.png")
     })
 
     it("keeps a malformed percent sequence as-is rather than throwing", () => {
@@ -285,7 +282,7 @@ describe("resolveMarkdownImageSrc", () => {
       // renderer — fall back to the raw value.
       expect(
         resolveMarkdownImageSrc("media/100%-done.png", PROJECT),
-      ).toBe("tauri-asset:/Users/me/MyWiki/wiki/media/100%-done.png")
+      ).toBe("asset:/Users/me/MyWiki/wiki/media/100%-done.png")
     })
 
     it("honors `./media/` (leading ./) as a wiki-root ref too, with a file dir", () => {
@@ -295,7 +292,7 @@ describe("resolveMarkdownImageSrc", () => {
           PROJECT,
           `${PROJECT}/wiki/concepts`,
         ),
-      ).toBe("tauri-asset:/Users/me/MyWiki/wiki/media/slug/img-2.png")
+      ).toBe("asset:/Users/me/MyWiki/wiki/media/slug/img-2.png")
     })
 
     it("does not convert project-external absolute srcs even with a file dir set", () => {

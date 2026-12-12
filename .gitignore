@@ -10,11 +10,16 @@ dist-ssr/
 dist-rc/
 *.tsbuildinfo
 
-# Rust build artifacts
-src-tauri/target/
-
-# Tauri generated files
-src-tauri/gen/
+# Python (uv + Python 3.12)
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+# uv.lock IS committed — reproducible installs across the three platforms.
 
 # Environment files
 .env
@@ -25,8 +30,10 @@ src-tauri/gen/
 docs/
 AGENTS.md
 
-# Benchmark and test data (local only)
-tests/
+# Benchmark and test data (local only). The Python unit tests are tracked:
+# CI runs `uv run pytest`, so they must survive a checkout.
+tests/*
+!tests/test_*.py
 
 # Editor directories and files
 .vscode/*

@@ -19,7 +19,7 @@
  */
 import { describe, it, expect, vi } from "vitest"
 
-vi.mock("@tauri-apps/api/core", () => ({
+vi.mock("@/lib/transport", () => ({
   invoke: vi.fn().mockResolvedValue(undefined),
 }))
 vi.mock("@/commands/fs", () => ({

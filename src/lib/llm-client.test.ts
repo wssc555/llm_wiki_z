@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest"
 
 // Stub getHttpFetch so streamChat hits our in-test responder; keep the
-// rest of tauri-fetch (notably isFetchNetworkError) real so the existing
+// rest of http-fetch (notably isFetchNetworkError) real so the existing
 // cross-webview tests below still exercise the genuine classifier.
 const mockHttpFetch = vi.fn<(url: string, opts?: RequestInit) => Promise<Response>>()
-vi.mock("./tauri-fetch", async () => {
-  const actual = await vi.importActual<typeof import("./tauri-fetch")>("./tauri-fetch")
+vi.mock("./http-fetch", async () => {
+  const actual = await vi.importActual<typeof import("./http-fetch")>("./http-fetch")
   return { ...actual, getHttpFetch: () => Promise.resolve(mockHttpFetch) }
 })
 

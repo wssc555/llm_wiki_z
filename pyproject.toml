@@ -1,0 +1,68 @@
+[project]
+name = "llm-wiki-server"
+version = "0.1.0"
+description = "LLM Wiki headless service (Python rewrite of src-tauri/llm-wiki-server)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+# Locked to 3.12: lancedb/pylance/pypdfium2 all ship cp312 wheels, while
+# 3.13 still lags on C-extension coverage for the Lance stack.
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "httpx>=0.27",              # replaces reqwest: LLM streaming + /api/v1/proxy
+  "lancedb>=0.30",            # replaces the lancedb crate: reads .llm-wiki/lancedb
+  "pyarrow>=16",
+  "watchdog>=4",              # replaces notify
+  "pypdfium2>=4",             # replaces pdfium-render
+  "openpyxl>=3.1",
+  "python-docx>=1.1",
+  "trafilatura>=1.8",
+  "ebooklib>=0.18",
+  "Pillow>=10",
+  "pydantic>=2.7",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.6",
+  "pyright>=1.1.390",
+  "pyinstaller>=6",
+]
+
+[project.scripts]
+llm-wiki-server = "llm_wiki_server.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["llm_wiki_server"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["llm_wiki_server", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pre-existing helper, kept as-is to avoid churn in untouched code.
+"scripts/debug_ollama_tokens.py" = ["E401", "E701", "I001", "SIM115"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["llm_wiki_server", "scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+# Explicit so pytest-asyncio stops warning about an unset default; every test
+# gets a fresh loop, which is what the Agent cancellation tests rely on.
+asyncio_default_fixture_loop_scope = "function"

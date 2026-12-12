@@ -1,0 +1,91 @@
+"""SSE event bus — the Python counterpart of ``host::EventBroadcaster``.
+
+Rust semantics that must survive the port:
+
+* emission is fire-and-forget: zero subscribers never fails a request;
+* each subscriber has a bounded queue (``SSE_QUEUE_CAPACITY = 64``) and a slow
+  consumer drops events instead of blocking the producer;
+* ``/api/v1/events`` sends an SSE comment heartbeat every 10 s so proxies and
+  browsers keep the connection open;
+* event names are part of the contract (``file-sync://changed`` etc.), so they
+  are declared here rather than spelled inline at call sites.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from typing import Any
+
+SSE_QUEUE_CAPACITY = 64
+SSE_HEARTBEAT_INTERVAL = 10.0
+
+EVENT_FILE_SYNC_CHANGED = "file-sync://changed"
+EVENT_FILE_SYNC_QUEUE_UPDATED = "file-sync://queue-updated"
+
+
+class EventBus:
+    """Fan-out broadcaster usable from both threads and the event loop."""
+
+    def __init__(self) -> None:
+        self._subscribers: set[asyncio.Queue[tuple[str, Any]]] = set()
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Remember the serving loop so worker threads can publish into it."""
+        self._loop = loop
+
+    def subscribe(self) -> asyncio.Queue[tuple[str, Any]]:
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=SSE_QUEUE_CAPACITY)
+        with self._lock:
+            self._subscribers.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[tuple[str, Any]]) -> None:
+        with self._lock:
+            self._subscribers.discard(queue)
+
+    @property
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+    def emit(self, event: str, payload: Any) -> None:
+        """Publish an event; safe to call from a non-loop thread.
+
+        Matches Rust: when a subscriber's queue is full the event is dropped for
+        that subscriber, never for the others, and never raises.
+        """
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._publish(event, payload)
+        else:
+            loop.call_soon_threadsafe(self._publish, event, payload)
+
+    def _publish(self, event: str, payload: Any) -> None:
+        with self._lock:
+            queues = list(self._subscribers)
+        for queue in queues:
+            try:
+                queue.put_nowait((event, payload))
+            except asyncio.QueueFull:
+                continue
+
+    def close(self) -> None:
+        with self._lock:
+            self._subscribers.clear()
+
+
+def format_sse(event: str, payload: Any) -> str:
+    """Render one SSE frame. ``data`` is always single-line JSON."""
+    import json
+
+    data = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return f"event: {event}\ndata: {data}\n\n"

@@ -1,7 +1,7 @@
 import { writeFile } from "@/commands/fs"
 import type { LlmConfig, SourceWatchConfig } from "@/stores/wiki-store"
 import type { WikiProject } from "@/types/wiki"
-import { getHttpFetch } from "@/lib/tauri-fetch"
+import { getHttpFetch } from "@/lib/http-fetch"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { enqueueSourceIngest, getUniqueDestPath } from "@/lib/source-lifecycle"
 import { normalizePath } from "@/lib/path-utils"

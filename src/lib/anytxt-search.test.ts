@@ -11,7 +11,7 @@ import {
 const invokeMock = vi.hoisted(() => vi.fn())
 const streamChatMock = vi.hoisted(() => vi.fn())
 
-vi.mock("@tauri-apps/api/core", () => ({
+vi.mock("@/lib/transport", () => ({
   invoke: invokeMock,
 }))
 

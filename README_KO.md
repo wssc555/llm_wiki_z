@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#프로젝트-변경-사항">변경 사항</a> •
   <a href="#이게-무엇인가요">이게 무엇인가요?</a> •
   <a href="#변경하고-추가한-것들">기능</a> •
   <a href="#기술-스택">기술 스택</a> •
@@ -21,6 +22,11 @@
 <p align="center">
   <a href="README.md">English</a> | <a href="README_CN.md">中文</a> | <a href="README_JA.md">日本語</a> | 한국어
 </p>
+
+## 프로젝트 변경 사항
+
+- **Tauri 데스크톱 앱 제거** — 데스크톱 설치 프로그램은 더 이상 제공하지 않습니다. `start.bat`(Windows) 또는 `start.sh`(macOS/Linux)로 로컬 서비스를 실행한 뒤 브라우저에서 WebUI를 엽니다.
+- 그 외 변경 사항은 모두 버그 수정과 UI 개선입니다.
 
 ---
 
@@ -54,9 +60,9 @@
 
 ## 이게 무엇인가요?
 
-LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이스로 바꾸는 크로스 플랫폼 데스크톱 애플리케이션입니다. 전통적인 RAG처럼 매번 처음부터 검색하고 답을 만드는 대신, LLM이 소스에서 **영속적인 Wiki를 증분 방식으로 구축하고 유지**합니다. 지식은 한 번 컴파일되고 계속 최신 상태로 유지되며, 쿼리마다 다시 추론되지 않습니다.
+LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이스로 바꾸는 로컬 서비스 + 브라우저 WebUI 애플리케이션입니다. 전통적인 RAG처럼 매번 처음부터 검색하고 답을 만드는 대신, LLM이 소스에서 **영속적인 Wiki를 증분 방식으로 구축하고 유지**합니다. 지식은 한 번 컴파일되고 계속 최신 상태로 유지되며, 쿼리마다 다시 추론되지 않습니다.
 
-이 프로젝트는 [Karpathy의 LLM Wiki 패턴](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)을 기반으로 합니다. 이는 LLM으로 개인 지식 베이스를 구축하는 방법론입니다. llm_wiki는 [nash_su](https://x.com/nash_su)가 만들고 유지 관리하며, 핵심 아이디어를 완전한 데스크톱 애플리케이션으로 구현하고 큰 폭으로 확장했습니다.
+이 프로젝트는 [Karpathy의 LLM Wiki 패턴](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)을 기반으로 합니다. 이는 LLM으로 개인 지식 베이스를 구축하는 방법론입니다. llm_wiki는 [nash_su](https://x.com/nash_su)가 만들고 유지 관리하며, 핵심 아이디어를 로컬 웹 애플리케이션으로 구현하고 큰 폭으로 확장했습니다.
 
 <p align="center">
   <img src="assets/llm_wiki_arch.jpg" width="100%" alt="LLM Wiki 아키텍처">
@@ -85,9 +91,9 @@ LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이�
 
 ## 변경하고 추가한 것들
 
-### 1. CLI에서 데스크톱 애플리케이션으로
+### 1. CLI에서 WebUI 애플리케이션으로
 
-원본은 LLM 에이전트에 복사해 붙여 넣어 쓰는 추상적인 패턴 문서입니다. 우리는 이를 **완전한 크로스 플랫폼 데스크톱 애플리케이션**으로 만들었습니다.
+원본은 LLM 에이전트에 복사해 붙여 넣어 쓰는 추상적인 패턴 문서입니다. 우리는 이를 **브라우저에서 실행되는 로컬 웹 애플리케이션**으로 만들었습니다.
 
 - **3열 레이아웃**: Knowledge Tree / File Tree(왼쪽) + Chat(가운데) + Preview(오른쪽)
 - Wiki, Sources, Search, Graph, Lint, Review, Deep Research, Settings를 전환하는 **아이콘 사이드바**
@@ -366,15 +372,12 @@ LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이�
 
 - **경로 정규화** — 22개 이상의 파일에서 통합 `normalizePath()` 사용, backslash → forward slash
 - **Unicode-safe string handling** — byte 기반이 아닌 char 기반 slicing(CJK filename crash 방지)
-- **macOS close-to-hide** — close button은 창을 숨깁니다(앱은 background에서 계속 실행). dock icon을 클릭하면 복원되고 Cmd+Q로 종료합니다
-- **Windows/Linux 종료 확인** — 실수로 데이터를 잃지 않도록 종료 전 확인 대화상자 표시
-- **Tauri v2** — macOS, Windows, Linux에서 native desktop 제공
-- **GitHub Actions CI/CD** — macOS(Apple Silicon), Windows(.msi), Linux(.deb / .AppImage) 자동 빌드
+- **크로스 플랫폼 실행 스크립트** — `start.bat`(Windows)과 `start.sh`(macOS/Linux)로 로컬 서비스를 실행하고 WebUI를 엽니다
 
 ### 19. 기타 추가 사항
 
 - **i18n** — 영어 + 중국어 인터페이스(react-i18next)
-- **설정 영속성** — LLM provider, API key, model, context size, language가 Tauri Store에 저장됩니다
+- **설정 영속성** — LLM provider, API key, model, context size, language가 서버 측 앱 상태에 저장됩니다
 - **Obsidian 설정** — 권장 설정이 포함된 `.obsidian/` 디렉터리 자동 생성
 - **Markdown 렌더링** — 테두리가 있는 GFM tables, 적절한 code blocks, chat과 preview의 wikilink processing
 - **다중 provider LLM 지원** — OpenAI, Anthropic, Google, Ollama, Custom. 각각 provider별 streaming과 header를 지원합니다
@@ -388,7 +391,7 @@ LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이�
 
 | 계층 | 기술 |
 |------|------|
-| Desktop | Tauri v2(Rust backend) |
+| Runtime | Python headless service (FastAPI) + browser WebUI |
 | Frontend | React 19 + TypeScript + Vite |
 | UI | shadcn/ui + Tailwind CSS v4 |
 | Editor | Milkdown(ProseMirror 기반 WYSIWYG) |
@@ -403,28 +406,26 @@ LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이�
 
 ## 설치
 
-### 사전 빌드 바이너리
+### start.bat / start.sh로 실행
 
-[Releases](https://github.com/nashsu/llm_wiki/releases)에서 다운로드하세요.
-
-- **macOS**: `.dmg`(Apple Silicon)
-- **Windows**: `.msi`
-- **Linux**: `.deb` / `.AppImage`
-
-### 소스에서 빌드
+사전 요구 사항: Node.js 20+, Python 3.12, uv. 데스크톱 설치 프로그램은 제공하지 않습니다.
 
 ```bash
-# 사전 요구 사항: Node.js 20+, Rust 1.88+, protoc
-#   macOS:   brew install protobuf
-#   Linux:   sudo apt install protobuf-compiler
-#   Windows: choco install protoc
 git clone https://github.com/nashsu/llm_wiki.git
 cd llm_wiki
 npm install
-npm --prefix mcp-server ci && npm run mcp:build   # mcp-server/dist는 Tauri 리소스로 번들됩니다
-npm run tauri dev      # 개발 모드
-npm run tauri build    # 프로덕션 빌드
+npm --prefix mcp-server ci && npm run mcp:build   # 선택 사항: MCP Server 빌드
+uv sync
 ```
+
+프로젝트 루트에서 로컬 서비스를 실행하면 WebUI가 `http://127.0.0.1:19828`에서 제공되며 기본 브라우저가 자동으로 열립니다.
+
+```bash
+./start.sh    # macOS / Linux — Ctrl+C로 종료
+start.bat     # Windows — 콘솔 창을 닫으면 종료
+```
+
+두 스크립트 모두 먼저 `npm run build`를 실행합니다(`node_modules/`가 없으면 의존성을 자동 설치하므로 첫 실행부터 WebUI를 사용할 수 있습니다). 기존 `dist/`를 재사용하려면 `LLM_WIKI_SKIP_BUILD=1`을 설정하세요.
 
 ### Chrome Extension
 

@@ -7,8 +7,7 @@ import { loadAndApplyTheme, watchSystemTheme } from "@/lib/theme";
 import { AppDialogHost } from "@/components/app-dialog-host";
 
 function applyPlatformClass() {
-  const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
-  if (isTauri && navigator.userAgent.includes("Mac OS X")) {
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) {
     document.documentElement.classList.add("platform-macos");
   }
 }

@@ -7,6 +7,59 @@ on:
     branches: [main]
 
 jobs:
+  python:
+    name: Python service (ruff + pyright + smoke)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check llm_wiki_server scripts tests
+
+      - name: Type check
+        run: uv run pyright llm_wiki_server
+
+      - name: Smoke tests
+        run: uv run pytest -q
+
+      - name: Boot the service and run the contract checklist
+        run: |
+          mkdir -p "$RUNNER_TEMP/proj/wiki"
+          printf '# Schema\n' > "$RUNNER_TEMP/proj/schema.md"
+          printf '# Contract page\n\nprobe\n' > "$RUNNER_TEMP/proj/wiki/page.md"
+
+          LLM_WIKI_API_TOKEN=ci-contract-token \
+            uv run python -m llm_wiki_server --no-browser --data-dir "$RUNNER_TEMP/wb" --port 19829 &
+          service_pid=$!
+          trap 'kill "$service_pid" || true' EXIT
+
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:19829/health >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:19829/health >/dev/null || {
+            echo "service did not answer /health" >&2
+            exit 1
+          }
+
+          # Non-zero exit means a route drifted from the expected contract.
+          uv run python scripts/contract_diff.py \
+            --base-url http://127.0.0.1:19829 \
+            --token "ci-contract-token" \
+            --project "$RUNNER_TEMP/proj"
+
   check:
     strategy:
       fail-fast: false
@@ -18,28 +71,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install protoc (macOS)
-        if: matrix.platform == 'macos-latest'
-        run: brew install protobuf
-
-      - name: Install dependencies (Ubuntu)
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf protobuf-compiler
-
-      - name: Install protoc (Windows)
-        if: matrix.platform == 'windows-latest'
-        run: choco install protoc -y
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -56,7 +87,3 @@ jobs:
         run: |
           npm --prefix mcp-server ci
           npm run mcp:build
-
-      - name: Check Rust build
-        working-directory: src-tauri
-        run: cargo build

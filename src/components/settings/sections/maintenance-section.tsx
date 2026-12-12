@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useAppDialog } from "@/stores/app-dialog-store"
-import { invoke } from "@tauri-apps/api/core"
-import { open, save } from "@tauri-apps/plugin-dialog"
+import { invoke } from "@/lib/transport"
+import { downloadProjectArchive, open, uploadProjectArchive } from "@/lib/transport"
 import {
   Wrench,
   Loader2,
@@ -198,7 +198,7 @@ export function MaintenanceSection() {
     if (!project) return
     setProjectToolBusy(true)
     try {
-      const result = await invoke<{ pages: number; groups: number }>("rebuild_wiki_index", { projectPath: project.path })
+      const result = await invoke<{ pages: number; groups: number }>("rebuild_wiki_index", { projectId: project.id })
       await refreshProjectFileTree(project.path, { bumpDataVersion: true })
       setProjectToolStatus(t("settings.sections.maintenance.projectData.rebuilt", { pages: result.pages, groups: result.groups }))
     } catch (error) { setProjectToolStatus(String(error)) } finally { setProjectToolBusy(false) }
@@ -206,28 +206,46 @@ export function MaintenanceSection() {
 
   const handleExportProject = useCallback(async () => {
     if (!project) return
-    const destination = await save({ defaultPath: `${project.name}.llmwiki.zip`, filters: [{ name: "LLM Wiki project", extensions: ["zip"] }] })
-    if (!destination) return
     setProjectToolBusy(true)
     try {
-      await invoke("export_project_archive", { projectPath: project.path, destination })
-      setProjectToolStatus(t("settings.sections.maintenance.projectData.exported", { path: destination }))
+      const fileName = `${project.name}.llmwiki.zip`
+      // The server streams the zip and the browser's download UI owns the
+      // destination — no OS save dialog exists in the WebUI runtime.
+      await downloadProjectArchive(project.id, fileName)
+      setProjectToolStatus(t("settings.sections.maintenance.projectData.exportDownloaded", { name: fileName }))
     } catch (error) { setProjectToolStatus(String(error)) } finally { setProjectToolBusy(false) }
   }, [project, t])
 
+  /** Browser <input type=file> wrapped in a Promise (no OS open dialog for files). */
+  const pickArchiveFile = useCallback(() => {
+    return new Promise<File | null>((resolve) => {
+      const input = document.createElement("input")
+      input.type = "file"
+      input.accept = ".zip,application/zip"
+      input.onchange = () => {
+        resolve(input.files?.[0] ?? null)
+      }
+      // Window without a change event = user cancelled.
+      window.addEventListener("focus", () => resolve(null), { once: true })
+      input.click()
+    })
+  }, [])
+
   const handleImportProject = useCallback(async () => {
-    const archive = await open({ multiple: false, filters: [{ name: "LLM Wiki project", extensions: ["zip"] }] })
-    if (!archive || Array.isArray(archive)) return
-    const destination = await open({ directory: true, multiple: false, createDirectories: true })
+    const archive = await pickArchiveFile()
+    if (!archive) return
+    // Folder picking works in the WebUI (server-side picker); files do not.
+    const destination = await open({ directory: true, multiple: false })
     if (!destination || Array.isArray(destination)) return
+    const name = archive.name.replace(/\.zip$/i, "") || "imported-project"
     setProjectToolBusy(true)
     try {
-      const path = await invoke<string>("import_project_archive", { archivePath: archive, destination })
+      const path = await uploadProjectArchive(archive, name, destination)
       const imported = await openProject(path)
       await addToRecentProjects(imported)
       setProjectToolStatus(t("settings.sections.maintenance.projectData.imported", { name: imported.name }))
     } catch (error) { setProjectToolStatus(String(error)) } finally { setProjectToolBusy(false) }
-  }, [t])
+  }, [pickArchiveFile, t])
 
   // Poll the queue at 1Hz so the UI reflects pending → processing →
   // failed transitions and cross-window queue activity (e.g. a merge

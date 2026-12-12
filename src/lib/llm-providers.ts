@@ -107,13 +107,11 @@ export function mergeLlmRequestHeaders(
  * Always sets `Origin: http://localhost` regardless of where the
  * actual server is. Two interlocking reasons:
  *
- *   1. We MUST override the platform default. `@tauri-apps/plugin-
- *      http` v2.5.x auto-injects the webview's own origin
- *      (`tauri://localhost` on macOS/Linux,
- *      `http://tauri.localhost` on Windows). Ollama's default
- *      `OLLAMA_ORIGINS` allowlist accepts `tauri://*` since ~0.1.30
- *      but NOT `http://tauri.localhost` — without our override,
- *      Windows users hit 403. (User packet capture v0.3.11.)
+ *   1. We MUST override the platform default. Browser fetch sends the
+ *      WebUI's own origin (`http://127.0.0.1:19828`); the service proxy
+ *      forwards it verbatim. Ollama's default `OLLAMA_ORIGINS` allowlist
+ *      accepts `http://localhost*` but not the loopback UI origin —
+ *      without our override users hit 403.
  *
  *   2. We can't override with the request's REAL origin because
  *      that breaks cross-machine LAN setups. A user pointing at
@@ -140,13 +138,8 @@ export function mergeLlmRequestHeaders(
  * specifically excludes the one origin every other LLM client
  * also relies on.
  *
- * Why this overrides at all: plugin-http's JS shim respects user-
- * set headers (see `node_modules/@tauri-apps/plugin-http/dist-js/
- * index.js` — the loop after `new Request(input, init)` only fills
- * browser-default headers when the user did NOT already set them).
- * Rust-side, the `unsafe-headers` feature flag in
- * `src-tauri/Cargo.toml` lets reqwest forward Origin without
- * stripping it. End-to-end our value wins.
+ * The service's `/api/v1/proxy` forwards the caller-supplied headers
+ * verbatim, so this value reaches local LLMs unchanged.
  */
 export function localLlmOriginHeader(): Record<string, string> {
   return { Origin: "http://localhost" }

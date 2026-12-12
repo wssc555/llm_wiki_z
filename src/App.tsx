@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react"
-import { open } from "@tauri-apps/plugin-dialog"
-import { invoke } from "@tauri-apps/api/core"
-import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart"
+import { open } from "@/lib/transport"
+import { invoke } from "@/lib/transport"
+import { disableAutostart, enableAutostart, isAutostartEnabled } from "@/lib/transport"
 import i18n from "@/i18n"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
@@ -607,7 +607,7 @@ function App() {
       multiple: false,
       title: "Open Wiki Project",
     })
-    if (!selected) return
+    if (!selected || typeof selected !== "string") return
     try {
       const proj = await openProject(selected)
       await handleProjectOpened(proj)

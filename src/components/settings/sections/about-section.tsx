@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from "react"
 import { Download, RefreshCw, CheckCircle2, Sparkles } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import { openUrl } from "@tauri-apps/plugin-opener"
+import { openUrl } from "@/lib/transport"
 import { apiServerStatus, clipServerStatus } from "@/commands/fs"
 import { Button } from "@/components/ui/button"
 import { API_SERVER_HEALTH_URL, API_SERVER_PORT } from "@/lib/api-server-constants"
@@ -210,14 +210,7 @@ export function AboutSection() {
         <p className="mt-1 text-xs text-muted-foreground">
           {t("settings.sections.about.appDescription")}
           {" "}
-          {/*
-           * Tauri 2's webview doesn't honor `target="_blank"` for
-           * external URLs by default — clicking would either do
-           * nothing or replace the in-app webview with the github
-           * page (terrible UX). Route through the opener plugin
-           * via onClick + preventDefault so it always lands in the
-           * system browser.
-           */}
+          {/* Route through openUrl so the link always opens in a new tab. */}
           <a
             className="cursor-pointer underline underline-offset-2 hover:text-primary"
             href="https://github.com/nashsu/llm_wiki"
@@ -259,16 +252,8 @@ function UpdateAvailableBanner({
   // `toLatestReleaseUrl` for details.
   const targetUrl = toLatestReleaseUrl(releaseUrl)
   const handleOpen = async () => {
-    // Tauri 2's webview does NOT auto-delegate `window.open()` to the
-    // system browser — `tauri-plugin-opener` is the official way to
-    // launch the user's default browser. The Rust plugin is
-    // registered in `src-tauri/src/lib.rs` and `opener:default`
-    // permission is granted in capabilities/default.json.
-    //
-    // Fail-soft: if the plugin call rejects (e.g. URL blocked by a
-    // future capability tightening), fall back to copying the URL
-    // to the clipboard so the user can paste it into a browser
-    // manually instead of seeing a silently broken button.
+    // Fail-soft: if opening the URL fails (e.g. popup blocked), copy the URL
+    // to the clipboard so the user can paste it into a browser manually.
     try {
       await openUrl(targetUrl)
     } catch (err) {

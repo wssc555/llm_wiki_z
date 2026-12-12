@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react"
 import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import { invoke } from "@tauri-apps/api/core"
+import { invoke } from "@/lib/transport"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useWikiStore, type LlmConfig, type ProviderOverride, type ReasoningConfig, type ReasoningMode } from "@/stores/wiki-store"
-import { availableLlmPresets, findLlmPreset, type LlmPreset } from "../llm-presets"
+import { availableLlmPresets, findLlmPreset, type CustomApiMode, type LlmPreset } from "../llm-presets"
 import { ContextSizeSelector } from "../context-size-selector"
 import { disabledLlmConfig, resolveConfig } from "../preset-resolver"
 import { normalizeEndpoint } from "@/lib/endpoint-normalizer"
@@ -17,6 +18,15 @@ import { saveProjectLlmOverride } from "@/lib/project-store"
 import { normalizeReasoningForProvider, resolveReasoningCapabilities } from "@/lib/reasoning-capabilities"
 
 const HTTP_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+
+/** Draft collected by the add-custom-provider dialog. */
+export interface AddCustomProviderDraft {
+  label: string
+  apiMode: CustomApiMode
+  baseUrl: string
+  apiKey: string
+  model: string
+}
 
 export function llmHeadersToText(headers: Record<string, string> | undefined): string {
   return Object.entries(headers ?? {}).map(([name, value]) => `${name}: ${value}`).join("\n")
@@ -65,6 +75,7 @@ export function LlmProviderSection() {
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [savedId, setSavedId] = useState<string | null>(null)
+  const [addDialogOpen, setAddDialogOpen] = useState(false)
   const presets = useMemo(() => availableLlmPresets(customLlmPresets), [customLlmPresets])
 
   function toggleExpand(id: string) {
@@ -135,20 +146,23 @@ export function LlmProviderSection() {
     await saveTaskModelRouting(next)
   }
 
-  async function addCustomPreset() {
+  async function addCustomPreset(draft: AddCustomProviderDraft) {
     const current = useWikiStore.getState().customLlmPresets
     if (current.length >= 50) return
     const id = `custom-${crypto.randomUUID()}`
-    const next = [...current, {
-      id,
-      label: t("settings.sections.llm.customProfiles.defaultName", {
-        number: current.length + 1,
-      }),
-    }]
+    const next = [...current, { id, label: draft.label }]
+    // Seed the override with whatever the user typed in the dialog; empty
+    // fields stay unset so the row's defaults apply.
+    const override: ProviderOverride = { apiMode: draft.apiMode }
+    if (draft.baseUrl) override.baseUrl = draft.baseUrl
+    if (draft.apiKey) override.apiKey = draft.apiKey
+    if (draft.model) override.model = draft.model
+    const nextConfigs = { ...useWikiStore.getState().providerConfigs, [id]: override }
     setCustomLlmPresets(next)
-    setExpanded((current) => ({ ...current, [id]: true }))
-    const { saveCustomLlmPresets } = await import("@/lib/project-store")
-    await saveCustomLlmPresets(next)
+    setProviderConfigs(nextConfigs)
+    setExpanded((currentMap) => ({ ...currentMap, [id]: true }))
+    const { saveCustomLlmPresets, saveProviderConfigs } = await import("@/lib/project-store")
+    await Promise.all([saveCustomLlmPresets(next), saveProviderConfigs(nextConfigs)])
   }
 
   async function renameCustomPreset(id: string, label: string) {
@@ -287,7 +301,7 @@ export function LlmProviderSection() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void addCustomPreset()}
+            onClick={() => setAddDialogOpen(true)}
             disabled={customLlmPresets.length >= 50}
           >
             <Plus className="mr-1 h-4 w-4" />
@@ -311,7 +325,157 @@ export function LlmProviderSection() {
           />
         ))}
       </div>
+
+      <AddCustomProviderDialog
+        open={addDialogOpen}
+        defaultLabel={t("settings.sections.llm.customProfiles.defaultName", {
+          number: customLlmPresets.length + 1,
+        })}
+        onClose={() => setAddDialogOpen(false)}
+        onSubmit={(draft) => void addCustomPreset(draft)}
+      />
     </div>
+  )
+}
+
+/**
+ * Modal form for creating a custom provider. Collects the essential
+ * endpoint details up front (name, wire mode, base URL, API key, model)
+ * instead of silently adding an empty entry; the created row is expanded
+ * so the remaining advanced options are one click away.
+ */
+function AddCustomProviderDialog({
+  open,
+  defaultLabel,
+  onClose,
+  onSubmit,
+}: {
+  open: boolean
+  defaultLabel: string
+  onClose: () => void
+  onSubmit: (draft: AddCustomProviderDraft) => void
+}) {
+  const { t } = useTranslation()
+  const [label, setLabel] = useState(defaultLabel)
+  const [apiMode, setApiMode] = useState<CustomApiMode>("chat_completions")
+  const [baseUrl, setBaseUrl] = useState("")
+  const [apiKey, setApiKey] = useState("")
+  const [model, setModel] = useState("")
+
+  // Reset the draft each time the dialog opens so a reopened form
+  // never carries stale values from a previous submission.
+  useEffect(() => {
+    if (open) {
+      setLabel(defaultLabel)
+      setApiMode("chat_completions")
+      setBaseUrl("")
+      setApiKey("")
+      setModel("")
+    }
+  }, [open, defaultLabel])
+
+  const canSubmit = label.trim().length > 0
+
+  function submit() {
+    if (!canSubmit) return
+    onSubmit({
+      label: label.trim().slice(0, 80),
+      apiMode,
+      baseUrl: baseUrl.trim(),
+      apiKey: apiKey.trim(),
+      model: model.trim(),
+    })
+    onClose()
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{t("settings.sections.llm.customProfiles.dialogTitle")}</DialogTitle>
+          <DialogDescription>
+            {t("settings.sections.llm.customProfiles.dialogDescription")}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="custom-provider-label">
+              {t("settings.sections.llm.customProfiles.name")}
+            </Label>
+            <Input
+              id="custom-provider-label"
+              value={label}
+              maxLength={80}
+              onChange={(e) => setLabel(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") submit() }}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label>{t("settings.sections.llm.apiMode")}</Label>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { value: "chat_completions", labelKey: "settings.sections.llm.wireOpenAi" },
+                  { value: "anthropic_messages", labelKey: "settings.sections.llm.wireAnthropic" },
+                ] as const
+              ).map((m) => {
+                const active = apiMode === m.value
+                return (
+                  <button
+                    key={m.value}
+                    type="button"
+                    onClick={() => setApiMode(m.value)}
+                    className={`rounded-md border px-3 py-1.5 text-sm transition-colors ${
+                      active
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border hover:bg-accent"
+                    }`}
+                  >
+                    {t(m.labelKey)}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="custom-provider-endpoint">{t("settings.sections.llm.endpoint")}</Label>
+            <Input
+              id="custom-provider-endpoint"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="https://your-api.example.com/v1"
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="custom-provider-api-key">{t("settings.apiKey")}</Label>
+            <Input
+              id="custom-provider-api-key"
+              type="password"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={t("settings.sections.llm.apiKeyPlaceholderCustom")}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="custom-provider-model">{t("settings.model")}</Label>
+            <Input
+              id="custom-provider-model"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              placeholder="e.g. gpt-4o"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            {t("common.cancel")}
+          </Button>
+          <Button onClick={submit} disabled={!canSubmit}>
+            {t("common.ok")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

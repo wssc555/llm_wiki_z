@@ -29,7 +29,9 @@
     "settingsShortcut": " (Cmd/Ctrl+,)",
     "switchProject": "切换项目",
     "updateAvailable": "有可用更新",
-    "updateAvailableSuffix": " · 有更新"
+    "updateAvailableSuffix": " · 有更新",
+    "expandSidebar": "展开导航",
+    "collapseSidebar": "收起导航"
   },
   "updateBanner": {
     "message": "新版本 {{version}} 已发布",
@@ -545,7 +547,9 @@
           "add": "添加自定义 Provider",
           "defaultName": "自定义 Provider {{number}}",
           "name": "Provider 名称",
-          "delete": "删除自定义 Provider"
+          "delete": "删除自定义 Provider",
+          "dialogTitle": "添加自定义 Provider",
+          "dialogDescription": "填写接口信息；创建后可展开该条目继续修改高级选项。"
         },
         "expand": "展开配置",
         "collapse": "收起",
@@ -921,6 +925,7 @@
           "import": "导入项目",
           "rebuilt": "已使用 {{pages}} 个页面、{{groups}} 个分组重建索引。",
           "exported": "项目已导出到 {{path}}",
+          "exportDownloaded": "已开始下载 {{name}}",
           "imported": "已导入 {{name}}，请切换项目后打开。"
         },
         "history": {

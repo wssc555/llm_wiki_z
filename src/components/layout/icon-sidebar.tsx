@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react"
 import {
   FileText, FolderOpen, Search, Network, ClipboardCheck, Settings, ArrowLeftRight, ClipboardList, Globe, MessageSquare, Sparkles,
+  PanelLeftClose, PanelLeftOpen,
 } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -27,12 +28,107 @@ const NAV_ITEMS: { view: NavView; icon: typeof FileText; labelKey: string }[] = 
   { view: "review", icon: ClipboardList, labelKey: "nav.review" },
 ]
 
+const NAV_EXPANDED_KEY = "llm-wiki:nav-expanded"
+
+interface NavButtonProps {
+  expanded: boolean
+  icon: typeof FileText
+  label: string
+  /** Optional richer text for the collapsed-state tooltip. */
+  tooltipLabel?: string
+  active?: boolean
+  onClick?: () => void
+  /** Count badge; undefined/0 renders nothing. */
+  badge?: number
+  badgeClassName?: string
+  /** Small red dot pinned to the icon's top-right corner. */
+  iconDot?: boolean
+}
+
+/**
+ * Sidebar nav entry. Collapsed: icon-only button wrapped in a tooltip.
+ * Expanded: icon + description text on one row, badge pushed to the
+ * far edge; the tooltip is unnecessary once the label is visible.
+ */
+function NavButton({
+  expanded,
+  icon: Icon,
+  label,
+  tooltipLabel,
+  active,
+  onClick,
+  badge,
+  badgeClassName = "bg-primary text-primary-foreground",
+  iconDot,
+}: NavButtonProps) {
+  const stateCls = active
+    ? "bg-accent text-accent-foreground"
+    : "text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground"
+
+  if (!expanded) {
+    return (
+      <Tooltip>
+        <TooltipTrigger
+          onClick={onClick}
+          className={`relative flex h-10 w-10 items-center justify-center rounded-md transition-colors ${stateCls}`}
+        >
+          <span className="relative">
+            <Icon className="h-5 w-5" />
+            {iconDot && (
+              <span
+                className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-muted/50"
+                title={label}
+              />
+            )}
+          </span>
+          {badge != null && badge > 0 && (
+            <span className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold ${badgeClassName}`}>
+              {badge > 99 ? "99+" : badge}
+            </span>
+          )}
+        </TooltipTrigger>
+        <TooltipContent side="right">
+          {tooltipLabel ?? label}
+          {badge != null && badge > 0 && ` (${badge})`}
+        </TooltipContent>
+      </Tooltip>
+    )
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex h-10 w-full items-center gap-3 rounded-md px-2.5 text-left transition-colors ${stateCls}`}
+    >
+      <span className="relative shrink-0">
+        <Icon className="h-5 w-5" />
+        {iconDot && (
+          <span
+            className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-muted/50"
+            title={label}
+          />
+        )}
+      </span>
+      <span className="truncate text-sm">{label}</span>
+      {badge != null && badge > 0 && (
+        <span className={`ml-auto flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold ${badgeClassName}`}>
+          {badge > 99 ? "99+" : badge}
+        </span>
+      )}
+    </button>
+  )
+}
+
 interface IconSidebarProps {
   onSwitchProject: () => void
 }
 
 export function IconSidebar({ onSwitchProject }: IconSidebarProps) {
   const { t } = useTranslation()
+  const [expanded, setExpanded] = useState(
+    () => localStorage.getItem(NAV_EXPANDED_KEY) === "true",
+  )
   const activeView = useWikiStore((s) => s.activeView)
   const setActiveView = useWikiStore((s) => s.setActiveView)
   const pendingCount = useReviewStore((s) => s.items.filter((i) => !i.resolved).length)
@@ -71,80 +167,76 @@ export function IconSidebar({ onSwitchProject }: IconSidebarProps) {
     toggleResearchPanel(next.researchPanelOpen)
   }
 
+  function toggleExpanded() {
+    setExpanded((value) => {
+      const next = !value
+      localStorage.setItem(NAV_EXPANDED_KEY, String(next))
+      return next
+    })
+  }
+
   return (
     <TooltipProvider delay={300}>
-      <div className="flex h-full w-12 flex-col items-center border-r bg-muted/50 py-2">
+      <div
+        className={`flex h-full flex-col border-r bg-muted/50 py-2 transition-[width] duration-150 ${
+          expanded ? "w-44 items-stretch" : "w-12 items-center"
+        }`}
+      >
         {/* Logo */}
-        <div className="mb-2 flex items-center justify-center">
+        <div
+          className={`mb-2 flex items-center ${
+            expanded ? "gap-2 px-2" : "justify-center"
+          }`}
+        >
           <img
             src={logoImg}
             alt="LLM Wiki"
-            className="h-8 w-8 rounded-[22%]"
+            className="h-8 w-8 shrink-0 rounded-[22%]"
           />
+          {expanded && (
+            <span className="truncate text-sm font-semibold">
+              {t("app.title")}
+            </span>
+          )}
         </div>
         {/* Top: main nav items + Deep Research */}
-        <div className="flex flex-1 flex-col items-center gap-1">
-          {NAV_ITEMS.map(({ view, icon: Icon, labelKey }) => (
-            <Tooltip key={view}>
-              <TooltipTrigger
-                onClick={() => setActiveView(view)}
-                className={`relative flex h-10 w-10 items-center justify-center rounded-md transition-colors ${
-                  activeView === view
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground"
-                }`}
-              >
-                <Icon className="h-5 w-5" />
-                {view === "review" && pendingCount > 0 && (
-                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-bold text-primary-foreground">
-                    {pendingCount > 99 ? "99+" : pendingCount}
-                  </span>
-                )}
-              </TooltipTrigger>
-              <TooltipContent side="right">
-                {t(labelKey)}
-                {view === "review" && pendingCount > 0 && ` (${pendingCount})`}
-              </TooltipContent>
-            </Tooltip>
+        <div className={`flex flex-1 flex-col gap-1 ${expanded ? "px-2" : "items-center"}`}>
+          {NAV_ITEMS.map(({ view, icon, labelKey }) => (
+            <NavButton
+              key={view}
+              expanded={expanded}
+              icon={icon}
+              label={t(labelKey)}
+              active={activeView === view}
+              onClick={() => setActiveView(view)}
+              badge={view === "review" ? pendingCount : undefined}
+            />
           ))}
           {/* Deep Research — same row as other nav items */}
-          <Tooltip>
-            <TooltipTrigger
-              onClick={handleResearchPanelToggle}
-              className={`relative flex h-10 w-10 items-center justify-center rounded-md transition-colors ${
-                isResearchPanelVisible(activeView, researchPanelOpen)
-                  ? "bg-accent text-accent-foreground"
-                  : "text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground"
-              }`}
-            >
-              <Globe className="h-5 w-5" />
-              {researchActiveCount > 0 && (
-                <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-500 px-1 text-[10px] font-bold text-white">
-                  {researchActiveCount}
-                </span>
-              )}
-            </TooltipTrigger>
-            <TooltipContent side="right">{t("research.title")}</TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger
-              onClick={() => setActiveView("skills")}
-              className={`relative flex h-10 w-10 items-center justify-center rounded-md transition-colors ${
-                activeView === "skills"
-                  ? "bg-accent text-accent-foreground"
-                  : "text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground"
-              }`}
-            >
-              <Sparkles className="h-5 w-5" />
-            </TooltipTrigger>
-            <TooltipContent side="right">{t("nav.skills")}</TooltipContent>
-          </Tooltip>
+          <NavButton
+            expanded={expanded}
+            icon={Globe}
+            label={t("research.title")}
+            active={isResearchPanelVisible(activeView, researchPanelOpen)}
+            onClick={handleResearchPanelToggle}
+            badge={researchActiveCount}
+            badgeClassName="bg-blue-500 text-white"
+          />
+          <NavButton
+            expanded={expanded}
+            icon={Sparkles}
+            label={t("nav.skills")}
+            active={activeView === "skills"}
+            onClick={() => setActiveView("skills")}
+          />
         </div>
-        {/* Bottom: daemon status + settings + switch project */}
-        <div className="flex flex-col items-center gap-1 pb-1">
+        {/* Bottom: daemon status + settings + switch project + expand toggle */}
+        <div className={`flex flex-col gap-1 pb-1 ${expanded ? "px-2" : "items-center"}`}>
           {/* Daemon status indicator */}
           <Tooltip>
-            <TooltipTrigger className="flex h-6 w-6 items-center justify-center">
+            <TooltipTrigger
+              className={`flex h-6 items-center justify-center ${expanded ? "px-2.5" : "w-6"}`}
+            >
               <span
                 className={`h-2.5 w-2.5 rounded-full ${
                   daemonStatus === "running" ? "bg-emerald-500" :
@@ -161,47 +253,50 @@ export function IconSidebar({ onSwitchProject }: IconSidebarProps) {
               {daemonStatus === "error" && "Clip server error. Restarting..."}
             </TooltipContent>
           </Tooltip>
-          <Tooltip>
-            <TooltipTrigger
-              onClick={() => setActiveView("settings")}
-              className={`relative flex h-10 w-10 items-center justify-center rounded-md transition-colors ${
-                activeView === "settings"
-                  ? "bg-accent text-accent-foreground"
-                  : "text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground"
-              }`}
-            >
-              <Settings className="h-5 w-5" />
-              {updateAvailable && (
-                // Update-available indicator on the Settings gear.
-                // Smaller (8px / `h-2 w-2`) so it doesn't shout —
-                // the top banner is already the loud surface; this
-                // dot is just a quiet "where to go" signpost. Red
-                // (vs. previous primary-blue) gives it enough
-                // visual contrast that it's still noticeable
-                // against the gear icon despite the small size.
-                // Dismissed versions clear it automatically via
-                // shouldShowUpdateBanner.
-                <span
-                  className="absolute right-1 top-1 h-2 w-2 rounded-full bg-red-500 ring-2 ring-muted/50"
-                  title={t("nav.updateAvailable")}
-                />
-              )}
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              {t("nav.settings")}
-              {t("nav.settingsShortcut")}
-              {updateAvailable ? t("nav.updateAvailableSuffix") : ""}
-            </TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger
-              onClick={onSwitchProject}
-              className="flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/50 hover:text-accent-foreground"
-            >
-              <ArrowLeftRight className="h-5 w-5" />
-            </TooltipTrigger>
-            <TooltipContent side="right">{t("nav.switchProject")}</TooltipContent>
-          </Tooltip>
+          <NavButton
+            expanded={expanded}
+            icon={Settings}
+            label={t("nav.settings")}
+            tooltipLabel={
+              t("nav.settings") +
+              t("nav.settingsShortcut") +
+              (updateAvailable ? t("nav.updateAvailableSuffix") : "")
+            }
+            active={activeView === "settings"}
+            onClick={() => setActiveView("settings")}
+            iconDot={updateAvailable}
+          />
+          <NavButton
+            expanded={expanded}
+            icon={ArrowLeftRight}
+            label={t("nav.switchProject")}
+            onClick={onSwitchProject}
+          />
+          {/* Expand / collapse navigation toggle (bottom-left corner) */}
+          <div className={`mt-1 border-t pt-1 ${expanded ? "" : "flex justify-center"}`}>
+            {expanded ? (
+              <button
+                type="button"
+                onClick={toggleExpanded}
+                className="flex h-10 w-full items-center gap-3 rounded-md px-2.5 text-left text-muted-foreground transition-colors hover:bg-accent/50 hover:text-accent-foreground"
+              >
+                <PanelLeftClose className="h-5 w-5 shrink-0" />
+                <span className="truncate text-sm">
+                  {t("nav.collapseSidebar")}
+                </span>
+              </button>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger
+                  onClick={toggleExpanded}
+                  className="flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/50 hover:text-accent-foreground"
+                >
+                  <PanelLeftOpen className="h-5 w-5" />
+                </TooltipTrigger>
+                <TooltipContent side="right">{t("nav.expandSidebar")}</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
         </div>
       </div>
     </TooltipProvider>

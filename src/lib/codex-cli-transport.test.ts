@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const tauriMocks = vi.hoisted(() => {
+const transportMocks = vi.hoisted(() => {
   const listeners: Record<string, (event: { payload: unknown }) => void> = {}
   return {
     invoke: vi.fn(async (_command: string, _payload?: unknown): Promise<unknown> => undefined),
@@ -19,12 +19,9 @@ const tauriMocks = vi.hoisted(() => {
   }
 })
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: tauriMocks.invoke,
-}))
-
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: tauriMocks.listen,
+vi.mock("@/lib/transport", () => ({
+  invoke: transportMocks.invoke,
+  listen: transportMocks.listen,
 }))
 
 import { buildPrompt, parseCodexCliLine, streamCodexCli } from "./codex-cli-transport"
@@ -32,8 +29,8 @@ import { useWikiStore } from "@/stores/wiki-store"
 
 beforeEach(() => {
   vi.clearAllMocks()
-  tauriMocks.reset()
-  tauriMocks.invoke.mockResolvedValue(undefined)
+  transportMocks.reset()
+  transportMocks.invoke.mockResolvedValue(undefined)
   useWikiStore.setState({
     project: {
       id: "test-project",
@@ -102,7 +99,7 @@ describe("streamCodexCli", () => {
     }
     let settled = false
     let resolveSpawn: (() => void) | undefined
-    tauriMocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => {
+    transportMocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => {
       resolveSpawn = resolve
     }))
 
@@ -122,9 +119,9 @@ describe("streamCodexCli", () => {
     })
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
-    expect(tauriMocks.invoke).toHaveBeenCalledWith(
+    expect(transportMocks.invoke).toHaveBeenCalledWith(
       "codex_cli_spawn",
       expect.objectContaining({
         model: "gpt-5.1-codex-mini",
@@ -134,7 +131,7 @@ describe("streamCodexCli", () => {
 
     expect(resolveSpawn).toBeTypeOf("function")
     let spawnSettled = false
-    void Promise.resolve(tauriMocks.invoke.mock.results[0]?.value).then(() => {
+    void Promise.resolve(transportMocks.invoke.mock.results[0]?.value).then(() => {
       spawnSettled = true
     })
     resolveSpawn?.()
@@ -142,15 +139,15 @@ describe("streamCodexCli", () => {
     expect(spawnSettled).toBe(true)
     expect(settled).toBe(false)
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `codex-cli:${payload.streamId}`,
       JSON.stringify({
         type: "item.completed",
         item: { type: "agent_message", text: "structured analysis" },
       }),
     )
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, { code: 0, stderr: "" })
 
     await stream
 
@@ -180,11 +177,11 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: 0,
       stderr: "",
       stdout: [
@@ -225,21 +222,21 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+      expect(transportMocks.invoke).toHaveBeenCalledWith(
         "codex_cli_spawn",
         expect.objectContaining({ isolateLocalConfig: true }),
       )
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `codex-cli:${payload.streamId}`,
       JSON.stringify({
         type: "item.completed",
         item: { type: "agent_message", text: "isolated analysis" },
       }),
     )
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: 0,
       stderr: "",
       stdout: "",
@@ -274,21 +271,21 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+      expect(transportMocks.invoke).toHaveBeenCalledWith(
         "codex_cli_spawn",
         expect.objectContaining({ timeoutMinutes: 45 }),
       )
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `codex-cli:${payload.streamId}`,
       JSON.stringify({
         type: "item.completed",
         item: { type: "agent_message", text: "timeout-aware analysis" },
       }),
     )
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: 0,
       stderr: "",
       stdout: "",
@@ -329,21 +326,21 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+      expect(transportMocks.invoke).toHaveBeenCalledWith(
         "codex_cli_spawn",
         expect.objectContaining({ workingDirectory: "/Users/me/wiki-project" }),
       )
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `codex-cli:${payload.streamId}`,
       JSON.stringify({
         type: "item.completed",
         item: { type: "agent_message", text: "project-aware analysis" },
       }),
     )
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: 0,
       stderr: "",
       stdout: "",
@@ -377,7 +374,7 @@ describe("streamCodexCli", () => {
       callbacks,
     )
 
-    expect(tauriMocks.invoke).not.toHaveBeenCalled()
+    expect(transportMocks.invoke).not.toHaveBeenCalled()
     expect(callbacks.onToken).not.toHaveBeenCalled()
     expect(callbacks.onDone).not.toHaveBeenCalled()
     expect(callbacks.onError).toHaveBeenCalledWith(
@@ -408,16 +405,16 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
     const line = JSON.stringify({
       type: "item.completed",
       item: { type: "agent_message", text: "live analysis" },
     })
-    tauriMocks.emit(`codex-cli:${payload.streamId}`, line)
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    transportMocks.emit(`codex-cli:${payload.streamId}`, line)
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: 0,
       stderr: "",
       stdout: line,
@@ -452,11 +449,11 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: 0,
       stderr: "",
       stdout: JSON.stringify({ type: "turn.completed" }),
@@ -495,16 +492,16 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
     // `code` is null because the timeout task removes the child handle before
     // killing it, so the run's status is never observed on any platform, and
     // the timeout is visible only through `timedOut`. The stderr here is
     // startup noise Codex prints on every run - it must not become the
     // headline.
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: null,
       timedOut: true,
       timeoutMinutes: 10,
@@ -550,18 +547,18 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(
       `codex-cli:${payload.streamId}`,
       JSON.stringify({
         type: "item.completed",
         item: { type: "agent_message", text: "partial answer" },
       }),
     )
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: null,
       timedOut: true,
       timeoutMinutes: 10,
@@ -600,11 +597,11 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledTimes(1)
+      expect(transportMocks.invoke).toHaveBeenCalledTimes(1)
     })
 
-    const payload = tauriMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
-    tauriMocks.emit(`codex-cli:${payload.streamId}:done`, {
+    const payload = transportMocks.invoke.mock.calls[0]?.[1] as { streamId: string }
+    transportMocks.emit(`codex-cli:${payload.streamId}:done`, {
       code: null,
       timedOut: true,
       timeoutMinutes: 10,
@@ -643,8 +640,8 @@ describe("streamCodexCli", () => {
       controller.signal,
     )
 
-    expect(tauriMocks.invoke).not.toHaveBeenCalled()
-    expect(tauriMocks.listen).not.toHaveBeenCalled()
+    expect(transportMocks.invoke).not.toHaveBeenCalled()
+    expect(transportMocks.listen).not.toHaveBeenCalled()
     expect(callbacks.onDone).toHaveBeenCalledTimes(1)
     expect(callbacks.onError).not.toHaveBeenCalled()
   })
@@ -657,7 +654,7 @@ describe("streamCodexCli", () => {
       onError: vi.fn(),
     }
     let resolveSpawn: (() => void) | undefined
-    tauriMocks.invoke.mockImplementation((command: string) => {
+    transportMocks.invoke.mockImplementation((command: string) => {
       if (command === "codex_cli_spawn") {
         return new Promise<void>((resolve) => {
           resolveSpawn = resolve
@@ -681,18 +678,18 @@ describe("streamCodexCli", () => {
     )
 
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith("codex_cli_spawn", expect.anything())
+      expect(transportMocks.invoke).toHaveBeenCalledWith("codex_cli_spawn", expect.anything())
     })
     controller.abort()
     await vi.waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith("codex_cli_kill", expect.anything())
+      expect(transportMocks.invoke).toHaveBeenCalledWith("codex_cli_kill", expect.anything())
     })
 
     expect(resolveSpawn).toBeTypeOf("function")
     resolveSpawn?.()
     await stream
 
-    const killCalls = tauriMocks.invoke.mock.calls.filter(([command]) => command === "codex_cli_kill")
+    const killCalls = transportMocks.invoke.mock.calls.filter(([command]) => command === "codex_cli_kill")
     expect(killCalls).toHaveLength(2)
     expect(callbacks.onDone).toHaveBeenCalledTimes(1)
     expect(callbacks.onError).not.toHaveBeenCalled()

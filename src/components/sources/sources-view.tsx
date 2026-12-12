@@ -1,12 +1,12 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react"
-import { open } from "@tauri-apps/plugin-dialog"
+import { open } from "@/lib/transport"
 import { Plus, FileText, RefreshCw, BookOpen, Trash2, Folder, ChevronRight, ChevronDown, Link, ExternalLink, Search, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { useWikiStore } from "@/stores/wiki-store"
-import { listDirectory, openPathInProject, readFile } from "@/commands/fs"
+import { createDirectory, listDirectory, openPathInProject, readFile } from "@/commands/fs"
 import type { FileNode } from "@/types/wiki"
 import { useTranslation } from "react-i18next"
 import { useAppDialog } from "@/stores/app-dialog-store"
@@ -18,7 +18,7 @@ import {
   deleteSourceFile,
   deleteSourceFolder,
   enqueueSourceIngest,
-  importSourceFiles,
+  importBrowserFiles,
   importSourceFolder,
   type SkippedSourceImport,
   type SourceImportResult,
@@ -34,6 +34,21 @@ const SOURCE_TREE_INITIAL_ROWS = 160
 const SOURCE_TREE_LOAD_BATCH = 160
 const IMPORT_SKIP_INITIAL_ROWS = 100
 type SourceIngestStatus = "not-ingested" | "ingested" | IngestTask["status"]
+
+/** Extensions offered to the browser file picker (accept attribute). */
+const IMPORT_FILE_EXTENSIONS = [
+  "md", "mdx", "txt", "org", "rtf", "pdf",
+  "html", "htm", "xml",
+  "doc", "docx", "docm", "xls", "xlsx", "xlsm", "xlsb",
+  "ppt", "pps", "pot", "pptx", "pptm", "ppsx", "ppsm",
+  "odt", "ods", "odp", "epub", "mobi", "pages", "numbers", "key",
+  "json", "jsonl", "csv", "tsv", "yaml", "yml", "ndjson",
+  "py", "js", "ts", "jsx", "tsx", "rs", "go", "java",
+  "c", "cpp", "h", "rb", "php", "swift", "sql", "sh",
+  "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tiff", "avif", "heic",
+  "mp4", "webm", "mov", "avi", "mkv", "mp3", "wav", "ogg", "flac", "m4a",
+]
+const IMPORT_ACCEPT = IMPORT_FILE_EXTENSIONS.map((ext) => `.${ext}`).join(",")
 
 export function SourcesView() {
   const { t } = useTranslation()
@@ -86,7 +101,15 @@ export function SourcesView() {
     if (!project) return
     const pp = normalizePath(project.path)
     try {
-      const tree = await listDirectory(`${pp}/raw/sources`, true)
+      let tree: FileNode[]
+      try {
+        tree = await listDirectory(`${pp}/raw/sources`, true)
+      } catch {
+        // First run in a fresh project: the folder does not exist yet,
+        // so create it and retry instead of surfacing a refresh error.
+        await createDirectory(`${pp}/raw/sources`)
+        tree = await listDirectory(`${pp}/raw/sources`, true)
+      }
       setSources(filterRawSourceTree(tree))
       setRefreshError(null)
     } catch (err) {
@@ -161,62 +184,32 @@ export function SourcesView() {
     }
   }
 
-  async function handleImport() {
-    if (!project) return
-
-    const selected = await open({
-      multiple: true,
-      title: t("sources.importSourceFiles"),
-      filters: [
-        {
-          name: "Documents",
-          extensions: [
-            "md", "mdx", "txt", "org", "rtf", "pdf",
-            "html", "htm", "xml",
-            "doc", "docx", "docm", "xls", "xlsx", "xlsm", "xlsb",
-            "ppt", "pps", "pot", "pptx", "pptm", "ppsx", "ppsm",
-            "odt", "ods", "odp", "epub", "mobi", "pages", "numbers", "key",
-          ],
-        },
-        {
-          name: "Data",
-          extensions: ["json", "jsonl", "csv", "tsv", "yaml", "yml", "ndjson"],
-        },
-        {
-          name: "Code",
-          extensions: [
-            "py", "js", "ts", "jsx", "tsx", "rs", "go", "java",
-            "c", "cpp", "h", "rb", "php", "swift", "sql", "sh",
-          ],
-        },
-        {
-          name: "Images",
-          extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tiff", "avif", "heic"],
-        },
-        {
-          name: "Media",
-          extensions: ["mp4", "webm", "mov", "avi", "mkv", "mp3", "wav", "ogg", "flac", "m4a"],
-        },
-        { name: "All Files", extensions: ["*"] },
-      ],
-    })
-
-    if (!selected || selected.length === 0) return
-
-    setImporting(true)
-    setImportOutcome(null)
-    setShowAllImportSkips(false)
-    const paths = Array.isArray(selected) ? selected : [selected]
-    try {
-      const result = await importSourceFiles(project, paths, llmConfig, sourceWatchConfig)
-      setImportOutcome(summarizeImportOutcome(result, null))
-      await loadSources()
-    } catch (err) {
-      console.error("Failed to import files:", err)
-      setImportOutcome(summarizeImportOutcome(null, err))
-    } finally {
-      setImporting(false)
+  function handleImport() {
+    if (!project || importing) return
+    // The WebUI has no native file picker, so use the browser's own
+    // file input; each selected file is uploaded into raw/sources.
+    const input = document.createElement("input")
+    input.type = "file"
+    input.multiple = true
+    input.accept = IMPORT_ACCEPT
+    input.onchange = async () => {
+      const files = Array.from(input.files ?? [])
+      if (files.length === 0) return
+      setImporting(true)
+      setImportOutcome(null)
+      setShowAllImportSkips(false)
+      try {
+        const result = await importBrowserFiles(project, files, llmConfig, sourceWatchConfig)
+        setImportOutcome(summarizeImportOutcome(result, null))
+        await loadSources()
+      } catch (err) {
+        console.error("Failed to import files:", err)
+        setImportOutcome(summarizeImportOutcome(null, err))
+      } finally {
+        setImporting(false)
+      }
     }
+    input.click()
   }
 
   async function handleImportFolder() {
