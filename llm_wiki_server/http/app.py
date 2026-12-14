@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .. import config
 from ..errors import ApiError
 from ..events import EventBus
-from . import api, dialog, file_history, maintenance, security
+from . import api, dialog, file_history, maintenance, security, source_import
 
 API_PREFIX = api.API_PREFIX
 
@@ -117,6 +117,10 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     # And for file history (Settings → Maintenance history card, editor
     # version panel): concrete `/projects/{id}/file-history/*` routes.
     app.include_router(file_history.router)
+    # Source import (原始资料 → 导入文件夹): `/import-source/tree` plus the
+    # concrete `/projects/{id}/sources/import-folder` copy route. Both must
+    # beat api.py's `{rest:path}` wildcard (route order matters).
+    app.include_router(source_import.router)
     # `api.router` owns the whole `/api/v1/projects/{rest}` namespace: it ends
     # with a wildcard dispatcher that parses the action suffix and delegates to
     # `reviews` / `graph`. Registering those modules' routers here as well would

@@ -25,6 +25,18 @@
 
 ## Project Changes
 
+**2026.12.14**
+
+- **Global task dock & per-task trace panel** — the sidebar-attached activity panel is replaced by a global task dock that stays visible across all views (minimized capsule with a pending/processing badge, rows kept in enqueue order), plus a task detail panel that traces the full ingest pipeline — read → parse → images → analyze → generate → write → review → cache → embed — with per-step wall-clock timing.
+- **Source batch operations** — multi-select sources in the library for batch actions: batch ingest splits the selection automatically into plain ingest vs. overwrite (overwrite requires explicit confirmation, wipes derived data, then re-ingests); batch removal keeps files on disk via a persisted "removed sources" exclusion list (`.llm-wiki/removed-sources.json`) that hides them from the tree, the watcher, and ingest candidates, and allows later restore.
+- **"Clear all data" wiki reset** — one-click full reset deletes every wiki page, media, chunk embeddings and caches, then rebuilds `wiki/index.md`, while keeping raw sources, project settings, and the append-only `wiki/log.md`.
+- **Import sources from any folder** — the "Import folder" flow now reads any folder picked via the native directory dialog: new backend endpoints (`GET /api/v1/import-source/tree` for a read-only tree with file sizes, `POST /api/v1/projects/{id}/sources/import-folder` for guarded copying into `raw/sources/`) with path validation (no traversal, no project/source overlap).
+- **Global concurrency settings** — Settings → General adds live parsing / ingest concurrency inputs that persist on their own and take effect without Save (defaults: parsing 2, ingest 1).
+- **Auto-expand fix** — the task panel no longer force-opens on every queue tick; manual collapse is respected until genuinely new work arrives or everything drains.
+- i18n updates (en / zh / it / ru) and extensive new unit tests for the above.
+
+**2026.12.12**
+
 - **Removed the Tauri desktop app** — desktop installers are no longer shipped. Run `start.bat` (Windows) or `start.sh` (macOS / Linux) to start the local service, then open the WebUI in your browser.
 - **Multi-engine PDF parsing** — the MinerU-only setting became a unified **PDF Parsing Engine** selector: Docling, Marker, PaddleOCR (PP-StructureV3), PyMuPDF, and pdfmux join the built-in pdfium and MinerU — seven engines in total. Adds one-click model download (China mirror or official source) and per-engine ingest caching. The default stays **pdfium**.
 - All other changes are bug fixes and UI improvements.

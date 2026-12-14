@@ -171,6 +171,15 @@ export async function removeFromIngestCache(
   await saveCache(projectPath, { entries: newEntries })
 }
 
+/**
+ * Reset the whole cache (used by "clear all wiki data"). The file is rewritten
+ * as `{ entries: {} }` rather than deleted so a later reader never has to
+ * distinguish "no cache" from "empty cache".
+ */
+export async function clearIngestCache(projectPath: string): Promise<void> {
+  await saveCache(projectPath, { entries: {} })
+}
+
 /** Move a cache entry when an unchanged source is renamed inside raw/sources. */
 export async function moveIngestCacheEntry(
   projectPath: string,

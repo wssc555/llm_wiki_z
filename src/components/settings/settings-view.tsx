@@ -36,7 +36,6 @@ import {
 import { applyTheme, type AppTheme } from "@/lib/theme"
 import type { SettingsDraft, DraftSetter } from "./settings-types"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
-import { setIngestWorkerLimit } from "@/lib/ingest-queue"
 import { LlmProviderSection } from "./sections/llm-provider-section"
 import { EmbeddingSection } from "./sections/embedding-section"
 import { MultimodalSection } from "./sections/multimodal-section"
@@ -294,7 +293,8 @@ export function SettingsView() {
       const normalized = normalizeSourceWatchConfig(config)
       setSourceWatchConfig(normalized)
       setSourceWatchAllProjects(allProjects)
-      setIngestWorkerLimit(normalized.ingestConcurrency)
+      // Ingest concurrency is no longer part of the watch config — it is a
+      // global, immediately-applied setting owned by App/Settings.
       setDraftState((prev) => ({
         ...prev,
         sourceWatchConfig: normalized,
@@ -316,9 +316,16 @@ export function SettingsView() {
   // revert the UI to the previous language.
   // Same applies to zoomLevel — preserve the user's pending value through
   // the resync so mid-save store updates don't revert the input.
+  // Same again for autostart/closeBehavior: the General section's concurrency
+  // inputs write `generalConfig` on every keystroke (design doc 需求 5 / E5),
+  // and rebuilding the draft from that store value would throw away an
+  // unsaved close-behavior pick. `generalConfig` is deliberately NOT in the
+  // dependency list — it no longer feeds any other draft field, and reacting
+  // to it would reset unrelated drafts (provider keys, watch filters …) while
+  // the user is editing them.
   useEffect(() => {
-    setDraftState((prev) =>
-      initialDraft(
+    setDraftState((prev) => ({
+      ...initialDraft(
         llmConfig,
         embeddingConfig,
         multimodalConfig,
@@ -337,7 +344,9 @@ export function SettingsView() {
         prev.theme,
         prev.zoomLevel,
       ),
-    )
+      autostart: prev.autostart,
+      closeBehavior: prev.closeBehavior,
+    }))
   }, [
     llmConfig,
     embeddingConfig,
@@ -350,7 +359,6 @@ export function SettingsView() {
     mineruConfig,
     pdfEngineConfig,
     apiConfig,
-    generalConfig,
     maxHistoryMessages,
     project,
   ])
@@ -481,7 +489,16 @@ export function SettingsView() {
       mcpEnabled: draft.apiMcpEnabled,
       token: draft.apiToken.trim(),
     }
+    // Merge instead of rebuild: `parsingConcurrency`/`ingestConcurrency` are
+    // written straight to the store by the General section's live controls
+    // (design doc 需求 5 / E2), and `setGeneralConfig` below replaces the whole
+    // object — a fresh literal would silently revert them to the defaults.
+    // Read the store LIVE instead of the `generalConfig` subscription: this
+    // callback is memoized (`useCallback`), so a live concurrency write landing
+    // between the last render and this click would otherwise save a stale
+    // snapshot. The two draft fields stay captured — they are pending edits.
     const newGeneralConfig = {
+      ...useWikiStore.getState().generalConfig,
       autostart: draft.autostart,
       closeBehavior: draft.closeBehavior,
     }
@@ -497,7 +514,6 @@ export function SettingsView() {
     setProxyConfig(newProxy)
     setSourceWatchConfig(newSourceWatch)
     setSourceWatchAllProjects(draft.sourceWatchAllProjects)
-    setIngestWorkerLimit(newSourceWatch.ingestConcurrency)
     setScheduledImportConfig(newScheduledImport)
     setMaxHistoryMessages(draft.maxHistoryMessages)
     setMineruConfig(newMineruConfig)

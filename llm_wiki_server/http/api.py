@@ -1178,6 +1178,7 @@ _PROJECT_SUFFIXES = (
     "pages/embed",
     "pages/write",
     "sources/rescan",
+    "sources/import-folder",
     "reviews/resolve",
     "file-sync/start",
     "file-sync/stop",
@@ -1213,6 +1214,7 @@ _PROJECT_SUFFIX_METHODS: dict[str, frozenset[str]] = {
     "search": frozenset({"POST"}),
     "reviews/resolve": frozenset({"POST"}),
     "sources/rescan": frozenset({"POST"}),
+    "sources/import-folder": frozenset({"POST"}),
     "file-sync/start": frozenset({"POST"}),
     "file-sync/stop": frozenset({"POST"}),
     "file-sync/rescan": frozenset({"POST"}),
@@ -1263,6 +1265,10 @@ async def project_rest(request: Request, rest: str) -> Response:
             return await review_routes.resolve_reviews(request, project_id)
         if suffix == "sources/rescan":
             return await rescan_sources(request, project_id)
+        if suffix == "sources/import-folder":
+            from . import source_import as source_import_routes
+
+            return await source_import_routes.import_folder(request, project_id)
         if suffix == "file-sync/start":
             return await file_sync_start(request, project_id)
         if suffix == "file-sync/stop":

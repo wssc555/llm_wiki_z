@@ -15,6 +15,7 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { parsePdfWithEngine } from "@/lib/pdf-engines"
 import { useChatStore } from "@/stores/chat-store"
 import { useActivityStore } from "@/stores/activity-store"
+import { createIngestTraceRecorder } from "@/stores/task-trace-store"
 import { useReviewStore, type ReviewItem } from "@/stores/review-store"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import {
@@ -642,6 +643,13 @@ export interface AutoIngestOptions {
    * the project mutex; autoIngest always acquires it inside this callback.
    */
   runCommit?: IngestCommitRunner
+  /**
+   * Queue task id. When present, every pipeline step posts begin/end marks to
+   * the task trace store so the dock's detail panel can render the live chain
+   * with per-step durations (design doc 需求 1). Tracing is display-only: the
+   * pipeline behaves identically when it is omitted.
+   */
+  traceTaskId?: string
 }
 
 export async function autoIngest(
@@ -753,6 +761,10 @@ async function autoIngestImpl(
     filesWritten: [],
   })
 
+  // Live step trace for the dock's detail panel (需求 1). No-op unless the
+  // queue handed us a task id, so one-off / test callers are unaffected.
+  const trace = createIngestTraceRecorder(options?.traceTaskId)
+
   // ── PDF preprocessing with the configured engine ──
   //
   // `pdfium` (the default) keeps the original path: the source text is read
@@ -769,6 +781,7 @@ async function autoIngestImpl(
       ? engineCfg.mineru.backend === "local" || Boolean(engineCfg.mineru.token)
       : activeEngine !== "pdfium"
   if (isPdf && activeEngine !== "pdfium" && engineConfigured) {
+    trace.begin("parse")
     try {
       const cacheDir = sp.substring(0, sp.lastIndexOf("/"))
       // The cache file is scoped by engine: switching engines must never
@@ -820,8 +833,14 @@ async function autoIngestImpl(
     if (engineSucceeded && !signal?.aborted) {
       activity.updateItem(activityId, { detail: "Reading source..." })
     }
+    trace.end("parse")
+  } else {
+    // Non-PDF sources, or the built-in pdfium extractor (no separate engine
+    // stage) — the parse step has nothing to measure.
+    trace.skip("parse")
   }
 
+  trace.begin("read")
   const [sourceContent, schema, purpose, index, overview] = await Promise.all([
     tryReadSourceTextFile(sp, engineSucceeded ? activeEngine : undefined),
     tryReadFile(`${pp}/schema.md`),
@@ -859,6 +878,7 @@ async function autoIngestImpl(
       rememberImageExtractionByKey(extractionKey, Promise.resolve(engineSavedImages))
     }
   }
+  trace.end("read")
 
   // ── Cache check: skip re-ingest if source content hasn't changed ──
   //
@@ -875,8 +895,14 @@ async function autoIngestImpl(
   const cachedFiles = await checkIngestCache(pp, sourceIdentity, sourceContent, activeEngine)
   console.log(`[ingest:diag] cache check for "${sourceIdentity}":`, cachedFiles === null ? "MISS (full pipeline)" : `HIT (${cachedFiles.length} cached files)`)
   if (cachedFiles !== null) {
+    // Cache hit: the LLM steps never run, so the panel shows them as skipped
+    // instead of leaving them pending forever.
+    for (const skipped of ["analyze", "generate", "write", "review", "cache", "embed"] as const) {
+      trace.skip(skipped)
+    }
     return runCommit(async () => {
       throwIfIngestAborted(signal, activityId)
+      trace.begin("images")
       try {
       console.log(`[ingest:diag] cache-hit branch: starting image extraction for ${sp}`)
       const skipNativePdfImageExtraction = isPdf && hasEngineRefs(sourceContent)
@@ -962,6 +988,7 @@ async function autoIngestImpl(
         detail: `Skipped (unchanged) — ${cachedFiles.length} files from previous ingest`,
         filesWritten: cachedFiles,
       })
+      trace.end("images")
       return cachedFiles
     })
   }
@@ -983,6 +1010,7 @@ async function autoIngestImpl(
   //
   // Failure here is never fatal — extractAndSaveSourceImages logs
   // and returns [] on any error.
+  trace.begin("images")
   activity.updateItem(activityId, { detail: "Extracting embedded images..." })
   console.log(`[ingest:diag] full-pipeline branch: starting image extraction for ${sp}`)
   const skipNativePdfImageExtraction = isPdf && hasEngineRefs(sourceContent)
@@ -1096,6 +1124,8 @@ async function autoIngestImpl(
   let precomputedAnalysis = ""
   let longSourceCheckpointPath: string | undefined
 
+  trace.end("images")
+  trace.begin("analyze")
   if (enrichedSourceContent.length > sourceBudget) {
     const longSourcePlan = await analyzeLongSourceInChunks(
       pp,
@@ -1144,6 +1174,9 @@ async function autoIngestImpl(
         onError: (err) => {
           activity.updateItem(activityId, { status: "error", detail: `Analysis failed: ${err.message}` })
         },
+        // Trace-only: reasoning is never folded into the analysis text or the
+        // wiki output (design doc §3.4 — the ingest prompts forbid CoT).
+        onReasoningToken: (token) => trace.reasoning("analyze", token),
       },
       signal,
       { temperature: 0.1, reasoning: analysisRequest.reasoning, max_tokens: analysisRequest.maxTokens },
@@ -1167,6 +1200,8 @@ async function autoIngestImpl(
 
   // ── Step 2: Generation ────────────────────────────────────────
   // LLM takes the analysis as context and produces wiki files + review items
+  trace.end("analyze")
+  trace.begin("generate")
   activity.updateItem(activityId, { detail: "Step 2/2: Generating wiki pages..." })
 
   const generationFingerprint = await sourceGenerationFingerprint(sp, sourceContent)
@@ -1230,6 +1265,7 @@ async function autoIngestImpl(
         onToken: (token) => { generation += token },
         onDone: (completion) => { generationTruncated = completion?.truncated === true },
         onError: (err) => { generationError = err.message },
+        onReasoningToken: (token) => trace.reasoning("generate", token),
       },
       signal,
       {
@@ -1312,6 +1348,8 @@ async function autoIngestImpl(
   }
 
   // ── Step 3: Write files ───────────────────────────────────────
+  trace.end("generate")
+  trace.begin("write")
   return runCommit(async () => {
   throwIfIngestAborted(signal, activityId)
   activity.updateItem(activityId, { detail: "Writing files..." })
@@ -1586,6 +1624,8 @@ async function autoIngestImpl(
   // Do this only after the completeness gate above. Otherwise every queue
   // retry could duplicate review items derived from the same partial output.
   throwIfIngestAborted(signal, activityId)
+  trace.end("write")
+  trace.begin("review")
   const reviewItems = [
     ...parseReviewBlocks(generation, sp),
     ...parseReviewBlocks(reviewSuggestionOutput, sp),
@@ -1597,6 +1637,8 @@ async function autoIngestImpl(
   // ── Step 5: Save to cache ───────────────────────────────────
   // Skip cache when a write fails or a truncated path remains unrecovered;
   // otherwise the partial result would be replayed without another LLM turn.
+  trace.end("review")
+  trace.begin("cache")
   if (
     writtenPaths.length > 0 &&
     hardFailures.length === 0 &&
@@ -1615,7 +1657,9 @@ async function autoIngestImpl(
 
   // ── Step 6: Generate embeddings (if enabled) ───────────────
   const embCfg = useWikiStore.getState().embeddingConfig
+  trace.end("cache")
   if (embCfg.enabled && embCfg.model && writtenPaths.length > 0) {
+    trace.begin("embed")
     try {
       const { embedPage, wikiPageIdFromPath } = await import("@/lib/embedding")
       for (const wpath of writtenPaths) {
@@ -1634,6 +1678,9 @@ async function autoIngestImpl(
     } catch {
       // embedding module not available
     }
+    trace.end("embed")
+  } else {
+    trace.skip("embed")
   }
 
   const baseDetail = writtenPaths.length > 0

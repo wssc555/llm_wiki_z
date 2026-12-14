@@ -4,6 +4,11 @@ import type { ApiConfig, CustomLlmPreset, GeneralConfig, LlmConfig, SearchApiCon
 import { migratePdfEngineState, normalizePdfEngineConfig } from "@/lib/pdf-engine-config"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { normalizePath } from "@/lib/path-utils"
+import { clampUserConcurrency } from "@/lib/concurrency-limits"
+import {
+  DEFAULT_INGEST_CONCURRENCY,
+  DEFAULT_PARSING_CONCURRENCY,
+} from "@/lib/concurrency-defaults"
 import { DEFAULT_ZOOM_LEVEL, clampZoomLevel } from "@/stores/zoom-store"
 
 const STORE_NAME = "app-state.json"
@@ -243,6 +248,7 @@ export const __projectStoreTest = {
   normalizeMineruConfig,
   normalizeZoomLevel,
   normalizeCustomLlmPresets,
+  normalizeGeneralConfig,
 }
 
 export async function saveMineruConfig(config: MineruConfig): Promise<void> {
@@ -344,6 +350,8 @@ const GENERAL_CONFIG_KEY = "generalConfig"
 export const DEFAULT_GENERAL_CONFIG: GeneralConfig = {
   autostart: false,
   closeBehavior: "minimize",
+  parsingConcurrency: DEFAULT_PARSING_CONCURRENCY,
+  ingestConcurrency: DEFAULT_INGEST_CONCURRENCY,
 }
 
 export function normalizeGeneralConfig(config?: Partial<GeneralConfig> | null): GeneralConfig {
@@ -354,7 +362,24 @@ export function normalizeGeneralConfig(config?: Partial<GeneralConfig> | null): 
       closeBehavior === "ask" || closeBehavior === "minimize" || closeBehavior === "exit"
         ? closeBehavior
         : DEFAULT_GENERAL_CONFIG.closeBehavior,
+    // The two extraction knobs moved here from `SourceWatchConfig` (design doc
+    // 需求 5). This whitelist-style normalizer silently drops unknown fields,
+    // so both have to be projected explicitly or every save would erase them.
+    parsingConcurrency: normalizeConcurrency(
+      config?.parsingConcurrency,
+      DEFAULT_PARSING_CONCURRENCY,
+    ),
+    ingestConcurrency: normalizeConcurrency(
+      config?.ingestConcurrency,
+      DEFAULT_INGEST_CONCURRENCY,
+    ),
   }
+}
+
+/** NaN / missing → the documented default; out-of-range → clamped 1–64. */
+function normalizeConcurrency(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  return clampUserConcurrency(value, fallback)
 }
 
 export async function saveGeneralConfig(config: GeneralConfig): Promise<void> {

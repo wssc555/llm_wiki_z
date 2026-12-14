@@ -6,7 +6,6 @@ import {
   normalizeSourceWatchConfig,
   SOURCE_WATCH_FILE_TYPE_GROUPS,
 } from "@/lib/source-watch-config"
-import { MAX_USER_CONCURRENCY } from "@/lib/concurrency-limits"
 
 interface Props {
   draft: SettingsDraft
@@ -127,52 +126,6 @@ export function SourceWatchSection({ draft, setDraft, projectReady }: Props) {
               })}
             </p>
           </div>
-        </label>
-
-        <label className="block space-y-1.5">
-          <span className="text-sm font-semibold">
-            {t("settings.sections.sourceWatch.parsingConcurrency", {
-              defaultValue: "Concurrent document parsers",
-            })}
-          </span>
-          <input
-            type="number"
-            min={1}
-            max={MAX_USER_CONCURRENCY}
-            value={config.parsingConcurrency}
-            onChange={(event) => updateConfig({ parsingConcurrency: Number(event.target.value) || 1 })}
-            disabled={!projectReady}
-            className="w-24 rounded-md border border-input bg-background px-2 py-1 text-sm"
-          />
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            {t("settings.sections.sourceWatch.parsingConcurrencyDescription", {
-              defaultValue:
-                "Parse up to this many imported documents at once. PDF parsing remains internally serialized for safety.",
-            })}
-          </p>
-        </label>
-
-        <label className="block space-y-1.5">
-          <span className="text-sm font-semibold">
-            {t("settings.sections.sourceWatch.ingestConcurrency", {
-              defaultValue: "Concurrent ingest tasks",
-            })}
-          </span>
-          <input
-            type="number"
-            min={1}
-            max={MAX_USER_CONCURRENCY}
-            value={config.ingestConcurrency}
-            onChange={(event) => updateConfig({ ingestConcurrency: Number(event.target.value) || 1 })}
-            disabled={!projectReady}
-            className="w-24 rounded-md border border-input bg-background px-2 py-1 text-sm"
-          />
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            {t("settings.sections.sourceWatch.ingestConcurrencyDescription", {
-              defaultValue:
-                "Prepare this many sources in parallel. Wiki writes remain ordered. Higher values use more LLM capacity and memory.",
-            })}
-          </p>
         </label>
 
         <label className="flex items-start gap-3">

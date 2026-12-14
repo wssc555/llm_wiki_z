@@ -11,6 +11,8 @@ export interface FileNode {
   path: string
   is_dir: boolean
   children?: FileNode[]
+  /** Byte size, reported only by the import-source tree listing. */
+  size?: number
 }
 
 export interface WikiPage {

@@ -29,6 +29,22 @@ vi.mock("@/lib/wiki-page-delete", () => ({
     cascadeDeleteWikiPageMock(projectPath, filePath),
 }))
 
+// Derived-data wipe used by reingestTask's `done` path. Mocked so the test
+// never walks a real wiki tree; order vs. requeue is asserted here, the flow
+// itself is covered by source-batch-actions.test.ts.
+const deleteSourceFilesMock = vi.fn(
+  async (_projectPath: string, _sourcePaths: string[], _options?: unknown) => ({
+    deletedWikiPaths: [] as string[],
+    rewrittenSourcePages: 0,
+    skippedPages: 0,
+  }),
+)
+vi.mock("@/lib/source-lifecycle", () => ({
+  deleteSourceFiles: (projectPath: string, sourcePaths: string[], options?: unknown) =>
+    deleteSourceFilesMock(projectPath, sourcePaths, options),
+  isIngestableSourcePath: () => true,
+}))
+
 // Mock project-identity — tests don't hit Tauri plugin-store. Maps the
 // test UUIDs defined below back to their assigned paths.
 const TEST_ID = "test-project-uuid"
@@ -54,6 +70,7 @@ import {
   discardInactiveProjectTasksForSources,
   retryTask,
   retryTasks,
+  reingestTask,
   retryAllFailedTasks,
   cancelTask,
   cancelTasks,
@@ -68,7 +85,10 @@ import {
   clearQueueState,
   cleanupWrittenFiles,
   getQueue,
+  getCompletedTasks,
   getQueueSummary,
+  backoffDelayMs,
+  MAX_RETRIES,
   restoreQueue,
   pauseProcessing,
   resumeProcessing,
@@ -88,12 +108,36 @@ const mockWriteFile = vi.mocked(writeFile)
 const mockDeleteFile = vi.mocked(deleteFile)
 const mockSweep = vi.mocked(sweepResolvedReviews)
 
+/**
+ * Drive the queue through its exponential-backoff waits under fake timers:
+ * advances the clock in 1s slices until nothing is processing or sitting out
+ * a retry window. Throws instead of hanging when a task never settles.
+ */
+async function runUntilQueueSettles(maxSteps: number = 200): Promise<void> {
+  for (let step = 0; step < maxSteps; step++) {
+    await vi.advanceTimersByTimeAsync(0)
+    const busy = getQueue().some(
+      (task) => task.status === "processing" || (task.status === "pending" && task.retryAt),
+    )
+    if (!busy) return
+    await vi.advanceTimersByTimeAsync(1_000)
+  }
+  throw new Error("runUntilQueueSettles: queue never settled")
+}
+
 /** Simulate the app having opened `TEST_ID` at `TEST_PATH` so the queue
  *  module's `currentProjectId` / `currentProjectPath` are set. Most
  *  tests need this — enqueue / retry / cancel guard against inactive
  *  projects. */
 async function activateProject(id: string = TEST_ID): Promise<void> {
   await restoreQueue(id, idToPath[id])
+}
+
+/** Unfinished (pending/processing/failed/cancelled) rows. Done rows STAY in
+ *  the queue so the dock can render them at their enqueue slot, so "the
+ *  queue drained" means no unfinished rows — not an empty array. */
+function unfinishedTasks() {
+  return getQueue().filter((task) => task.status !== "done")
 }
 
 beforeEach(async () => {
@@ -110,6 +154,8 @@ beforeEach(async () => {
     const { deleteFile } = await import("@/commands/fs")
     await deleteFile(filePath)
   })
+
+  deleteSourceFilesMock.mockClear()
 
   // Default: persisted queue file doesn't exist
   mockReadFile.mockRejectedValue(new Error("ENOENT"))
@@ -211,7 +257,7 @@ describe("ingest-queue — enqueue & basic processing", () => {
       expect.any(Function),
       expect.objectContaining({ runCommit: expect.any(Function) }),
     )
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
   })
 
   it("recovers the inactive-project write chain after a persistence failure", async () => {
@@ -283,9 +329,9 @@ describe("ingest-queue — enqueue & basic processing", () => {
     // Let the async processing loop run
     await flushMicrotasks(10)
 
-    // Task should have been processed and removed
+    // Task should have been processed and marked done (row stays for display)
     expect(mockAutoIngest).toHaveBeenCalledOnce()
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
     expect(getQueueSummary()).toMatchObject({ completed: 1, total: 1 })
   })
 
@@ -313,7 +359,30 @@ describe("ingest-queue — enqueue & basic processing", () => {
     await flushMicrotasks(50)
 
     expect(mockAutoIngest).toHaveBeenCalledTimes(3)
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
+  })
+
+  it("keeps a finished task in its enqueue slot when a batch shares one addedAt", async () => {
+    // Regression (design doc §4.3): batch-enqueued tasks share the same
+    // `addedAt` millisecond. Done rows must stay INSIDE the queue array so
+    // the dock renders them at their original slot — a merge-and-sort by
+    // `addedAt` would sink every finished row to the bottom of the list and
+    // make the move-up/move-down swaps invisible.
+    mockAutoIngest
+      .mockResolvedValueOnce(["wiki/sources/first.md"])
+      .mockImplementation(() => new Promise(() => {}))
+
+    await enqueueBatch(TEST_ID, [
+      { sourcePath: "first.md", folderContext: "" },
+      { sourcePath: "second.md", folderContext: "" },
+    ])
+    await waitFor(() => getQueue()[0]?.status === "done")
+
+    // first.md finished in place; second.md took over the worker.
+    expect(getQueue().map((task) => task.sourcePath)).toEqual(["first.md", "second.md"])
+    expect(getQueue()[0]).toMatchObject({ status: "done", sourcePath: "first.md" })
+    expect(getQueue()[1].status).toBe("processing")
+    expect(getQueueSummary()).toMatchObject({ completed: 1, total: 2 })
   })
 })
 
@@ -344,7 +413,7 @@ describe("ingest-queue — concurrent workers", () => {
     for (const deferred of runs.values()) {
       if (!deferred.settled) deferred.resolve(["wiki/sources/completed.md"])
     }
-    await waitFor(() => getQueue().length === 0)
+    await waitFor(() => unfinishedTasks().length === 0)
     expect(getQueueSummary()).toMatchObject({ completed: 3, processing: 0, pending: 0 })
   })
 
@@ -415,7 +484,7 @@ describe("ingest-queue — concurrent workers", () => {
 
     firstRun.reject(new Error("aborted"))
     await waitFor(() => mockAutoIngest.mock.calls.length === 2)
-    await waitFor(() => getQueue().length === 0)
+    await waitFor(() => unfinishedTasks().length === 0)
   })
 
   it("ignores retry requests for a task that is still processing", async () => {
@@ -431,11 +500,15 @@ describe("ingest-queue — concurrent workers", () => {
     expect(task.status).toBe("processing")
     expect(mockAutoIngest).toHaveBeenCalledTimes(1)
     run.resolve(["wiki/sources/still-processing.md"])
-    await waitFor(() => getQueue().length === 0)
+    await waitFor(() => unfinishedTasks().length === 0)
     expect(mockAutoIngest).toHaveBeenCalledTimes(1)
   })
 
-  it("pauses and aborts every active worker after a provider usage limit", async () => {
+  it("retries a 429 task with backoff instead of pausing the whole queue", async () => {
+    // Behaviour change (design §4.5): a burned provider quota used to pause
+    // every worker for 15 minutes. It is now an ordinary retryable failure for
+    // the single offending task; already-running siblings keep their worker
+    // slot (only later task starts wait out the retry — retry-first).
     setIngestWorkerLimit(2)
     const signals: AbortSignal[] = []
     const firstRun = createDeferred<string[]>()
@@ -447,7 +520,6 @@ describe("ingest-queue — concurrent workers", () => {
       })
       .mockImplementationOnce((_projectPath, _sourcePath, _config, signal) => {
         signals.push(signal as AbortSignal)
-        signal?.addEventListener("abort", () => secondRun.reject(new Error("aborted")))
         return secondRun.promise
       })
 
@@ -457,41 +529,138 @@ describe("ingest-queue — concurrent workers", () => {
     ])
     await waitFor(() => signals.length === 2)
     firstRun.reject(new Error("429 usage limit exceeded"))
-    await waitFor(() => getQueueSummary().processing === 0)
+    await waitFor(() => getQueue().find((t) => t.sourcePath === "limited.md")?.status === "pending")
 
-    expect(signals[1].aborted).toBe(true)
-    expect(isQueuePaused()).toBe(true)
-    expect(getQueue().map((task) => task.status)).toEqual(["pending", "pending"])
-    expect(getQueue().every((task) => task.retryCount === 0)).toBe(true)
+    const limited = getQueue().find((task) => task.sourcePath === "limited.md")
+    expect(isQueuePaused()).toBe(false)
+    expect(signals[1].aborted).toBe(false)
+    expect(limited?.retryCount).toBe(1)
+    expect(limited?.retryAt).toBeGreaterThan(Date.now())
+    expect(limited?.error).toContain("429")
+    // The sibling keeps its worker slot — no queue-wide pause.
+    expect(getQueue().find((task) => task.sourcePath === "sibling.md")?.status).toBe("processing")
+
+    secondRun.resolve(["wiki/sources/sibling.md"])
+    await waitFor(() => getQueue().find((task) => task.sourcePath === "sibling.md")?.status === "done")
+    // The sibling's finished row stays in the queue alongside the retrying one.
+    expect(getQueue().find((task) => task.sourcePath === "limited.md")?.status).toBe("pending")
   })
 })
 
 describe("ingest-queue — retry & failure", () => {
-  it("retries a failing task up to MAX_RETRIES=3 then marks failed", async () => {
-    mockAutoIngest.mockRejectedValue(new Error("LLM error"))
+  it("retries MAX_RETRIES times with exponential backoff, then marks failed and moves on", async () => {
+    // Semantics: retryCount counts RETRIES, so the task gets 3 retries on top
+    // of the initial attempt (4 attempts total). Retry-first scheduling: the
+    // next task starts only AFTER this task exhausts all its retries.
+    vi.useFakeTimers()
+    try {
+      mockAutoIngest.mockRejectedValue(new Error("LLM error"))
 
-    await enqueueIngest(TEST_ID, "bad.md")
-    await flushMicrotasks(30)
+      await enqueueBatch(TEST_ID, [
+        { sourcePath: "bad.md", folderContext: "" },
+        { sourcePath: "also-bad.md", folderContext: "" },
+      ])
+      await vi.advanceTimersByTimeAsync(0)
 
-    expect(mockAutoIngest).toHaveBeenCalledTimes(3)
-    const queue = getQueue()
-    expect(queue).toHaveLength(1)
-    expect(queue[0].status).toBe("failed")
-    expect(queue[0].error).toContain("LLM error")
-    expect(queue[0].retryCount).toBe(3)
+      const first = getQueue()[0]
+      // Only bad.md's first attempt ran — also-bad.md must stay pending while
+      // bad.md waits out its retry backoff.
+      expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+      expect(first.status).toBe("pending")
+      expect(first.retryCount).toBe(1)
+      expect(first.retryAt).toBeGreaterThan(Date.now())
+      expect(getQueue()[1].status).toBe("pending")
+
+      await runUntilQueueSettles()
+
+      // 4 attempts per task — also-bad.md started only after bad.md gave up.
+      expect(mockAutoIngest).toHaveBeenCalledTimes(8)
+      const calledPaths = mockAutoIngest.mock.calls.map((call) => call[1])
+      expect(calledPaths.slice(0, 4)).toEqual(Array(4).fill(`${TEST_PATH}/bad.md`))
+      expect(calledPaths[4]).toBe(`${TEST_PATH}/also-bad.md`)
+      const queue = getQueue()
+      expect(queue.map((task) => task.sourcePath)).toEqual(["bad.md", "also-bad.md"])
+      for (const task of queue) {
+        expect(task.status).toBe("failed")
+        expect(task.error).toContain("LLM error")
+        expect(task.retryCount).toBe(3)
+        expect(task.retryAt).toBeUndefined()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("starts the next task only after the failing task's retry succeeds", async () => {
+    // Retry-first scheduling: while flaky.md waits out its backoff, next.md
+    // must not be handed to a worker; the retry owns the next slot.
+    vi.useFakeTimers()
+    try {
+      mockAutoIngest
+        .mockRejectedValueOnce(new Error("transient"))
+        .mockResolvedValueOnce(["wiki/sources/flaky.md"])
+        .mockResolvedValueOnce(["wiki/sources/next.md"])
+
+      await enqueueBatch(TEST_ID, [
+        { sourcePath: "flaky.md", folderContext: "" },
+        { sourcePath: "next.md", folderContext: "" },
+      ])
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+      expect(getQueue().find((task) => task.sourcePath === "next.md")?.status).toBe("pending")
+
+      await runUntilQueueSettles()
+
+      // Calls: flaky attempt (fail) → flaky retry (done) → next.md (done).
+      expect(mockAutoIngest).toHaveBeenCalledTimes(3)
+      expect(mockAutoIngest.mock.calls[1][1]).toBe(`${TEST_PATH}/flaky.md`)
+      expect(mockAutoIngest.mock.calls[2][1]).toBe(`${TEST_PATH}/next.md`)
+      expect(getQueue().find((task) => task.sourcePath === "flaky.md")?.status).toBe("done")
+      expect(getQueue().find((task) => task.sourcePath === "next.md")?.status).toBe("done")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("does not hand a task waiting out its backoff to a worker", async () => {
+    vi.useFakeTimers()
+    try {
+      mockAutoIngest.mockRejectedValue(new Error("LLM error"))
+      await enqueueIngest(TEST_ID, "backoff.md")
+      await vi.advanceTimersByTimeAsync(0)
+
+      // Still inside the first ~3s window: no second attempt yet.
+      expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+      expect(getQueue()[0].status).toBe("pending")
+
+      // Past the deadline the timer wakes the scheduler.
+      await runUntilQueueSettles()
+      expect(mockAutoIngest.mock.calls.length).toBeGreaterThan(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("succeeds on retry after transient failure", async () => {
-    mockAutoIngest
-      .mockRejectedValueOnce(new Error("transient"))
-      .mockRejectedValueOnce(new Error("transient"))
-      .mockResolvedValueOnce(["wiki/sources/foo.md"])
+    vi.useFakeTimers()
+    try {
+      mockAutoIngest
+        .mockRejectedValueOnce(new Error("transient"))
+        .mockRejectedValueOnce(new Error("transient"))
+        .mockResolvedValueOnce(["wiki/sources/foo.md"])
 
-    await enqueueIngest(TEST_ID, "flaky.md")
-    await flushMicrotasks(30)
+      await enqueueIngest(TEST_ID, "flaky.md")
+      await runUntilQueueSettles()
 
-    expect(mockAutoIngest).toHaveBeenCalledTimes(3)
-    expect(getQueue()).toHaveLength(0)
+      expect(mockAutoIngest).toHaveBeenCalledTimes(3)
+      expect(unfinishedTasks()).toHaveLength(0)
+      expect(getCompletedTasks().map((task) => task.status)).toEqual(["done"])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("treats autoIngest resolving to an empty array as a failure (not silent success)", async () => {
@@ -500,34 +669,65 @@ describe("ingest-queue — retry & failure", () => {
     // to `return []` — processNext then removed the task from the queue
     // as if it had succeeded. The safety net in processNext now rejects
     // zero-output completions and keeps the task around to retry.
-    mockAutoIngest.mockResolvedValue([])
+    vi.useFakeTimers()
+    try {
+      mockAutoIngest.mockResolvedValue([])
 
-    await enqueueIngest(TEST_ID, "refresh-abort.md")
-    await flushMicrotasks(30)
+      await enqueueIngest(TEST_ID, "refresh-abort.md")
+      await runUntilQueueSettles()
 
-    // Three retries were attempted — the task didn't just vanish.
-    expect(mockAutoIngest).toHaveBeenCalledTimes(3)
-    const queue = getQueue()
-    expect(queue).toHaveLength(1)
-    expect(queue[0].status).toBe("failed")
-    expect(queue[0].error).toContain("no output files")
-    expect(queue[0].retryCount).toBe(3)
+      // Three retries were attempted — the task didn't just vanish.
+      expect(mockAutoIngest).toHaveBeenCalledTimes(4)
+      const queue = getQueue()
+      expect(queue).toHaveLength(1)
+      expect(queue[0].status).toBe("failed")
+      expect(queue[0].error).toContain("no output files")
+      expect(queue[0].retryCount).toBe(3)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("retryTask resets a failed task to pending and reprocesses it", async () => {
     mockAutoIngest.mockRejectedValue(new Error("always fails"))
 
-    await enqueueIngest(TEST_ID, "x.md")
-    await flushMicrotasks(20)
+    vi.useFakeTimers()
+    try {
+      await enqueueIngest(TEST_ID, "x.md")
+      await runUntilQueueSettles()
+    } finally {
+      vi.useRealTimers()
+    }
     expect(getQueue()[0].status).toBe("failed")
 
     const taskId = getQueue()[0].id
     expect(getQueue()[0].retryCount).toBe(3)
+    expect(getQueue()[0].retryAt).toBeUndefined()
+
     mockAutoIngest.mockResolvedValueOnce(["wiki/sources/foo.md"])
     await retryTask(taskId)
     await flushMicrotasks(10)
 
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
+    expect(getCompletedTasks()[0]).toMatchObject({ id: taskId, status: "done" })
+  })
+
+  it("records written files and a completion time for finished tasks", async () => {
+    mockAutoIngest.mockResolvedValue(["wiki/sources/report.md", "wiki/entities/acme.md"])
+
+    await enqueueIngest(TEST_ID, "report.pdf")
+    await flushMicrotasks(20)
+
+    const [completed] = getCompletedTasks()
+    expect(completed).toMatchObject({
+      status: "done",
+      sourcePath: "report.pdf",
+      writtenFiles: ["wiki/sources/report.md", "wiki/entities/acme.md"],
+    })
+    expect(completed.completedAt).toBeGreaterThan(0)
+    // Done rows are session-only and never reach the queue file.
+    const persisted = mockWriteFile.mock.calls.map(([, content]) => String(content)).join("\n")
+    expect(persisted).not.toContain("\"done\"")
   })
 
   it("retryAllFailedTasks requeues every failed task and resumes processing", async () => {
@@ -575,6 +775,148 @@ describe("ingest-queue — retry & failure", () => {
 
     expect(requeued).toBe(0)
     expect(mockAutoIngest).not.toHaveBeenCalled()
+  })
+})
+
+describe("ingest-queue — reingestTask (dock rerun button)", () => {
+  it("wipes the derived data of a done source, then requeues it at the tail", async () => {
+    mockAutoIngest.mockResolvedValue(["wiki/sources/a.md"])
+    const oldId = await enqueueIngest(TEST_ID, "raw/sources/a.md")
+    await flushMicrotasks(30)
+    expect(getQueue().find((task) => task.id === oldId)?.status).toBe("done")
+
+    // Hold the rerun in "processing" so the tail assertion is deterministic.
+    mockAutoIngest.mockReturnValue(new Promise(() => {}))
+
+    await expect(reingestTask(oldId)).resolves.toBe(true)
+
+    // Cleanup keys off the SOURCE PATH, never `writtenFiles`.
+    expect(deleteSourceFilesMock).toHaveBeenCalledWith(
+      TEST_PATH,
+      [`${TEST_PATH}/raw/sources/a.md`],
+      { fileAlreadyDeleted: true, logReason: "rerun ingest" },
+    )
+
+    const queue = getQueue()
+    expect(queue.some((task) => task.id === oldId)).toBe(false)
+    const tail = queue[queue.length - 1]
+    expect(tail.sourcePath).toBe("raw/sources/a.md")
+    expect(tail.status === "pending" || tail.status === "processing").toBe(true)
+  })
+
+  it("requeues a failed task with a reset backoff", async () => {
+    vi.useFakeTimers()
+    try {
+      mockAutoIngest.mockRejectedValue(new Error("boom"))
+      const id = await enqueueIngest(TEST_ID, "bad.md")
+      await runUntilQueueSettles()
+
+      const failed = getQueue().find((task) => task.id === id)
+      expect(failed?.status).toBe("failed")
+      expect(failed?.retryCount).toBe(MAX_RETRIES)
+
+      mockAutoIngest.mockReturnValue(new Promise(() => {}))
+      await expect(reingestTask(id)).resolves.toBe(true)
+
+      const rerun = getQueue().find((task) => task.id === id)
+      expect(rerun?.retryCount).toBe(0)
+      expect(rerun?.retryAt).toBeUndefined()
+      expect(rerun?.error).toBeNull()
+      // A stopped task has no derived data of its own to wipe.
+      expect(deleteSourceFilesMock).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("requeues a cancelled task without wiping anything", async () => {
+    mockAutoIngest.mockReturnValue(new Promise(() => {}))
+    const id = await enqueueIngest(TEST_ID, "c.md")
+    await flushMicrotasks(10)
+    await cancelTask(id)
+    expect(getQueue().find((task) => task.id === id)?.status).toBe("cancelled")
+
+    await expect(reingestTask(id)).resolves.toBe(true)
+    expect(getQueue().find((task) => task.id === id)?.status === "pending"
+      || getQueue().find((task) => task.id === id)?.status === "processing").toBe(true)
+    expect(deleteSourceFilesMock).not.toHaveBeenCalled()
+  })
+
+  it("is inert for pending / processing rows and for unknown ids", async () => {
+    mockAutoIngest.mockReturnValue(new Promise(() => {}))
+    const id = await enqueueIngest(TEST_ID, "run.md")
+    await flushMicrotasks(10)
+    expect(getQueue().find((task) => task.id === id)?.status).toBe("processing")
+
+    await expect(reingestTask(id)).resolves.toBe(false)
+    await expect(reingestTask("does-not-exist")).resolves.toBe(false)
+    expect(deleteSourceFilesMock).not.toHaveBeenCalled()
+  })
+
+  it("reuses a same-source pending task instead of minting a duplicate (design §3 row 1)", async () => {
+    // A crafted disk snapshot is the only way to hold a done row and a
+    // same-source pending row at once: every enqueue path forgets the done
+    // row before a fresh pending task lands. The unusable LLM config keeps
+    // restoreQueue from starting the pending task, so it stays "pending".
+    useWikiStore.getState().setLlmConfig({
+      provider: "openai",
+      apiKey: "",
+      model: "gpt-4",
+      ollamaUrl: "",
+      customEndpoint: "",
+      maxContextSize: 128000,
+    })
+    const persisted = [
+      {
+        id: "done-a",
+        projectId: TEST_ID,
+        sourcePath: "raw/sources/a.md",
+        folderContext: "",
+        status: "done",
+        addedAt: 1,
+        error: null,
+        retryCount: 0,
+      },
+      {
+        id: "pending-a",
+        projectId: TEST_ID,
+        sourcePath: "raw/sources/a.md",
+        folderContext: "",
+        status: "pending",
+        addedAt: 2,
+        error: null,
+        retryCount: 0,
+      },
+    ]
+    mockReadFile.mockResolvedValue(JSON.stringify(persisted))
+    await restoreQueue(TEST_ID, TEST_PATH)
+    expect(getQueue().find((task) => task.id === "done-a")?.status).toBe("done")
+    expect(getQueue().find((task) => task.id === "pending-a")?.status).toBe("pending")
+
+    await expect(reingestTask("done-a")).resolves.toBe(true)
+
+    // The pending task is reused in place — no second task was minted, and
+    // the stale done row is gone.
+    const aTasks = getQueue().filter((task) => task.sourcePath.endsWith("a.md"))
+    expect(aTasks.map((task) => task.id)).toEqual(["pending-a"])
+    expect(aTasks[0].status).toBe("pending")
+    expect(deleteSourceFilesMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("fails closed when the derived-data wipe rejects — no requeue, row stays done", async () => {
+    mockAutoIngest.mockResolvedValue(["wiki/sources/a.md"])
+    const id = await enqueueIngest(TEST_ID, "raw/sources/a.md")
+    await flushMicrotasks(30)
+    expect(getQueue().find((task) => task.id === id)?.status).toBe("done")
+
+    deleteSourceFilesMock.mockRejectedValueOnce(new Error("lancedb down"))
+
+    await expect(reingestTask(id)).rejects.toThrow("lancedb down")
+
+    // Requeue never ran: the done row (and its hover tooltip snapshot) is
+    // untouched rather than replaced by a task whose derived data is only
+    // partially wiped.
+    expect(getQueue().find((task) => task.id === id)?.status).toBe("done")
   })
 })
 
@@ -779,7 +1121,7 @@ describe("ingest-queue — cancel", () => {
     // Simulate a provider that ignores AbortSignal and completes the old run.
     finishOldRun?.(["wiki/restart.md"])
     await vi.waitFor(() => expect(mockAutoIngest).toHaveBeenCalledTimes(2))
-    await vi.waitFor(() => expect(getQueue()).toHaveLength(0))
+    await vi.waitFor(() => expect(unfinishedTasks()).toHaveLength(0))
 
     expect(getQueueSummary().completed).toBe(1)
   })
@@ -848,8 +1190,13 @@ describe("ingest-queue — cancelAllTasks", () => {
 describe("ingest-queue — clearCompletedTasks & summary", () => {
   it("getQueueSummary returns accurate counts", async () => {
     mockAutoIngest.mockRejectedValue(new Error("fail"))
-    await enqueueIngest(TEST_ID, "fail.md")
-    await flushMicrotasks(20)
+    vi.useFakeTimers()
+    try {
+      await enqueueIngest(TEST_ID, "fail.md")
+      await runUntilQueueSettles()
+    } finally {
+      vi.useRealTimers()
+    }
 
     const summary = getQueueSummary()
     expect(summary.failed).toBe(1)
@@ -876,8 +1223,13 @@ describe("ingest-queue — clearCompletedTasks & summary", () => {
 
   it("clearCompletedTasks drops failed tasks", async () => {
     mockAutoIngest.mockRejectedValue(new Error("fail"))
-    await enqueueIngest(TEST_ID, "f.md")
-    await flushMicrotasks(20)
+    vi.useFakeTimers()
+    try {
+      await enqueueIngest(TEST_ID, "f.md")
+      await runUntilQueueSettles()
+    } finally {
+      vi.useRealTimers()
+    }
 
     expect(getQueue()).toHaveLength(1)
     await clearCompletedTasks()
@@ -1053,7 +1405,7 @@ describe("ingest-queue — restoreQueue", () => {
     await flushMicrotasks(10)
 
     expect(mockAutoIngest).toHaveBeenCalledTimes(1)
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
     expect(getQueueSummary().paused).toBe(false)
   })
 
@@ -1108,7 +1460,7 @@ describe("ingest-queue — restoreQueue", () => {
     await flushMicrotasks(20)
 
     expect(mockAutoIngest).toHaveBeenCalledTimes(2)
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
     expect(getQueueSummary().blockedOnLlmConfig).toBe(false)
   })
 
@@ -1137,7 +1489,7 @@ describe("ingest-queue — restoreQueue", () => {
     expect(mockAutoIngest).toHaveBeenCalledTimes(2)
     expect(mockAutoIngest.mock.calls[0][1]).toBe(`${TEST_PATH}/restored.md`)
     expect(mockAutoIngest.mock.calls[1][1]).toBe(`${TEST_PATH}/live.md`)
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
     expect(getQueueSummary().paused).toBe(false)
   })
 
@@ -1196,7 +1548,7 @@ describe("ingest-queue — restoreQueue", () => {
 
     expect(mockAutoIngest).toHaveBeenCalledTimes(2)
     expect(mockAutoIngest.mock.calls[0][1]).toBe(`${TEST_PATH}/same.md`)
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
     expect(getQueueSummary().paused).toBe(false)
   })
 })
@@ -1367,7 +1719,7 @@ describe("ingest-queue — pause/resume processing", () => {
     resumeProcessing()
     await waitFor(() => mockAutoIngest.mock.calls.length === 3)
     expect(mockAutoIngest).toHaveBeenCalledTimes(3)
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
     expect(isQueuePaused()).toBe(false)
   })
 
@@ -1415,7 +1767,7 @@ describe("ingest-queue — pause/resume processing", () => {
     await flushMicrotasks(10)
     expect(isQueuePaused()).toBe(false)
     expect(mockAutoIngest).toHaveBeenCalledTimes(2)
-    expect(getQueue()).toHaveLength(0)
+    expect(unfinishedTasks()).toHaveLength(0)
   })
 
   it("clears pause when the only paused task is cancelled so future imports can run", async () => {
@@ -1442,8 +1794,10 @@ describe("ingest-queue — pause/resume processing", () => {
     await flushMicrotasks(10)
     expect(mockAutoIngest).toHaveBeenCalledTimes(2)
     expect(mockAutoIngest.mock.calls[1][1]).toBe(`${TEST_PATH}/fresh.md`)
-    expect(getQueue()).toHaveLength(1)
+    // Cancelled row retained + finished row kept for in-place display.
+    expect(getQueue()).toHaveLength(2)
     expect(getQueue()[0]).toMatchObject({ sourcePath: "only.md", status: "cancelled" })
+    expect(getQueue()[1]).toMatchObject({ sourcePath: "fresh.md", status: "done" })
   })
 
   it("restoreQueue resets the paused flag — every project loads un-paused", async () => {
@@ -1462,7 +1816,7 @@ describe("ingest-queue — pause/resume processing", () => {
     expect(isQueuePaused()).toBe(false)
   })
 
-  it("auto-pauses on provider usage limits and resumes later without burning retries", async () => {
+  it("retries a usage-limit failure on its own backoff schedule without pausing the queue", async () => {
     vi.useFakeTimers()
     try {
       mockAutoIngest
@@ -1470,24 +1824,140 @@ describe("ingest-queue — pause/resume processing", () => {
         .mockResolvedValueOnce(["wiki/sources/only.md"])
 
       await enqueueIngest(TEST_ID, "only.md")
-      await flushMicrotasks(10)
+      await vi.advanceTimersByTimeAsync(0)
 
-      const pausedTask = getQueue().find((t) => t.sourcePath === "only.md")
-      expect(pausedTask?.status).toBe("pending")
-      expect(pausedTask?.retryCount).toBe(0)
-      expect(pausedTask?.error).toContain("Paused after provider usage limit")
-      expect(getQueueSummary().paused).toBe(true)
+      const retryingTask = getQueue().find((t) => t.sourcePath === "only.md")
+      expect(retryingTask?.status).toBe("pending")
+      expect(retryingTask?.retryCount).toBe(1)
+      expect(retryingTask?.error).toContain("429")
+      expect(getQueueSummary().paused).toBe(false)
       expect(mockAutoIngest).toHaveBeenCalledTimes(1)
 
-      await vi.advanceTimersByTimeAsync(15 * 60 * 1000)
-      await flushMicrotasks(10)
+      await runUntilQueueSettles()
 
       expect(mockAutoIngest).toHaveBeenCalledTimes(2)
-      expect(getQueue()).toHaveLength(0)
-      expect(getQueueSummary().paused).toBe(false)
+      expect(unfinishedTasks()).toHaveLength(0)
+      expect(isQueuePaused()).toBe(false)
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("ingest-queue — retry backoff scheduling", () => {
+  it("scales the nominal delay 3s → 6s → 12s with ±50% jitter", () => {
+    // random() = 0.5 is the midpoint, i.e. no jitter applied.
+    expect(backoffDelayMs(1, () => 0.5)).toBe(3_000)
+    expect(backoffDelayMs(2, () => 0.5)).toBe(6_000)
+    expect(backoffDelayMs(3, () => 0.5)).toBe(12_000)
+    // Extremes of the jitter band.
+    expect(backoffDelayMs(1, () => 0)).toBe(1_500)
+    expect(backoffDelayMs(1, () => 1)).toBe(4_500)
+    expect(backoffDelayMs(3, () => 0)).toBe(6_000)
+    expect(backoffDelayMs(3, () => 1)).toBe(18_000)
+  })
+
+  it("marks a nonRetryable error failed immediately, without a backoff window", async () => {
+    const error = Object.assign(new Error("unsupported content"), { nonRetryable: true })
+    mockAutoIngest.mockRejectedValue(error)
+
+    await enqueueIngest(TEST_ID, "bad-content.pdf")
+    await flushMicrotasks(20)
+
+    expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+    expect(getQueue()[0]).toMatchObject({ status: "failed", retryCount: 0 })
+    expect(getQueue()[0].retryAt).toBeUndefined()
+  })
+
+  it("waits out a persisted retryAt that has not expired yet after restore", async () => {
+    vi.useFakeTimers()
+    try {
+      const now = Date.now()
+      mockReadFile.mockResolvedValue(JSON.stringify([
+        {
+          id: "ingest-later",
+          sourcePath: "later.md",
+          folderContext: "",
+          status: "pending",
+          addedAt: 0,
+          error: "429 rate limit exceeded",
+          retryCount: 2,
+          retryAt: now + 5_000,
+        },
+      ]))
+      mockAutoIngest.mockResolvedValue(["wiki/sources/later.md"])
+
+      await restoreQueue(TEST_ID, TEST_PATH)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(mockAutoIngest).not.toHaveBeenCalled()
+
+      await runUntilQueueSettles()
+      expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+      expect(unfinishedTasks()).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("starts a restored task whose retryAt already expired", async () => {
+    vi.useFakeTimers()
+    try {
+      mockReadFile.mockResolvedValue(JSON.stringify([
+        {
+          id: "ingest-expired",
+          sourcePath: "expired.md",
+          folderContext: "",
+          status: "pending",
+          addedAt: 0,
+          error: "boom",
+          retryCount: 1,
+          retryAt: Date.now() - 60_000,
+        },
+      ]))
+      mockAutoIngest.mockResolvedValue(["wiki/sources/expired.md"])
+
+      await restoreQueue(TEST_ID, TEST_PATH)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+      expect(unfinishedTasks()).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("drops the retry timer when the project switches", async () => {
+    vi.useFakeTimers()
+    try {
+      mockAutoIngest.mockRejectedValue(new Error("429 rate limit exceeded"))
+      await enqueueIngest(TEST_ID, "a.md")
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getQueue()[0].retryAt).toBeGreaterThan(0)
+
+      await pauseQueue()
+      mockReadFile.mockRejectedValue(new Error("ENOENT"))
+      await restoreQueue(TEST_ID_B, TEST_PATH_B)
+
+      // Long past every backoff window: the stale timer must not fire.
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+      expect(getQueue()).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("clears finished rows when a new idle batch starts", async () => {
+    mockAutoIngest.mockResolvedValue(["wiki/sources/first.md"])
+    await enqueueIngest(TEST_ID, "first-source.md")
+    await waitFor(() => getCompletedTasks().length === 1)
+
+    mockAutoIngest.mockImplementation(() => new Promise(() => {}))
+    await enqueueIngest(TEST_ID, "second-source.md")
+    await flushMicrotasks(2)
+
+    // The previously finished row belongs to the previous batch.
+    expect(getCompletedTasks()).toHaveLength(0)
+    expect(getQueue()).toHaveLength(1)
   })
 })
 

@@ -2,6 +2,7 @@ import { listDirectory } from "@/commands/fs"
 import { useWikiStore } from "@/stores/wiki-store"
 import { normalizePath } from "@/lib/path-utils"
 import { filterRawSourceTree } from "@/lib/source-filter"
+import { listRemovedSources, removedSourceKey, type RemovedSourceEntry } from "@/lib/removed-sources"
 import type { FileNode } from "@/types/wiki"
 
 export interface RefreshProjectFileTreeOptions {
@@ -79,6 +80,16 @@ export async function refreshProjectFileTree(
 
   if (refreshPathIndex) {
     if (!isStillCurrentProject(currentProjectId, normalizedProjectPath)) return
+    // Removed sources stay on disk but are not part of the library anymore,
+    // so they must not resolve through the path index either.
+    const removedKeys = new Set(
+      (await listRemovedSources(normalizedProjectPath).catch(() => [] as RemovedSourceEntry[]))
+        .map((entry) => removedSourceKey(normalizedProjectPath, entry.path)),
+    )
+    const rawSourceFilter = {
+      isRemovedPath: (path: string) =>
+        removedKeys.size > 0 && removedKeys.has(removedSourceKey(normalizedProjectPath, path)),
+    }
     // The full project scan hides dot-prefixed entries (`.git`,
     // `.llm-wiki`, …), which is correct for most of the tree. But
     // `raw/sources` may hold user-added dotfolders (`.claude`,
@@ -99,7 +110,7 @@ export async function refreshProjectFileTree(
         if (!isStillCurrentProject(currentProjectId, normalizedProjectPath)) return
         useWikiStore
           .getState()
-          .setProjectPathIndexFromTree([...fullTree, ...filterRawSourceTree(rawSourcesTree)])
+          .setProjectPathIndexFromTree([...fullTree, ...filterRawSourceTree(rawSourcesTree, rawSourceFilter)])
       })
       .catch((err) => {
         console.error("Failed to refresh project path index:", err)

@@ -119,6 +119,36 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
         destination: String(params.destination),
       })
       return undefined as T
+    // Folder import reads the folder the user picked in the native dialog,
+    // which the /fs bridge rejects ("Path is outside every known project");
+    // these two go through the dedicated import endpoints instead.
+    case "list_external_tree": {
+      const body = await requestJson<{ ok: boolean; nodes: T }>(
+        apiPath("/import-source/tree", {
+          path: String(params.path),
+          maxDepth: typeof params.maxDepth === "number" ? params.maxDepth : undefined,
+        }),
+      )
+      return body.nodes
+    }
+    case "import_source_folder_files": {
+      const body = await postJson<{
+        ok: boolean
+        imported: string[]
+        skipped: Array<{ name: string; reason: string; detail?: string }>
+      }>(
+        `/projects/${projectSegment(args)}/sources/import-folder`,
+        {
+          sourceFolder: String(params.sourceFolder ?? ""),
+          folderName: String(params.folderName ?? ""),
+          files: Array.isArray(params.files) ? params.files.map(String) : [],
+        },
+      )
+      return {
+        imported: body.imported ?? [],
+        skipped: body.skipped ?? [],
+      } as T
+    }
     case "copy_directory":
       await postJson("/fs/copy", {
         source: String(params.source),

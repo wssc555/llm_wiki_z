@@ -7,6 +7,10 @@ import {
   type ProjectPathIndex,
 } from "@/lib/wiki-page-resolver"
 import { DEFAULT_GRAPH_FILTERS, type GraphFilterState } from "@/lib/graph-filters"
+import {
+  DEFAULT_INGEST_CONCURRENCY,
+  DEFAULT_PARSING_CONCURRENCY,
+} from "@/lib/concurrency-defaults"
 import type { OutputLanguage } from "@/lib/output-language-options"
 
 /**
@@ -265,6 +269,19 @@ export function createDefaultGraphUiState(): GraphUiState {
 export interface GeneralConfig {
   autostart: boolean
   closeBehavior: CloseBehavior
+  /**
+   * Global cap on concurrent document parsers (extraction stage of an import).
+   * Lives here rather than in `SourceWatchConfig` so it is a single source of
+   * truth for every import path — watcher, manual import, scheduled import.
+   * Takes effect from the next parse batch (see `source-preprocess.ts`).
+   */
+  parsingConcurrency: number
+  /**
+   * Global cap on concurrently running ingest queue tasks. Applied live via
+   * `setIngestWorkerLimit`; raising it releases queued tasks immediately and
+   * lowering it never interrupts in-flight runs.
+   */
+  ingestConcurrency: number
 }
 
 interface SourceWatchConfig {
@@ -272,10 +289,6 @@ interface SourceWatchConfig {
   autoIngest: boolean
   /** Keep extractor output in raw/parsed in addition to the internal cache. */
   persistExtractedMarkdown: boolean
-  /** Maximum number of source text extraction jobs allowed at once. */
-  parsingConcurrency: number
-  /** Maximum number of ingest tasks allowed to prepare concurrently. */
-  ingestConcurrency: number
   includeExtensions: string[]
   excludeExtensions: string[]
   excludeDirs: string[]
@@ -795,6 +808,8 @@ export const useWikiStore = create<WikiState>((set) => ({
   generalConfig: {
     autostart: false,
     closeBehavior: "minimize",
+    parsingConcurrency: DEFAULT_PARSING_CONCURRENCY,
+    ingestConcurrency: DEFAULT_INGEST_CONCURRENCY,
   },
 
   graphUiState: createDefaultGraphUiState(),

@@ -98,3 +98,39 @@ describe("project-store custom LLM preset normalization", () => {
     ])
   })
 })
+
+describe("project-store general config normalization", () => {
+  it("defaults the extraction concurrency knobs to 2 / 1", () => {
+    const normalized = __projectStoreTest.normalizeGeneralConfig({})
+    expect(normalized.parsingConcurrency).toBe(2)
+    expect(normalized.ingestConcurrency).toBe(1)
+  })
+
+  it("clamps out-of-range values and falls back on garbage", () => {
+    expect(__projectStoreTest.normalizeGeneralConfig({ parsingConcurrency: 100 }).parsingConcurrency).toBe(64)
+    expect(__projectStoreTest.normalizeGeneralConfig({ ingestConcurrency: 0 }).ingestConcurrency).toBe(1)
+    expect(
+      __projectStoreTest.normalizeGeneralConfig({ parsingConcurrency: Number.NaN }).parsingConcurrency,
+    ).toBe(2)
+    expect(
+      __projectStoreTest.normalizeGeneralConfig({ ingestConcurrency: Number.NaN }).ingestConcurrency,
+    ).toBe(1)
+  })
+
+  it("keeps the concurrency fields through the whitelist projection", () => {
+    // The normalizer rebuilds the object field by field; a missing entry here
+    // would silently erase the user's setting on every save.
+    const normalized = __projectStoreTest.normalizeGeneralConfig({
+      autostart: true,
+      closeBehavior: "exit",
+      parsingConcurrency: 6,
+      ingestConcurrency: 3,
+    })
+    expect(normalized).toEqual({
+      autostart: true,
+      closeBehavior: "exit",
+      parsingConcurrency: 6,
+      ingestConcurrency: 3,
+    })
+  })
+})

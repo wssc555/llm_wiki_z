@@ -1,6 +1,25 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { open } from "@/lib/transport"
-import { Plus, FileText, RefreshCw, BookOpen, Trash2, Folder, ChevronRight, ChevronDown, Link, ExternalLink, Search, X } from "lucide-react"
+import {
+  Plus,
+  FileText,
+  RefreshCw,
+  BookOpen,
+  BookOpenCheck,
+  Loader2,
+  Trash2,
+  Folder,
+  ChevronRight,
+  ChevronDown,
+  Link,
+  ExternalLink,
+  Search,
+  X,
+  CheckSquare,
+  Square,
+  MinusSquare,
+  Undo2,
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -17,9 +36,11 @@ import { sortFileNodes } from "@/lib/file-tree-order"
 import {
   deleteSourceFile,
   deleteSourceFolder,
+  deleteSourceFiles,
   enqueueSourceIngest,
   importBrowserFiles,
   importSourceFolder,
+  isIngestableSourcePath,
   type SkippedSourceImport,
   type SourceImportResult,
 } from "@/lib/source-lifecycle"
@@ -28,12 +49,50 @@ import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { importSourceUrls, parseImportUrls, type UrlImportResult } from "@/lib/url-source-import"
 import { listIngestedSourceIdentities } from "@/lib/ingest-cache"
-import { getQueue, subscribeIngestQueue, type IngestTask } from "@/lib/ingest-queue"
+import {
+  cancelTasks,
+  getQueue,
+  subscribeIngestQueue,
+  type IngestTask,
+} from "@/lib/ingest-queue"
+import {
+  isRemovedSourceSync,
+  listRemovedSources,
+  removeSources,
+  removedSourceKey,
+  restoreSources,
+  type RemovedSourceEntry,
+} from "@/lib/removed-sources"
+import {
+  collectFilePaths,
+  countFullySelectedFolders,
+  countSelectedInTree,
+  folderCheckState,
+  orderSelectedPaths,
+  pruneSelection,
+  setFileSelected,
+  setSelectionForFolder,
+  setSelectionForTree,
+  treeCheckState,
+  type SourceCheckState,
+} from "@/lib/source-selection"
+import {
+  batchIngestTargets,
+  isEmptyBatchIngestPlan,
+  planBatchIngest,
+  type BatchIngestPlan,
+  type SourceIngestStatus,
+} from "@/lib/source-batch-ingest"
+import { runBatchIngestFlow, runRemoveSourcesFlow } from "@/lib/source-batch-actions"
+import { clearProjectWikiData, getProjectWikiDataStats } from "@/lib/wiki-reset"
+import { hasUsableLlm } from "@/lib/has-usable-llm"
+import { getTaskLlmConfig } from "@/lib/llm-task-routing"
+
+export type { SourceIngestStatus }
 
 const SOURCE_TREE_INITIAL_ROWS = 160
 const SOURCE_TREE_LOAD_BATCH = 160
 const IMPORT_SKIP_INITIAL_ROWS = 100
-type SourceIngestStatus = "not-ingested" | "ingested" | IngestTask["status"]
 
 /** Extensions offered to the browser file picker (accept attribute). */
 const IMPORT_FILE_EXTENSIONS = [
@@ -49,6 +108,13 @@ const IMPORT_FILE_EXTENSIONS = [
   "mp4", "webm", "mov", "avi", "mkv", "mp3", "wav", "ogg", "flac", "m4a",
 ]
 const IMPORT_ACCEPT = IMPORT_FILE_EXTENSIONS.map((ext) => `.${ext}`).join(",")
+
+/** Result banner shown after a batch extraction. */
+export interface BatchIngestOutcome {
+  queued: number
+  overwritten: number
+  skipped: number
+}
 
 export function SourcesView() {
   const { t } = useTranslation()
@@ -71,9 +137,18 @@ export function SourcesView() {
   const [urlResults, setUrlResults] = useState<UrlImportResult[]>([])
   const [importOutcome, setImportOutcome] = useState<ImportOutcome | null>(null)
   const [showAllImportSkips, setShowAllImportSkips] = useState(false)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchOutcome, setBatchOutcome] = useState<BatchIngestOutcome | null>(null)
+  const [clearBusy, setClearBusy] = useState(false)
+  const [removedBusy, setRemovedBusy] = useState(false)
+  const [actionNotice, setActionNotice] = useState<string | null>(null)
   const [ingestedIdentities, setIngestedIdentities] = useState<string[]>([])
   const [queueSnapshot, setQueueSnapshot] = useState<IngestTask[]>(() => [...getQueue()])
   const [sourceQuery, setSourceQuery] = useState("")
+  /** Selected file paths (folders are derived, never stored). Session-only. */
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set<string>())
+  const [removedSources, setRemovedSources] = useState<RemovedSourceEntry[]>([])
+  const [removedPanelOpen, setRemovedPanelOpen] = useState(false)
   /**
    * Path of the source-tree node currently in "click again to
    * confirm delete" state. Lifted up here (rather than living
@@ -97,6 +172,23 @@ export function SourcesView() {
     return () => clearTimeout(t)
   }, [pendingDeletePath])
 
+  const loadRemoved = useCallback(async () => {
+    if (!project) {
+      setRemovedSources([])
+      return
+    }
+    try {
+      setRemovedSources(await listRemovedSources(project.path))
+    } catch (err) {
+      console.warn("[sources] failed to load removed sources:", err)
+      setRemovedSources([])
+    }
+  }, [project])
+
+  useEffect(() => {
+    void loadRemoved()
+  }, [loadRemoved, dataVersion])
+
   const loadSources = useCallback(async () => {
     if (!project) return
     const pp = normalizePath(project.path)
@@ -110,7 +202,15 @@ export function SourcesView() {
         await createDirectory(`${pp}/raw/sources`)
         tree = await listDirectory(`${pp}/raw/sources`, true)
       }
-      setSources(filterRawSourceTree(tree))
+      // Removed files stay on disk but are hidden from the library tree.
+      const removed = await listRemovedSources(pp).catch(() => [] as RemovedSourceEntry[])
+      const removedKeys = new Set(removed.map((entry) => removedSourceKey(pp, entry.path)))
+      setSources(
+        filterRawSourceTree(tree, {
+          isRemovedPath: (path) =>
+            removedKeys.size > 0 && removedKeys.has(removedSourceKey(pp, path)),
+        }),
+      )
       setRefreshError(null)
     } catch (err) {
       setRefreshError(String(err))
@@ -124,6 +224,16 @@ export function SourcesView() {
 
   useEffect(() => {
     setSourceQuery("")
+  }, [project?.id])
+
+  // A different project has a different library: selection and the batch
+  // result banner must not leak across project switches. The removed-sources
+  // cache is keyed per project, so it is dropped for the previous project only
+  // when the tree is reloaded.
+  useEffect(() => {
+    setSelectedPaths(new Set())
+    setBatchOutcome(null)
+    setActionNotice(null)
   }, [project?.id])
 
   useEffect(() => {
@@ -168,6 +278,39 @@ export function SourcesView() {
   )
   const totalSourceCount = useMemo(() => countFiles(sources), [sources])
   const filteredSourceCount = useMemo(() => countFiles(filteredSources), [filteredSources])
+
+  // Selection survives a tree refresh but not a vanished file.
+  useEffect(() => {
+    setSelectedPaths((current) => (current.size === 0 ? current : pruneSelection(current, sources)))
+  }, [sources])
+
+  const treePaths = useMemo(() => new Set(collectFilePaths(sources)), [sources])
+  const selectedCount = useMemo(
+    () => countSelectedInTree(sources, selectedPaths),
+    [selectedPaths, sources],
+  )
+  /** Selected files currently visible under the search filter. */
+  const visibleSelectedCount = useMemo(
+    () => countSelectedInTree(filteredSources, selectedPaths),
+    [filteredSources, selectedPaths],
+  )
+  /**
+   * Selected files hidden by the search filter. Folder ticks resolve the
+   * ORIGINAL folder, so filtering a folder tick covers files the user cannot
+   * currently see — surfaces that in the tooltip / confirm dialogs.
+   */
+  const hiddenSelectedCount = selectedCount - visibleSelectedCount
+  const batchPlan = useMemo<BatchIngestPlan>(() => {
+    if (!project) return planBatchIngest({ selectedPaths: [], statuses: sourceStatuses })
+    const pp = normalizePath(project.path)
+    return planBatchIngest({
+      selectedPaths: orderSelectedPaths(sources, selectedPaths),
+      statuses: sourceStatuses,
+      treePaths,
+      isRemoved: (path) => isRemovedSourceSync(pp, path),
+    })
+  }, [project, selectedPaths, sourceStatuses, sources, treePaths])
+  const batchTargets = useMemo(() => batchIngestTargets(batchPlan), [batchPlan])
 
   async function handleRefreshSources() {
     if (!project || refreshing) return
@@ -365,12 +508,209 @@ export function SourcesView() {
     }
   }
 
+  function toggleFileSelection(path: string, selected: boolean) {
+    setSelectedPaths((current) => setFileSelected(current, path, selected))
+  }
+
+  function toggleFolderSelection(folder: FileNode, selected: boolean) {
+    // The click comes from the possibly search-filtered tree; resolve the
+    // original folder so a folder tick covers the full subtree.
+    const original = findNodeByPath(sources, folder.path) ?? folder
+    setSelectedPaths((current) => setSelectionForFolder(current, original, selected))
+  }
+
+  function toggleVisibleSelection(selected: boolean) {
+    setSelectedPaths((current) => setSelectionForTree(current, filteredSources, selected))
+  }
+
+  /**
+   * Batch extraction (design doc §5.2). One entry point: the plan splits the
+   * selection into first-time extractions and already-ingested files; the
+   * latter trigger a destructive overwrite confirmation which, when declined,
+   * aborts the whole batch. Call order lives in `runBatchIngestFlow`.
+   */
+  async function handleBatchIngest() {
+    if (!project || batchBusy) return
+    if (isEmptyBatchIngestPlan(batchPlan)) return
+    const pp = normalizePath(project.path)
+
+    setBatchBusy(true)
+    setBatchOutcome(null)
+    setActionNotice(null)
+    try {
+      const outcome = await runBatchIngestFlow(batchPlan, batchTargets, {
+        confirmOverwrite: (overwriteCount, count) =>
+          appDialog.confirm({
+            title: t("sources.batchIngest"),
+            message: t("sources.batchIngestOverwriteConfirm", { count, overwriteCount }),
+            confirmLabel: t("sources.batchIngest"),
+            variant: "destructive",
+          }),
+        cancelQueued: (paths) => cancelQueuedSourcesForPaths(project.id, pp, paths),
+        deleteDerived: (paths) =>
+          deleteSourceFiles(pp, paths, {
+            fileAlreadyDeleted: true,
+            logReason: "force re-ingest",
+          }),
+        enqueue: (paths) => enqueueSourceIngest(project, paths, llmConfig),
+      })
+      if (!outcome.confirmed) return
+      // enqueueSourceIngest short-circuits to [] when no usable model is
+      // configured — say so explicitly instead of a confusing "queued 0".
+      if (outcome.queued === 0 && !hasUsableLlm(getTaskLlmConfig("ingest", llmConfig))) {
+        setActionNotice(t("sources.batchIngestNoLlm", { count: batchTargets.length }))
+        return
+      }
+      setBatchOutcome({
+        queued: outcome.queued,
+        overwritten: outcome.overwritten,
+        skipped: outcome.skipped,
+      })
+    } catch (err) {
+      console.error("Failed to enqueue batch ingest:", err)
+      setBatchOutcome({ queued: 0, overwritten: 0, skipped: batchTargets.length })
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  /**
+   * Remove the selection from the library without touching the files on disk
+   * (design doc §5.3): confirm → cancel queued work → clean the derived wiki
+   * data → record the paths in the removed-sources list. Call order lives in
+   * `runRemoveSourcesFlow`.
+   */
+  async function handleRemoveSelected() {
+    if (!project || batchBusy) return
+    const pp = normalizePath(project.path)
+    const paths = orderSelectedPaths(sources, selectedPaths)
+    if (paths.length === 0) return
+    const folderCount = countFullySelectedFolders(sources, selectedPaths)
+
+    setBatchBusy(true)
+    setActionNotice(null)
+    try {
+      const result = await runRemoveSourcesFlow(paths, {
+        confirmRemove: () =>
+          appDialog.confirm({
+            title: t("sources.remove"),
+            message:
+              t("sources.removeConfirm", { count: paths.length, folders: folderCount }) +
+              (hiddenSelectedCount > 0
+                ? `\n\n${t("sources.removeConfirmHidden", { hidden: hiddenSelectedCount })}`
+                : ""),
+            confirmLabel: t("sources.remove"),
+            variant: "destructive",
+          }),
+        cancelQueued: (ps) => cancelQueuedSourcesForPaths(project.id, pp, ps),
+        deleteDerived: (ps) =>
+          deleteSourceFiles(pp, ps, {
+            fileAlreadyDeleted: true,
+            logReason: "removed",
+          }),
+        persistRemoval: (ps) => removeSources(pp, ps),
+      })
+      if (!result.confirmed) return
+      const removedKeys = new Set(result.removed.map((path) => normalizePath(path)))
+      setSelectedPaths(new Set())
+      setPendingDeletePath(null)
+      if (selectedFile && removedKeys.has(normalizePath(selectedFile))) {
+        setSelectedFile(null)
+      }
+      await loadRemoved()
+      await loadSources()
+      await refreshProjectFileTree(pp, { projectId: project.id, bumpDataVersion: true })
+    } catch (err) {
+      console.error("Failed to remove sources:", err)
+      await appDialog.alert({ message: String(err) })
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  /** Put a removed source back into the tree (its derived data is gone). */
+  async function handleRestoreRemoved(entry: RemovedSourceEntry) {
+    if (!project || removedBusy) return
+    const pp = normalizePath(project.path)
+    setRemovedBusy(true)
+    setActionNotice(null)
+    try {
+      const result = await restoreSources(pp, [entry.path])
+      if (result.missing.length > 0) {
+        await appDialog.alert({ message: t("sources.removedPanel.missing") })
+      } else {
+        setActionNotice(t("sources.removedPanel.restored", { count: result.restored.length }))
+      }
+      await loadRemoved()
+      await loadSources()
+      await refreshProjectFileTree(pp, { projectId: project.id, bumpDataVersion: true })
+    } catch (err) {
+      console.error("Failed to restore source:", err)
+      await appDialog.alert({ message: String(err) })
+    } finally {
+      setRemovedBusy(false)
+    }
+  }
+
+  /**
+   * Clear all wiki data (design doc §5.4): every derived page, media, vector,
+   * ingest and parse cache — raw sources and project settings stay.
+   */
+  async function handleClearAllData() {
+    if (!project || clearBusy) return
+    const pp = normalizePath(project.path)
+    setClearBusy(true)
+    setActionNotice(null)
+    try {
+      const stats = await getProjectWikiDataStats(pp)
+      const confirmed = await appDialog.confirm({
+        title: t("sources.clearAllData"),
+        message: t("sources.clearAllDataConfirm", {
+          pages: stats.pages,
+          mediaDirs: stats.mediaDirs,
+          vectors: stats.vectors,
+        }),
+        confirmLabel: t("sources.clearAllData"),
+        variant: "destructive",
+      })
+      if (!confirmed) return
+
+      const result = await clearProjectWikiData(pp, { projectId: project.id })
+      setSelectedPaths(new Set())
+      await loadSources()
+      await refreshProjectFileTree(pp, { projectId: project.id, bumpDataVersion: true })
+      await appDialog.alert({
+        message: t("sources.clearAllDataResult", { pages: result.deletedPages }),
+      })
+    } catch (err) {
+      console.error("Failed to clear project wiki data:", err)
+      await appDialog.alert({ message: String(err) })
+    } finally {
+      setClearBusy(false)
+    }
+  }
+
+  const visibleCheckState = useMemo(
+    () => treeCheckState(filteredSources, selectedPaths),
+    [filteredSources, selectedPaths],
+  )
+  const extractTooltip =
+    hiddenSelectedCount > 0
+      ? `${t("sources.batchIngestTooltip", {
+          count: batchTargets.length,
+          overwriteCount: batchPlan.toOverwrite.length,
+        })} ${t("sources.batchIngestTooltipHidden", { hidden: hiddenSelectedCount })}`
+      : t("sources.batchIngestTooltip", {
+          count: batchTargets.length,
+          overwriteCount: batchPlan.toOverwrite.length,
+        })
+
   return (
     <TooltipProvider delay={300}>
       <div className="flex h-full flex-col">
       <div className="flex items-center justify-between border-b px-4 py-3">
         <h2 className="text-sm font-semibold">{t("sources.title")}</h2>
-        <div className="flex gap-1">
+        <div className="flex flex-wrap justify-end gap-1">
           <Tooltip>
             <TooltipTrigger
               render={
@@ -400,6 +740,17 @@ export function SourcesView() {
           <Button size="sm" onClick={() => setUrlDialogOpen(true)} disabled={importing}>
             <Link className="mr-1 h-4 w-4" />
             {t("sources.importUrls")}
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => void handleClearAllData()}
+            disabled={!project || clearBusy}
+          >
+            {clearBusy
+              ? <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+              : <Trash2 className="mr-1 h-4 w-4" />}
+            {t("sources.clearAllData")}
           </Button>
         </div>
       </div>
@@ -444,7 +795,59 @@ export function SourcesView() {
       </Dialog>
 
       {sources.length > 0 && (
-        <div className="border-b px-4 py-2.5">
+        <div className="space-y-2 border-b px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <SelectionCheckbox
+              state={visibleCheckState}
+              label={t("sources.selection.selectAll")}
+              onToggle={() => toggleVisibleSelection(visibleCheckState !== "checked")}
+            />
+            <span className="text-xs text-muted-foreground">
+              {t("sources.selection.selectedCount", { count: selectedCount })}
+            </span>
+            {selectedCount > 0 && (
+              <div className="ml-auto flex items-center gap-1">
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => void handleBatchIngest()}
+                        disabled={batchBusy || isEmptyBatchIngestPlan(batchPlan)}
+                      />
+                    }
+                  >
+                    {batchBusy
+                      ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                      : <BookOpenCheck className="mr-1 h-3.5 w-3.5" />}
+                    {t("sources.batchIngest")}
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" align="end" className="max-w-80 whitespace-normal leading-relaxed">
+                    {extractTooltip}
+                  </TooltipContent>
+                </Tooltip>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => void handleRemoveSelected()}
+                  disabled={batchBusy}
+                >
+                  <Trash2 className="mr-1 h-3.5 w-3.5" />
+                  {t("sources.remove")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => setSelectedPaths(new Set())}
+                >
+                  {t("sources.selection.clear")}
+                </Button>
+              </div>
+            )}
+          </div>
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
@@ -530,6 +933,38 @@ export function SourcesView() {
             )}
           </div>
         )}
+        {batchOutcome && (
+          <div className="mx-4 mt-3 flex items-start justify-between gap-2 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-xs">
+            <span>
+              {t("sources.batchIngestResult", {
+                queued: batchOutcome.queued,
+                overwritten: batchOutcome.overwritten,
+                skipped: batchOutcome.skipped,
+              })}
+            </span>
+            <button
+              type="button"
+              onClick={() => setBatchOutcome(null)}
+              className="shrink-0 rounded p-0.5 hover:bg-primary/20"
+              aria-label={t("common.dismiss", { defaultValue: "Dismiss" })}
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+        {actionNotice && (
+          <div className="mx-4 mt-3 flex items-start justify-between gap-2 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-xs">
+            <span>{actionNotice}</span>
+            <button
+              type="button"
+              onClick={() => setActionNotice(null)}
+              className="shrink-0 rounded p-0.5 hover:bg-primary/20"
+              aria-label={t("common.dismiss", { defaultValue: "Dismiss" })}
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
         {sources.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-3 p-8 text-center text-sm text-muted-foreground">
             <p>{t("sources.noSources")}</p>
@@ -562,13 +997,57 @@ export function SourcesView() {
               setPendingDeletePath={setPendingDeletePath}
               ingestingPath={ingestingPath}
               sourceStatuses={sourceStatuses}
+              selection={selectedPaths}
+              onToggleFile={toggleFileSelection}
+              onToggleFolder={toggleFolderSelection}
               forceExpanded={Boolean(sourceQuery.trim())}
             />
           </div>
         )}
       </ScrollArea>
 
-      <div className="flex items-center justify-between gap-2 border-t px-4 py-2 text-xs text-muted-foreground">
+      {removedSources.length > 0 && (
+        <div className="border-t px-4 py-2 text-xs">
+          <button
+            type="button"
+            onClick={() => setRemovedPanelOpen((open) => !open)}
+            className="flex w-full items-center gap-1 text-muted-foreground hover:text-foreground"
+            aria-expanded={removedPanelOpen}
+          >
+            {removedPanelOpen
+              ? <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+            {t("sources.removedPanel.title", { count: removedSources.length })}
+          </button>
+          {removedPanelOpen && (
+            <div className="mt-2 max-h-40 space-y-1 overflow-auto">
+              {removedSources.map((entry) => (
+                <div key={entry.path} className="flex items-center gap-2">
+                  <span className="truncate text-muted-foreground" title={entry.path}>{entry.path}</span>
+                  <span className="shrink-0 text-[10px] text-muted-foreground/60">
+                    {formatRemovedAt(entry.removedAt)}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="ml-auto h-6 shrink-0 px-1.5 text-[11px]"
+                    disabled={removedBusy}
+                    onClick={() => void handleRestoreRemoved(entry)}
+                  >
+                    <Undo2 className="mr-1 h-3 w-3" />
+                    {t("sources.removedPanel.restore")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Footer keeps only the file statistics: both actions moved to the
+          header (refresh folder is the icon button there, clear-all is the
+          destructive button at the end). */}
+      <div className="flex items-center gap-2 border-t px-4 py-2 text-xs text-muted-foreground">
         <span>
           {sourceQuery.trim()
             ? t("sources.filteredSourceCount", {
@@ -577,28 +1056,88 @@ export function SourcesView() {
               })
             : t("sources.sourceCount", { count: totalSourceCount })}
         </span>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={handleRefreshSources}
-                disabled={!project || refreshing}
-                className="h-7 px-2 text-xs"
-              />
-            }
-          >
-            <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-            {refreshing ? t("sources.refreshingFolder") : t("sources.refreshFolder")}
-          </TooltipTrigger>
-          <TooltipContent side="top" align="end" className="max-w-80 whitespace-normal leading-relaxed">
-            {t("sources.refreshFolderTooltip")}
-          </TooltipContent>
-        </Tooltip>
       </div>
       </div>
     </TooltipProvider>
+  )
+}
+
+function formatRemovedAt(timestamp: number): string {
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return ""
+  return date.toLocaleDateString()
+}
+
+/**
+ * Cancel pending/processing ingest tasks covering the given source paths.
+ * `cancelTask`/`cancelTasks` need absolute paths to match the queue's stored
+ * relative paths, so both spellings are accepted here.
+ */
+async function cancelQueuedSourcesForPaths(
+  projectId: string,
+  projectPath: string,
+  paths: readonly string[],
+): Promise<number> {
+  if (paths.length === 0) return 0
+  const pp = normalizePath(projectPath)
+  const wanted = new Set(paths.map((path) => normalizePath(path)))
+  const ids = getQueue()
+    .filter((task) => task.projectId === projectId)
+    .filter((task) => task.status === "pending" || task.status === "processing")
+    .filter((task) => {
+      const queued = normalizePath(task.sourcePath)
+      const absolute = queued.startsWith("/") || /^[A-Za-z]:\//.test(queued)
+        ? queued
+        : `${pp}/${queued}`
+      return wanted.has(absolute) || wanted.has(queued)
+    })
+    .map((task) => task.id)
+  if (ids.length === 0) return 0
+  try {
+    return await cancelTasks(ids)
+  } catch (err) {
+    console.warn("[sources] failed to cancel queued tasks:", err)
+    return 0
+  }
+}
+
+/**
+ * Tri-state checkbox used by the select-all and per-row affordances. Rendered
+ * as a button rather than a native input so indeterminate, keyboard focus and
+ * row-click bubbling all stay under our control.
+ */
+function SelectionCheckbox({
+  state,
+  label,
+  onToggle,
+}: {
+  state: SourceCheckState
+  label: string
+  onToggle: () => void
+}) {
+  const checked = state === "checked"
+  const indeterminate = state === "indeterminate"
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={indeterminate ? "mixed" : checked}
+      aria-label={label}
+      title={label}
+      onClick={(event) => {
+        event.stopPropagation()
+        onToggle()
+      }}
+      className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+    >
+      {checked ? (
+        <CheckSquare className="h-4 w-4 text-primary" />
+      ) : indeterminate ? (
+        <MinusSquare className="h-4 w-4 text-primary/70" />
+      ) : (
+        <Square className="h-4 w-4 text-muted-foreground/60" />
+      )}
+    </button>
   )
 }
 
@@ -666,6 +1205,92 @@ export function filterSourceTreeByQuery(
   return nodes.map(visit).filter((node): node is FileNode => node !== null)
 }
 
+/**
+ * A file is a batch-ingest candidate when it has not been ingested yet, is
+ * not currently pending/processing/failed in the ingest queue, and is not on
+ * the removed-sources exclusion list (design §5.1 接入点 3). Already ingested
+ * sources are skipped — this pure helper drives per-folder backlog counts;
+ * the batch toolbar uses `planBatchIngest` instead because it also handles
+ * the overwrite split.
+ */
+function isIngestCandidate(
+  node: FileNode,
+  sourceStatuses: ReadonlyMap<string, SourceIngestStatus>,
+  isRemovedPath?: (path: string) => boolean,
+): boolean {
+  if (isRemovedPath?.(node.path)) return false
+  return (
+    (sourceStatuses.get(normalizePath(node.path)) ?? "not-ingested") === "not-ingested" &&
+    isIngestableSourcePath(node.path)
+  )
+}
+
+/**
+ * Collect every batch-ingest candidate file from a tree (or subtree).
+ * Retained as a pure utility (folder backlog counts, tests); the toolbar's
+ * extract action goes through `planBatchIngest` so already-ingested files are
+ * handled by the conditional overwrite confirmation. Removed sources are
+ * skipped when an `isRemovedPath` predicate is supplied.
+ */
+export function collectIngestCandidates(
+  nodes: readonly FileNode[],
+  sourceStatuses: ReadonlyMap<string, SourceIngestStatus>,
+  isRemovedPath?: (path: string) => boolean,
+): FileNode[] {
+  const files: FileNode[] = []
+  const visit = (node: FileNode): void => {
+    if (node.is_dir) {
+      for (const child of node.children ?? []) visit(child)
+      return
+    }
+    if (isIngestCandidate(node, sourceStatuses, isRemovedPath)) files.push(node)
+  }
+  for (const node of nodes) visit(node)
+  return files
+}
+
+/**
+ * Count batch-ingest candidates per folder over the ORIGINAL (unfiltered)
+ * sources tree. The Sources tree can be pruned by the search filter, so the
+ * per-folder "extract folder" affordance must rely on full-subtree counts.
+ * Removed sources are skipped when an `isRemovedPath` predicate is supplied.
+ */
+export function countIngestCandidatesByFolder(
+  nodes: readonly FileNode[],
+  sourceStatuses: ReadonlyMap<string, SourceIngestStatus>,
+  isRemovedPath?: (path: string) => boolean,
+): Map<string, number> {
+  const counts = new Map<string, number>()
+  const visit = (node: FileNode): number => {
+    if (!node.is_dir) return isIngestCandidate(node, sourceStatuses, isRemovedPath) ? 1 : 0
+    let total = 0
+    for (const child of node.children ?? []) total += visit(child)
+    counts.set(node.path, total)
+    return total
+  }
+  for (const node of nodes) visit(node)
+  return counts
+}
+
+/**
+ * Resolve a node from the ORIGINAL tree by path. Clicks arrive from the
+ * possibly search-filtered tree, but selection/queueing must cover the whole
+ * real folder, not the filtered slice.
+ */
+export function findNodeByPath(
+  nodes: readonly FileNode[],
+  path: string,
+): FileNode | null {
+  for (const node of nodes) {
+    if (node.path === path) return node
+    if (node.is_dir && node.children) {
+      const found = findNodeByPath(node.children, path)
+      if (found) return found
+    }
+  }
+  return null
+}
+
 function sortSourceNodes(nodes: readonly FileNode[]): FileNode[] {
   return sortFileNodes(nodes)
 }
@@ -696,6 +1321,9 @@ function SourceTree({
   setPendingDeletePath,
   ingestingPath,
   sourceStatuses,
+  selection,
+  onToggleFile,
+  onToggleFolder,
   forceExpanded,
 }: {
   nodes: FileNode[]
@@ -703,7 +1331,7 @@ function SourceTree({
   onOpenExternal: (node: FileNode) => void
   onIngest: (node: FileNode) => void
   onDelete: (node: FileNode) => void
-  onDeleteFolder: (node: FileNode) => void
+  onDeleteFolder: (folder: FileNode) => void
   /** Path of the node currently in "click again to confirm" state.
    *  Lifted to the parent so only ONE button is armed at a time
    *  across the whole tree — clicking another delete arms that one
@@ -712,6 +1340,10 @@ function SourceTree({
   setPendingDeletePath: (path: string | null) => void
   ingestingPath: string | null
   sourceStatuses: ReadonlyMap<string, SourceIngestStatus>
+  /** Selected FILE paths; folder state is derived from its children. */
+  selection: ReadonlySet<string>
+  onToggleFile: (path: string, selected: boolean) => void
+  onToggleFolder: (folder: FileNode, selected: boolean) => void
   forceExpanded: boolean
 }) {
   const { t } = useTranslation()
@@ -777,12 +1409,18 @@ function SourceTree({
         const ingestStatus = sourceStatuses.get(normalizePath(node.path)) ?? "not-ingested"
         if (node.is_dir && node.children) {
           const isCollapsed = !forceExpanded && (collapsed[node.path] ?? false)
+          const folderState = folderCheckState(node, selection)
           return (
             <div key={node.path}>
               <div
                 className="group flex w-full items-center gap-1 rounded-md text-sm text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                 style={{ paddingLeft: `${depth * 16 + 4}px` }}
               >
+                <SelectionCheckbox
+                  state={folderState}
+                  label={node.name}
+                  onToggle={() => onToggleFolder(node, folderState !== "checked")}
+                />
                 <button
                   onClick={() => {
                     if (!forceExpanded) toggle(node.path)
@@ -814,12 +1452,18 @@ function SourceTree({
           )
         }
 
+        const fileSelected = selection.has(normalizePath(node.path))
         return (
           <div
             key={node.path}
             className="flex w-full items-center gap-1 rounded-md px-1 py-1 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
             style={{ paddingLeft: `${depth * 16 + 4}px` }}
           >
+            <SelectionCheckbox
+              state={fileSelected ? "checked" : "unchecked"}
+              label={node.name}
+              onToggle={() => onToggleFile(normalizePath(node.path), !fileSelected)}
+            />
             <button
               onClick={() => onOpen(node)}
               className="flex flex-1 items-center gap-2 truncate px-2 py-1 text-left"

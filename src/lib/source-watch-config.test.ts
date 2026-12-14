@@ -30,20 +30,19 @@ describe("source watch config", () => {
   it("uses the shared default fixture", () => {
     expect(DEFAULT_SOURCE_WATCH_CONFIG).toEqual(sourceWatchDefaults)
     expect(normalizeSourceWatchConfig({}).persistExtractedMarkdown).toBe(false)
-    expect(normalizeSourceWatchConfig({}).parsingConcurrency).toBe(2)
-    expect(normalizeSourceWatchConfig({}).ingestConcurrency).toBe(1)
     expect(
       normalizeSourceWatchConfig({ persistExtractedMarkdown: true }).persistExtractedMarkdown,
     ).toBe(true)
-    expect(normalizeSourceWatchConfig({ parsingConcurrency: 100 }).parsingConcurrency).toBe(64)
-    expect(normalizeSourceWatchConfig({ ingestConcurrency: 100 }).ingestConcurrency).toBe(64)
-    expect(normalizeSourceWatchConfig({ ingestConcurrency: 0 }).ingestConcurrency).toBe(1)
-    expect(
-      normalizeSourceWatchConfig({ parsingConcurrency: Number.NaN }).parsingConcurrency,
-    ).toBe(2)
-    expect(
-      normalizeSourceWatchConfig({ ingestConcurrency: Number.NaN }).ingestConcurrency,
-    ).toBe(1)
+  })
+
+  it("no longer carries the extraction concurrency knobs (moved to generalConfig)", () => {
+    const normalized = normalizeSourceWatchConfig({
+      // Legacy persisted payloads still contain them; they must not resurface.
+      parsingConcurrency: 8,
+      ingestConcurrency: 4,
+    } as never)
+    expect(normalized).not.toHaveProperty("parsingConcurrency")
+    expect(normalized).not.toHaveProperty("ingestConcurrency")
   })
 
   it("allows document types by default and rejects config/media/binaries", () => {

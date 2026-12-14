@@ -6,6 +6,8 @@ import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { getTaskLlmConfig } from "@/lib/llm-task-routing"
 import { IngestCommitCoordinator } from "@/lib/ingest-commit-coordinator"
 import { clampUserConcurrency } from "@/lib/concurrency-limits"
+import { withProjectLock } from "@/lib/project-mutex"
+import { useTaskTraceStore } from "@/stores/task-trace-store"
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -20,7 +22,20 @@ export interface IngestTask {
   status: "pending" | "processing" | "done" | "failed" | "cancelled"
   addedAt: number
   error: string | null
+  /** Number of retries already scheduled/performed (0 = still on the initial
+   *  attempt). Semantic change: this used to count failures, so `3` meant
+   *  "gave up after three failures". It now counts retries, so a task gets
+   *  `MAX_RETRIES` retries on top of the initial attempt. */
   retryCount: number
+  /** Wiki files written when the task succeeded. Session-only: `done`
+   *  tasks are never persisted, so this dies with the session. */
+  writtenFiles?: string[]
+  /** Completion timestamp (ms). Session-only, see {@link writtenFiles}. */
+  completedAt?: number
+  /** Earliest time (ms) a pending task may be scheduled again. Only held by
+   *  pending tasks waiting out an exponential-backoff retry; persisted with
+   *  the queue so a restart does not collapse the backoff. */
+  retryAt?: number
 }
 
 // ── State ─────────────────────────────────────────────────────────────────
@@ -28,6 +43,16 @@ export interface IngestTask {
 let queue: IngestTask[] = []
 type QueueListener = (tasks: readonly IngestTask[]) => void
 const queueListeners = new Set<QueueListener>()
+
+/** Finished (`done`) tasks deliberately STAY inside `queue` so the dock can
+ *  render each row at its enqueue position (green check + "done" tag + hover
+ *  details) instead of sinking to the bottom of an `addedAt` sort. They are
+ *  session-only: `saveQueue` filters them out, so they never round-trip
+ *  through disk. Sorting the queue array is therefore never needed — display
+ *  order IS scheduling order, and `movePendingTask` swaps stay visible. */
+export function getCompletedTasks(): readonly IngestTask[] {
+  return queue.filter((task) => task.status === "done")
+}
 
 function notifyQueueListeners(): void {
   const snapshot = queue.map((task) => ({ ...task }))
@@ -86,7 +111,6 @@ let currentProjectPath = ""
  * before the old run observes its AbortSignal. In that case the old output
  * must still be discarded before the restarted pending task can run. */
 let cancelledInFlightTaskIds = new Set<string>()
-let completedSinceIdle = 0
 // Track whether any task has been processed since the last drain.
 // Prevents the sweep from running on every idle/no-op call.
 let processedSinceDrain = false
@@ -104,7 +128,29 @@ let activeQueueWriteRunning = false
 let activeQueueWriteEpoch = 0
 
 function resetQueueAccounting(): void {
-  completedSinceIdle = 0
+  // A brand-new batch means the previous batch's finished rows should not
+  // linger in the dock forever. Done rows live inside `queue` (session-only,
+  // filtered from disk), so dropping them here is the whole reset.
+  queue = queue.filter((task) => task.status !== "done")
+}
+
+/** Drop session-only completion data when a task goes back to work, so a
+ *  stale "done" tooltip can never describe the current attempt. */
+function clearCompletionData(task: IngestTask): void {
+  delete task.writtenFiles
+  delete task.completedAt
+}
+
+/** Forget a finished row for a source that is being queued again, so the
+ *  dock shows only the fresh task (pushed below) — not a stale "done" row
+ *  plus a duplicate pending row for the same source. */
+function forgetCompletedForSource(projectId: string, sourcePath: string): void {
+  queue = queue.filter(
+    (task) =>
+      !(task.status === "done" &&
+        task.projectId === projectId &&
+        sameQueuedSourcePath(task.sourcePath, sourcePath)),
+  )
 }
 
 export function setIngestWorkerLimit(limit: number): void {
@@ -208,7 +254,9 @@ function upsertQueuedIngestTask(
   sourcePath: string,
   folderContext: string,
 ): string {
-  if (queue.length === 0 && activeRuns.size === 0) {
+  // No unfinished work in flight? This is the start of a brand-new batch:
+  // drop the previous batch's finished rows (see resetQueueAccounting).
+  if (!queue.some((task) => task.status !== "done") && activeRuns.size === 0) {
     resetQueueAccounting()
   }
   const normalizedSourcePath = normalizeSourcePathForQueue(sourcePath)
@@ -224,6 +272,8 @@ function upsertQueuedIngestTask(
     pendingOrStopped.status = "pending"
     pendingOrStopped.error = null
     pendingOrStopped.retryCount = 0
+    pendingOrStopped.retryAt = undefined
+    clearCompletionData(pendingOrStopped)
     return pendingOrStopped.id
   }
 
@@ -255,6 +305,7 @@ function upsertQueuedIngestTask(
     retryCount: 0,
   }
   queue.push(task)
+  forgetCompletedForSource(projectId, normalizedSourcePath)
   return task.id
 }
 
@@ -376,6 +427,7 @@ export async function enqueueInactiveProjectBatch(
         existing.status = "pending"
         existing.error = null
         existing.retryCount = 0
+        existing.retryAt = undefined
         existing.folderContext = file.folderContext || existing.folderContext
         ids.push(existing.id)
         continue
@@ -465,8 +517,93 @@ export async function retryTask(taskId: string): Promise<void> {
   task.status = "pending"
   task.error = null
   task.retryCount = 0
+  task.retryAt = undefined
+  clearCompletionData(task)
   await saveQueue(currentProjectPath)
   processNext(currentProjectId)
+}
+
+/**
+ * Rerun a task from the dock's unified rerun button (design doc 需求 3).
+ *
+ * - `failed`/`cancelled`: straight back to pending, with `retryCount`/`retryAt`
+ *   reset so a manual rerun never inherits the previous attempt's backoff.
+ * - `done`: wipe the derived wiki pages + vector chunks for the SOURCE PATH
+ *   (never `task.writtenFiles`, which is session-only and gone after a reload),
+ *   then queue a fresh task at the tail. The finished row is dropped so the
+ *   dock does not show a stale "done" row next to the new one.
+ * - `pending`/`processing`: no-op. The row is already on its way, and a
+ *   concurrent rerun would race the in-flight commit (`ingest-commit-coordinator`
+ *   gives the run exclusive commit rights).
+ *
+ * Returns false when nothing was requeued (unknown/stale id, inactive project,
+ * or an inert status) so the UI can stay quiet.
+ */
+export async function reingestTask(taskId: string): Promise<boolean> {
+  const task = queue.find((t) => t.id === taskId)
+  if (!task) return false
+  if (task.projectId !== currentProjectId) return false
+  if (task.status === "pending" || task.status === "processing") return false
+
+  if (task.status === "failed" || task.status === "cancelled") {
+    task.status = "pending"
+    task.error = null
+    // A manual rerun resets the backoff — it must not wait out a countdown
+    // the user has already decided to override.
+    task.retryCount = 0
+    task.retryAt = undefined
+    clearCompletionData(task)
+    await saveQueue(currentProjectPath)
+    processNext(currentProjectId)
+    return true
+  }
+
+  // Done: clean the derived data before the fresh run can merge into it.
+  // `projectId`/`projectPath` are captured up front: the wipe below (a
+  // project-wide wiki scan + LanceDB deletes) can outlive a project switch,
+  // and every step must keep targeting the project the task came from.
+  const projectId = task.projectId
+  const projectPath = currentProjectPath
+  const sourcePath = task.sourcePath
+  const folderContext = task.folderContext
+  const fullSourcePath = isAbsolutePath(sourcePath)
+    ? normalizePath(sourcePath)
+    : `${projectPath}/${normalizeSourcePathForQueue(sourcePath)}`
+
+  // Both modules import this one (directly or transitively), so they are
+  // loaded lazily to keep the queue free of import cycles.
+  const { runReingestTaskFlow } = await import("@/lib/source-batch-actions")
+  const { deleteSourceFiles } = await import("@/lib/source-lifecycle")
+
+  await runReingestTaskFlow([fullSourcePath], {
+    deleteDerived: (paths) =>
+      // Same per-project mutex the ingest commits hold (runCommit →
+      // withProjectLock(pp)): the cleanup rewrites wiki/index.md and strips
+      // wikilinks/related frontmatter, so racing another task's commit would
+      // interleave read-modify-write cycles and lose updates.
+      withProjectLock(projectPath, () =>
+        deleteSourceFiles(projectPath, paths, {
+          // The raw source stays on disk — only its derived data is wiped.
+          fileAlreadyDeleted: true,
+          logReason: "rerun ingest",
+        }),
+      ),
+    requeue: async (paths) => {
+      // The wipe can take seconds; the user may have switched projects in
+      // the meantime. pauseQueue() empties the in-memory queue, so pushing
+      // now would land the task in the NEW project's queue (and its disk
+      // file) where processNext would never schedule it — a zombie row
+      // inflating the dock badge until the next restore. Drop the rerun.
+      if (currentProjectId !== projectId) return
+      const queuedPath = paths[0] ?? sourcePath
+      forgetCompletedForSource(projectId, queuedPath)
+      upsertQueuedIngestTask(projectId, queuedPath, folderContext)
+      await saveQueue(currentProjectPath)
+      processNext(currentProjectId)
+    },
+  })
+
+  return true
 }
 
 /** Requeue selected failed or cancelled tasks in their existing priority order. */
@@ -483,6 +620,8 @@ export async function retryTasks(taskIds: readonly string[]): Promise<number> {
     task.status = "pending"
     task.error = null
     task.retryCount = 0
+    task.retryAt = undefined
+    clearCompletionData(task)
     requeued += 1
   }
   if (requeued === 0) return 0
@@ -504,6 +643,8 @@ export async function retryAllFailedTasks(): Promise<number> {
     task.status = "pending"
     task.error = null
     task.retryCount = 0
+    task.retryAt = undefined
+    clearCompletionData(task)
     requeued++
   }
 
@@ -553,6 +694,9 @@ export async function cancelTask(taskId: string): Promise<void> {
   const task = queue.find((t) => t.id === taskId)
   if (!task) return
   if (task.projectId !== currentProjectId) return
+  // Done rows live in the queue for in-place display; flipping one to
+  // "cancelled" would corrupt the finished row the dock is showing.
+  if (task.status !== "pending" && task.status !== "processing") return
 
   const wasProcessing = task.status === "processing"
   if (wasProcessing) {
@@ -565,7 +709,6 @@ export async function cancelTask(taskId: string): Promise<void> {
   task.error = null
   if (!queue.some((t) => t.status === "pending" || t.status === "processing")) {
     paused = false
-    clearUsageLimitAutoResume()
   }
   await saveQueue(currentProjectPath)
   console.log(`[Ingest Queue] Cancelled and retained for restart: ${task.sourcePath}`)
@@ -598,7 +741,6 @@ export async function cancelTasks(taskIds: readonly string[]): Promise<number> {
   }
   if (!queue.some((task) => task.status === "pending" || task.status === "processing")) {
     paused = false
-    clearUsageLimitAutoResume()
   }
   await saveQueue(currentProjectPath)
   if (!hadProcessingTask) processNext(currentProjectId)
@@ -705,7 +847,6 @@ export async function discardTasksForSources(
   queue = queue.filter((task) => !targetIds.has(task.id))
   if (!queue.some((task) => task.status === "pending" || task.status === "processing")) {
     paused = false
-    clearUsageLimitAutoResume()
   }
   await saveQueue(currentProjectPath)
   if (!hadProcessingTask) processNext(currentProjectId)
@@ -749,7 +890,6 @@ export async function cancelAllTasks(): Promise<number> {
     cancelled += 1
   }
   paused = false
-  clearUsageLimitAutoResume()
   await saveQueue(currentProjectPath)
   console.log(`[Ingest Queue] Cancelled all and retained: ${cancelled} tasks`)
   if (!hadProcessingTask) processNext(currentProjectId)
@@ -766,7 +906,7 @@ export async function cancelAllTasks(): Promise<number> {
  * switch (pending tasks are picked up by restoreQueue).
  */
 export function pauseProcessing(): void {
-  clearUsageLimitAutoResume()
+  clearRetryTimer()
   paused = true
   const processingTasks = queue.filter(
     (task) => task.projectId === currentProjectId && task.status === "processing",
@@ -789,7 +929,6 @@ export function pauseProcessing(): void {
  * Existing active workers keep their slots until they observe cancellation.
  */
 export function resumeProcessing(): void {
-  clearUsageLimitAutoResume()
   paused = false
   blockedOnLlmConfig = false
   console.log("[Ingest Queue] Resumed")
@@ -826,14 +965,18 @@ export function getQueueSummary(): {
   const processingCount = queue.filter((t) => t.status === "processing").length
   const failed = queue.filter((t) => t.status === "failed").length
   const cancelled = queue.filter((t) => t.status === "cancelled").length
-  const activeTotal = queue.length + completedSinceIdle
+  // Done rows stay inside `queue` (session-only), so the array itself is the
+  // batch total and `completed` counts its done rows — no separate counter to
+  // drift out of sync (the old completedSinceIdle double-counted once done
+  // rows started living in the queue).
+  const completed = queue.filter((t) => t.status === "done").length
   return {
     pending,
     processing: processingCount,
     failed,
     cancelled,
-    completed: completedSinceIdle,
-    total: activeTotal,
+    completed,
+    total: queue.length,
     paused,
     userPaused: paused,
     blockedOnLlmConfig,
@@ -848,7 +991,7 @@ export function getQueueSummary(): {
  */
 export function clearQueueState(): void {
   queueEpoch += 1
-  clearUsageLimitAutoResume()
+  clearRetryTimer()
   for (const run of activeRuns.values()) {
     run.controller.abort()
     run.releaseCommitTurn()
@@ -885,7 +1028,7 @@ export function clearQueueState(): void {
  * Must be `await`ed — the disk flush is async.
  */
 export async function pauseQueue(): Promise<void> {
-  clearUsageLimitAutoResume()
+  clearRetryTimer()
   if (!currentProjectId || !currentProjectPath) {
     // Nothing to pause (no active project)
     return
@@ -964,7 +1107,7 @@ export async function restoreQueue(
   cancelledInFlightTaskIds.clear()
   activeRuns.clear()
   scheduling = false
-  clearUsageLimitAutoResume()
+  clearRetryTimer()
   // Every project loads un-paused. Pause is a current-session control;
   // it does not carry across project switches or app restarts.
   paused = false
@@ -1027,30 +1170,84 @@ export async function restoreQueue(
 
 // ── Processing ────────────────────────────────────────────────────────────
 
-const MAX_RETRIES = 3
-const USAGE_LIMIT_AUTO_RESUME_MS = 15 * 60 * 1000
-let usageLimitResumeTimer: ReturnType<typeof setTimeout> | null = null
+/** Retries allowed on top of the initial attempt (so up to 4 attempts total).
+ *  Exported for UI labels ("n/3") so there is a single source of truth. */
+export const MAX_RETRIES = 3
+/** First retry waits ~3s, then 6s, then 12s (nominal, before jitter). */
+const RETRY_BASE_DELAY_MS = 3_000
+const RETRY_BACKOFF_FACTOR = 2
+/** ±50% jitter so a batch that failed together does not retry in lockstep. */
+const RETRY_JITTER_RATIO = 0.5
 
-function clearUsageLimitAutoResume(): void {
-  if (usageLimitResumeTimer) {
-    clearTimeout(usageLimitResumeTimer)
-    usageLimitResumeTimer = null
+/**
+ * Exponential backoff with jitter for retry number `retryAttempt` (1-based).
+ * Nominal sequence 3s → 6s → 12s; jitter widens it to 1.5–4.5s / 3–9s / 6–18s.
+ */
+export function backoffDelayMs(
+  retryAttempt: number,
+  random: () => number = Math.random,
+): number {
+  const base = RETRY_BASE_DELAY_MS * RETRY_BACKOFF_FACTOR ** (retryAttempt - 1)
+  const jitter = base * RETRY_JITTER_RATIO
+  return base + (random() * 2 - 1) * jitter
+}
+
+/** True when a pending task is allowed to be handed to a worker now. */
+function isSchedulable(task: IngestTask, now: number = Date.now()): boolean {
+  return !task.retryAt || task.retryAt <= now
+}
+
+/** True while a pending task of this project is waiting out a retry backoff
+ *  (retryAt in the future and its run already exited). While this holds, the
+ *  scheduler must NOT hand later tasks to workers: the retrying task owns the
+ *  next slot, and the queue only moves on once its retries are exhausted
+ *  (retry-first semantics — up to MAX_RETRIES retries before the next task
+ *  starts). */
+function hasBackoffWaiter(projectId: string, now: number = Date.now()): boolean {
+  return queue.some((task) =>
+    task.projectId === projectId &&
+    task.status === "pending" &&
+    !activeRuns.has(task.id) &&
+    task.retryAt !== undefined &&
+    task.retryAt > now,
+  )
+}
+
+/** Single module-level timer that wakes `processNext` for the earliest
+ *  backoff-expiring task. `queueEpoch` guards against a switch project. */
+let retryTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearRetryTimer(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer)
+    retryTimer = null
   }
 }
 
-function isUsageLimitError(message: string): boolean {
-  return /\b429\b|rate[_\s-]*limit|usage\s+limit|quota|too many requests/i.test(message)
-}
-
-function scheduleUsageLimitAutoResume(projectId: string): void {
-  if (usageLimitResumeTimer) return
-  usageLimitResumeTimer = setTimeout(() => {
-    usageLimitResumeTimer = null
-    if (currentProjectId !== projectId) return
-    paused = false
-    console.log("[Ingest Queue] Auto-resuming after provider usage limit pause")
-    processNext(projectId)
-  }, USAGE_LIMIT_AUTO_RESUME_MS)
+/** (Re)arm the retry timer for the soonest `retryAt` in this project's queue.
+ *  Idempotent: calling it repeatedly replaces the pending timer instead of
+ *  stacking callbacks, so the multi-worker / finally paths stay safe. Armed
+ *  even when other runnable tasks exist: under retry-first scheduling those
+ *  tasks are HELD until the backoff expires, so this timer is the only thing
+ *  that will wake the scheduler. */
+function scheduleRetryTimer(projectId: string): void {
+  clearRetryTimer()
+  const now = Date.now()
+  let earliest = Number.POSITIVE_INFINITY
+  for (const task of queue) {
+    if (task.projectId !== projectId || task.status !== "pending") continue
+    if (activeRuns.has(task.id)) continue
+    if (task.retryAt === undefined) continue
+    if (task.retryAt < earliest) earliest = task.retryAt
+  }
+  if (!Number.isFinite(earliest)) return
+  const epoch = queueEpoch
+  retryTimer = setTimeout(() => {
+    retryTimer = null
+    if (currentProjectId !== projectId || queueEpoch !== epoch) return
+    if (paused) return
+    void processNext(projectId)
+  }, Math.max(0, earliest - now))
 }
 
 async function onQueueDrained(projectId: string, projectPath: string, epoch: number): Promise<void> {
@@ -1089,6 +1286,8 @@ async function runTask(
   const trackWrittenFile = (relativePath: string): void => {
     if (!run.writtenFiles.includes(relativePath)) run.writtenFiles.push(relativePath)
   }
+  /** Failure text handed to the trace so a failed step shows why. */
+  let traceError: string | undefined
 
   try {
     const writtenFiles = await autoIngest(
@@ -1098,7 +1297,7 @@ async function runTask(
       run.controller.signal,
       task.folderContext,
       trackWrittenFile,
-      { runCommit },
+      { runCommit, traceTaskId: task.id },
     )
     if (currentProjectId !== projectId || run.epoch !== queueEpoch) return
     run.writtenFiles = writtenFiles
@@ -1108,14 +1307,22 @@ async function runTask(
       // Written paths may be pre-existing pages that were merged in place.
       // Without a reliable old-content snapshot, deleting them would be data
       // loss. Keep completed atomic writes and let a retry converge via merge.
+      traceError = "Ingest cancelled"
       await saveQueue(projectPath)
       return
     }
     if (writtenFiles.length === 0) throw new Error("Ingest produced no output files")
 
     cancelledInFlightTaskIds.delete(task.id)
-    queue = queue.filter((candidate) => candidate.id !== task.id)
-    completedSinceIdle++
+    // Mark the task done IN PLACE so the dock keeps rendering the row at its
+    // enqueue position (green check + "done" tag + hover details). Done rows
+    // are filtered from `saveQueue`, so they never round-trip through disk —
+    // the documented session-only contract.
+    task.status = "done"
+    task.error = null
+    task.retryAt = undefined
+    task.writtenFiles = [...writtenFiles]
+    task.completedAt = Date.now()
     processedSinceDrain = true
     await saveQueue(projectPath)
     console.log(`[Ingest Queue] Done: ${task.sourcePath}`)
@@ -1123,6 +1330,7 @@ async function runTask(
     if (currentProjectId !== projectId || run.epoch !== queueEpoch) return
     const currentTask = queue.find((candidate) => candidate.id === task.id)
     if (cancelledInFlightTaskIds.delete(task.id) || currentTask?.status === "cancelled") {
+      traceError = "Ingest cancelled"
       await saveQueue(projectPath)
       return
     }
@@ -1132,6 +1340,7 @@ async function runTask(
     }
 
     const message = err instanceof Error ? err.message : String(err)
+    traceError = message
     if (
       err instanceof Error
       && "nonRetryable" in err
@@ -1143,37 +1352,28 @@ async function runTask(
       console.log(`[Ingest Queue] Failed without retry: ${task.sourcePath} — ${message}`)
       return
     }
-    if (isUsageLimitError(message)) {
-      task.status = "pending"
-      task.error = `Paused after provider usage limit: ${message}`
-      paused = true
-      for (const [taskId, activeRun] of activeRuns) {
-        if (taskId === task.id) continue
-        const sibling = queue.find((candidate) => candidate.id === taskId)
-        if (sibling?.projectId !== projectId || sibling.status !== "processing") continue
-        sibling.status = "pending"
-        sibling.error = `Paused after provider usage limit: ${message}`
-        activeRun.controller.abort()
-      }
-      await saveQueue(projectPath)
-      scheduleUsageLimitAutoResume(projectId)
-      console.log(
-        `[Ingest Queue] Paused after provider usage limit; will retry automatically in ${Math.round(USAGE_LIMIT_AUTO_RESUME_MS / 60000)} minutes: ${message}`,
-      )
-      return
-    }
-
-    task.retryCount++
     task.error = message
     if (task.retryCount >= MAX_RETRIES) {
       task.status = "failed"
-      console.log(`[Ingest Queue] Failed (${task.retryCount}x): ${task.sourcePath} — ${message}`)
+      task.retryAt = undefined
+      console.log(`[Ingest Queue] Failed after ${MAX_RETRIES} retries: ${task.sourcePath} — ${message}`)
     } else {
+      // Per-task exponential backoff instead of an immediate requeue: the
+      // scheduler only picks this task up once `retryAt` has passed, and the
+      // other queued tasks keep going meanwhile (no queue-wide pause, even
+      // for 429s — a burned quota must not stall unrelated work).
+      task.retryCount += 1
       task.status = "pending"
-      console.log(`[Ingest Queue] Error (retry ${task.retryCount}/${MAX_RETRIES}): ${task.sourcePath} — ${message}`)
+      task.retryAt = Date.now() + backoffDelayMs(task.retryCount)
+      console.log(
+        `[Ingest Queue] Error (retry ${task.retryCount}/${MAX_RETRIES} in ${Math.max(0, Math.round((task.retryAt - Date.now()) / 1000))}s): ${task.sourcePath} — ${message}`,
+      )
     }
     await saveQueue(projectPath)
   } finally {
+    // Close the live trace on every exit path (done / failed / cancelled /
+    // project switch). Steps the pipeline never reached stay `pending`.
+    useTaskTraceStore.getState().finishTrace(task.id, traceError)
     run.releaseCommitTurn()
     if (activeRuns.get(task.id) === run) activeRuns.delete(task.id)
     if (currentProjectId === projectId && run.epoch === queueEpoch && !paused) processNext(projectId)
@@ -1213,6 +1413,7 @@ async function startTask(projectId: string, task: IngestTask): Promise<boolean> 
     completion: Promise.resolve(),
   }
   task.status = "processing"
+  task.retryAt = undefined
   activeRuns.set(task.id, run)
   await saveQueue(projectPath)
   if (currentProjectId !== projectId || run.epoch !== queueEpoch) {
@@ -1247,10 +1448,17 @@ async function processNext(projectId: string): Promise<void> {
   scheduling = true
   try {
     while (activeRuns.size < workerLimit && currentProjectId === projectId && !paused && !blockedOnLlmConfig) {
+      // Retry-first scheduling: a task sitting out its retry backoff owns the
+      // next worker slot — later tasks must not jump ahead of its retry. The
+      // retry timer wakes this loop once the backoff expires.
+      if (hasBackoffWaiter(projectId)) break
+      // `retryAt` in the future means this task is sitting out a backoff
+      // window; skip it instead of burning a worker slot on it.
       const next = queue.find((task) =>
         task.projectId === projectId &&
         task.status === "pending" &&
-        !activeRuns.has(task.id)
+        !activeRuns.has(task.id) &&
+        isSchedulable(task)
       )
       if (!next) break
       if (!(await startTask(projectId, next))) break
@@ -1259,28 +1467,47 @@ async function processNext(projectId: string): Promise<void> {
     const hasRunnablePending = queue.some((task) =>
       task.projectId === projectId &&
       task.status === "pending" &&
-      !activeRuns.has(task.id)
+      !activeRuns.has(task.id) &&
+      isSchedulable(task)
     )
     if (activeRuns.size === 0 && !hasRunnablePending) {
-      const pathAtDrain = currentProjectPath
-      onQueueDrained(projectId, pathAtDrain, epoch).catch((err) =>
-        console.error("[Ingest Queue] sweep failed:", err)
+      // A pending task still waiting out its backoff must not trigger the
+      // drain sweep — the batch is not finished, it is retrying.
+      const hasWaitingRetry = queue.some((task) =>
+        task.projectId === projectId &&
+        task.status === "pending" &&
+        !activeRuns.has(task.id)
       )
+      if (!hasWaitingRetry) {
+        const pathAtDrain = currentProjectPath
+        onQueueDrained(projectId, pathAtDrain, epoch).catch((err) =>
+          console.error("[Ingest Queue] sweep failed:", err)
+        )
+      }
     }
   } finally {
     scheduling = false
     const hasRunnable = queue.some((task) =>
       task.projectId === projectId &&
       task.status === "pending" &&
-      !activeRuns.has(task.id)
+      !activeRuns.has(task.id) &&
+      isSchedulable(task)
     )
     const hasAnyPending = queue.some((task) =>
       task.projectId === projectId && task.status === "pending"
     )
     const needsDrain = processedSinceDrain && activeRuns.size === 0 && !hasAnyPending
     const hasWorkerCapacity = activeRuns.size < workerLimit
-    if (currentProjectId === projectId && !paused && !blockedOnLlmConfig && ((hasWorkerCapacity && hasRunnable) || needsDrain)) {
+    // While a retry backoff holds the queue, runnable tasks must NOT be
+    // re-kicked (that would spin this microtask loop forever) — arm the
+    // retry timer instead; it wakes processNext when the backoff expires.
+    const retryHold = hasBackoffWaiter(projectId)
+    if (currentProjectId === projectId && !paused && !blockedOnLlmConfig && ((hasWorkerCapacity && hasRunnable && !retryHold) || needsDrain)) {
       queueMicrotask(() => void processNext(projectId))
+    } else if (currentProjectId === projectId && !paused && hasAnyPending) {
+      // Everything left is waiting on a backoff window: wake up once the
+      // earliest one expires (single idempotent timer per module).
+      scheduleRetryTimer(projectId)
     }
   }
 }

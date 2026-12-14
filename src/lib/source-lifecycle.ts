@@ -4,7 +4,9 @@ import {
   deleteFile,
   fileExists,
   getFileSize,
+  importSourceFolderFiles,
   listDirectory,
+  listExternalTree,
   readFile,
   writeFile,
   writeFileBase64,
@@ -91,12 +93,6 @@ function flattenFiles(nodes: FileNode[]): FileNode[] {
     }
   }
   return files
-}
-
-function parentPath(path: string): string {
-  const normalized = normalizePath(path)
-  const index = normalized.lastIndexOf("/")
-  return index > 0 ? normalized.slice(0, index) : ""
 }
 
 function stripTrailingSlash(path: string): string {
@@ -260,7 +256,7 @@ export async function enqueueSourceIngest(
   project: WikiProject,
   sourcePaths: string[],
   llmConfig: LlmConfig,
-  options: { sourceRoot?: string; rootContext?: string; parsingConcurrency?: number } = {},
+  options: { sourceRoot?: string; rootContext?: string } = {},
 ): Promise<string[]> {
   // Extraction can be expensive (OCR and Office parsers in particular).
   // Do not parse a batch that cannot proceed to ingest because no usable
@@ -280,8 +276,9 @@ export async function enqueueSourceIngest(
       ),
     }))
   if (files.length === 0) return []
-  const parsingConcurrency = options.parsingConcurrency
-    ?? normalizeSourceWatchConfig(useWikiStore.getState().sourceWatchConfig).parsingConcurrency
+  // Single global source (design doc 需求 5): every import path — watcher,
+  // manual, scheduled — reads the same setting instead of passing its own.
+  const parsingConcurrency = useWikiStore.getState().generalConfig.parsingConcurrency
   await preprocessSourceFiles(files.map((file) => file.sourcePath), parsingConcurrency)
   return enqueueBatch(project.id, files)
 }
@@ -293,6 +290,20 @@ export type SourceImportSkipReason =
   | "unreadable"
   | "copy-failed"
   | "sensitive-config"
+
+const KNOWN_IMPORT_SKIP_REASONS: ReadonlySet<string> = new Set<SourceImportSkipReason>([
+  "unsupported-type",
+  "excluded",
+  "too-large",
+  "unreadable",
+  "copy-failed",
+  "sensitive-config",
+])
+
+/** Server copy results carry a plain `string` reason — never trust the cast. */
+function coerceImportSkipReason(reason: unknown): SourceImportSkipReason {
+  return KNOWN_IMPORT_SKIP_REASONS.has(reason as string) ? (reason as SourceImportSkipReason) : "copy-failed"
+}
 
 export interface SkippedSourceImport {
   name: string
@@ -367,9 +378,7 @@ export async function importSourceFiles(
     }
   }
 
-  await enqueueSourceIngest(project, importedPaths, llmConfig, {
-    parsingConcurrency: cfg.parsingConcurrency,
-  })
+  await enqueueSourceIngest(project, importedPaths, llmConfig)
 
   return { imported: importedPaths, skipped }
 }
@@ -429,9 +438,7 @@ export async function importBrowserFiles(
     }
   }
 
-  await enqueueSourceIngest(project, importedPaths, llmConfig, {
-    parsingConcurrency: cfg.parsingConcurrency,
-  })
+  await enqueueSourceIngest(project, importedPaths, llmConfig)
 
   return { imported: importedPaths, skipped }
 }
@@ -462,18 +469,17 @@ export async function importSourceFolder(
   const destDir = `${pp}/raw/sources/${folderName}`
   const cfg = normalizeSourceWatchConfig(sourceWatchConfig)
   const maxBytes = cfg.maxFileSizeMb * 1024 * 1024
-  const allowedFiles: string[] = []
   const skipped: SkippedSourceImport[] = []
-  // include hidden: a user importing a folder into raw/sources may
-  // legitimately want dotfolder notes. Config-like files under known
-  // agent/tool config folders are still filtered before copy so API
-  // keys / tool config do not enter ingest.
-  const sourceFiles = flattenFiles(await listDirectory(selectedFolder, true))
+  // Both the listing and the copy must reach folders OUTSIDE every known
+  // project — the whole point of the feature — so they use the dedicated
+  // import endpoints instead of the project-scoped /fs bridge. The tree
+  // listing carries per-file sizes, replacing the old per-file stat calls.
+  const sourceFiles = flattenFiles(await listExternalTree(sourceRoot))
 
+  const allowedRelatives: string[] = []
   for (const file of sourceFiles) {
     const relativeSourcePath = getRelativePath(file.path, sourceRoot)
     const displayName = relativeSourcePath || file.name
-    const destPath = `${destDir}/${relativeSourcePath}`
     const relPath = `raw/sources/${folderName}/${relativeSourcePath}`
     if (isSensitiveConfigSourceFile(file.path)) {
       skipped.push({ name: displayName, reason: "sensitive-config" })
@@ -483,40 +489,49 @@ export async function importSourceFolder(
       skipped.push({ name: displayName, reason: "excluded" })
       continue
     }
-    try {
-      const size = await getFileSize(file.path)
-      if (size > maxBytes) {
-        skipped.push({ name: displayName, reason: "too-large", detail: formatMegabytes(size) })
-        continue
-      }
-    } catch (err) {
-      skipped.push({ name: displayName, reason: "unreadable", detail: errorDetail(err) })
+    // The external tree listing omits `size` when the server could not stat
+    // the file (see source_import.py). Treat an unknown size as unreadable
+    // instead of defaulting to 0, which would bypass the max-size filter.
+    if (file.size == null) {
+      skipped.push({ name: displayName, reason: "unreadable" })
       continue
     }
-    try {
-      const parent = parentPath(destPath)
-      if (parent) await createDirectory(parent)
-      await copyFile(file.path, destPath)
-      allowedFiles.push(destPath)
-    } catch (err) {
-      console.error(`Failed to import ${displayName}:`, err)
-      skipped.push({ name: displayName, reason: "copy-failed", detail: errorDetail(err) })
+    if (file.size > maxBytes) {
+      skipped.push({ name: displayName, reason: "too-large", detail: formatMegabytes(file.size) })
+      continue
+    }
+    allowedRelatives.push(relativeSourcePath)
+  }
+
+  // Natural order decided BEFORE the copy: the server preserves request
+  // order for successful files, so the imported list below is already
+  // naturally sorted without a second pass over mixed server paths.
+  allowedRelatives.sort((a, b) => naturalCompare(a, b))
+
+  const imported: string[] = []
+  if (allowedRelatives.length > 0) {
+    const copy = await importSourceFolderFiles(project.id, sourceRoot, folderName, allowedRelatives)
+    const failed = new Set(copy.skipped.map((entry) => entry.name))
+    for (const entry of copy.skipped) {
+      skipped.push({
+        name: entry.name,
+        reason: coerceImportSkipReason(entry.reason),
+        detail: entry.detail,
+      })
+    }
+    for (const relative of allowedRelatives) {
+      if (!failed.has(relative)) imported.push(`${destDir}/${relative}`)
     }
   }
 
-  const naturallyOrderedFiles = [...allowedFiles].sort((a, b) =>
-    naturalCompare(getRelativePath(a, destDir), getRelativePath(b, destDir)),
-  )
-
   if (hasUsableLlm(getTaskLlmConfig("ingest", llmConfig))) {
-    await enqueueSourceIngest(project, naturallyOrderedFiles, llmConfig, {
+    await enqueueSourceIngest(project, imported, llmConfig, {
       sourceRoot: destDir,
       rootContext: folderName,
-      parsingConcurrency: cfg.parsingConcurrency,
     })
   }
 
-  return { imported: naturallyOrderedFiles, skipped }
+  return { imported, skipped }
 }
 
 export async function deleteSourceFile(

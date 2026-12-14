@@ -101,6 +101,57 @@ export async function copyFile(
   return invoke("copy_file", { source, destination })
 }
 
+/**
+ * List an ARBITRARY folder tree (hidden entries included, per-file `size`
+ * attached). The generic `listDirectory` goes through the `/fs` bridge,
+ * which rejects anything outside a known project; folder import must read
+ * the folder the user just picked in the native dialog, so it uses the
+ * dedicated `/import-source/tree` endpoint instead. Names/sizes only —
+ * no file content is served.
+ */
+export async function listExternalTree(
+  path: string,
+  maxDepth?: number
+): Promise<FileNode[]> {
+  // The transport's invoke case already unwraps the `{ok, nodes}` envelope
+  // and returns the bare array — do NOT unwrap a second time here (that
+  // double-unwrap shipped once and made every folder import die with
+  // "nodes is not iterable").
+  const body = await invoke<FileNode[] | { ok: boolean; nodes: FileNode[] }>(
+    "list_external_tree",
+    { path, maxDepth }
+  )
+  if (Array.isArray(body)) return body
+  return Array.isArray(body?.nodes) ? body.nodes : []
+}
+
+export interface FolderImportCopyResult {
+  imported: string[]
+  skipped: Array<{ name: string; reason: string; detail?: string }>
+}
+
+/**
+ * Copy a batch of relative files from an external folder into the current
+ * project's `raw/sources/<folderName>/` via the dedicated import endpoint
+ * (`POST /projects/{id}/sources/import-folder`). The server validates that
+ * `sourceFolder` is an existing directory outside the project and that every
+ * relative path stays inside it; filtering happened client-side before this
+ * call.
+ */
+export async function importSourceFolderFiles(
+  projectId: string,
+  sourceFolder: string,
+  folderName: string,
+  files: string[]
+): Promise<FolderImportCopyResult> {
+  return invoke<FolderImportCopyResult>("import_source_folder_files", {
+    projectId,
+    sourceFolder,
+    folderName,
+    files,
+  })
+}
+
 export async function copyDirectory(
   source: string,
   destination: string

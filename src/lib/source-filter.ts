@@ -15,15 +15,29 @@ export function isHiddenRawSourceEntryName(name: string): boolean {
   return HIDDEN_SOURCE_ENTRY_NAMES.has(name)
 }
 
-export function filterRawSourceTree(nodes: FileNode[]): FileNode[] {
+export interface RawSourceFilterOptions {
+  /**
+   * Predicate marking paths that were removed from the source library
+   * (see `lib/removed-sources.ts`). Removed files stay on disk but must not
+   * show up in the tree — including empty folders left behind.
+   */
+  isRemovedPath?: (path: string) => boolean
+}
+
+export function filterRawSourceTree(
+  nodes: FileNode[],
+  options: RawSourceFilterOptions = {},
+): FileNode[] {
+  const isRemoved = options.isRemovedPath
   return nodes
     .filter((node) =>
       !isHiddenRawSourceEntryName(node.name) &&
+      !(isRemoved?.(node.path) ?? false) &&
       (node.is_dir || !isSensitiveConfigSourceFile(node.path))
     )
     .map((node) => {
       if (!node.is_dir) return node
-      return { ...node, children: filterRawSourceTree(node.children ?? []) }
+      return { ...node, children: filterRawSourceTree(node.children ?? [], options) }
     })
     .filter((node) => !node.is_dir || (node.children && node.children.length > 0))
 }

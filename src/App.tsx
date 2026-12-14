@@ -398,6 +398,13 @@ function App() {
         }
         const savedGeneral = await loadGeneralConfig()
         useWikiStore.getState().setGeneralConfig(savedGeneral)
+        // Global ingest concurrency (design doc 需求 5): applied at startup so
+        // a restored queue never runs at the module default until the first
+        // project switch. No per-project override exists any more.
+        {
+          const { setIngestWorkerLimit } = await import("@/lib/ingest-queue")
+          setIngestWorkerLimit(savedGeneral.ingestConcurrency)
+        }
         try {
           await invoke<string>("set_close_behavior", { value: savedGeneral.closeBehavior })
         } catch (err) {
@@ -478,19 +485,20 @@ function App() {
       useWikiStore.getState().bumpDataVersion()
       await saveLastProject(proj)
 
-      // Apply the project-specific worker limit before restoring its queue so
-      // newly enqueued tasks never start with another project's concurrency.
+      // Ingest concurrency is global now (design doc 需求 5 / E6): a project
+      // switch only reloads the watch config, it never restores a per-project
+      // worker limit. Re-assert the global value so a previously switched
+      // project cannot leave a stale limit behind.
       const { setIngestWorkerLimit } = await import("@/lib/ingest-queue")
+      setIngestWorkerLimit(useWikiStore.getState().generalConfig.ingestConcurrency)
       try {
         const config = await loadSourceWatchConfig(proj.id)
         if (!isCurrentProject(proj)) return
         useWikiStore.getState().setSourceWatchConfig(config)
-        setIngestWorkerLimit(config.ingestConcurrency)
       } catch (err) {
-        console.error("Failed to load ingest concurrency:", err)
+        console.error("Failed to load source watch config:", err)
         if (!isCurrentProject(proj)) return
         useWikiStore.getState().setSourceWatchConfig(DEFAULT_SOURCE_WATCH_CONFIG)
-        setIngestWorkerLimit(DEFAULT_SOURCE_WATCH_CONFIG.ingestConcurrency)
       }
 
       // Restore ingest queue (resume interrupted tasks). Keyed by the

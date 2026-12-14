@@ -27,6 +27,7 @@ import {
   enqueueInactiveProjectBatch,
 } from "@/lib/ingest-queue"
 import { isPathAllowedBySourceWatch, normalizeSourceWatchConfig } from "@/lib/source-watch-config"
+import { loadRemovedSources, isRemovedSourceSync } from "@/lib/removed-sources"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { getRecentProjects, loadSourceWatchConfig } from "@/lib/project-store"
 
@@ -253,10 +254,17 @@ async function processFileChangeBatch(
   if (handledChangeTaskKeys.size > 4096) {
     handledChangeTaskKeys = new Set([...handledChangeTaskKeys].slice(-2048))
   }
+  // Removed sources stay on disk by design: the watcher must not treat their
+  // disappearance from the library as an external delete, nor auto-ingest them
+  // again. Load the exclusion list once per batch (cached per project).
+  await loadRemovedSources(project.path).catch((err) => {
+    console.warn("[file-sync] failed to load removed sources:", err)
+  })
   if (!refreshActiveProject) {
     const deletedSources = tasks
       .filter((task) => task.kind === "deleted" && isRawSourcePathForCascade(task.path))
       .map((task) => task.path)
+      .filter((path) => !isRemovedSourceSync(project.path, path))
     await discardInactiveProjectTasksForSources(project.id, project.path, deletedSources)
   }
   const movedTaskIds = await migrateUnchangedSourceMoves(project, tasks)
@@ -348,6 +356,9 @@ async function enqueueRawSourceChanges(
     .filter((task) => task.kind === "created" || task.kind === "modified")
     .map((task) => task.path)
     .filter(isIngestableRawSource)
+    // A removed source is out of the library; re-appearing on disk (touch,
+    // re-save) must not silently bring it back into the ingest queue.
+    .filter((rel) => !isRemovedSourceSync(project.path, rel))
 
   const paths = candidates.filter((rel) => isPathAllowedBySourceWatch(rel, config))
 
@@ -355,9 +366,7 @@ async function enqueueRawSourceChanges(
 
   try {
     if (activeProject) {
-      await enqueueSourceIngest(project, paths, useWikiStore.getState().llmConfig, {
-        parsingConcurrency: config.parsingConcurrency,
-      })
+      await enqueueSourceIngest(project, paths, useWikiStore.getState().llmConfig)
     } else {
       await enqueueInactiveProjectBatch(
         project.id,
@@ -393,7 +402,11 @@ async function cleanupDeletedFiles(project: WikiProject, tasks: FileChangeTask[]
 
   if (deleted.length === 0) return
 
-  const rawSources = deleted.filter(isRawSourcePathForCascade)
+  const rawSources = deleted
+    .filter(isRawSourcePathForCascade)
+    // A removed source is already stripped of its derived data; an external
+    // delete of that file is not an event the wiki cares about.
+    .filter((path) => !isRemovedSourceSync(project.path, path))
   const wikiPages = deleted.filter(isWikiPageForCascade)
 
   let deletedWikiIds = new Set<string>()

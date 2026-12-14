@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   fileExists: vi.fn(),
   getFileSize: vi.fn(),
   listDirectory: vi.fn(),
+  listExternalTree: vi.fn(),
+  importSourceFolderFiles: vi.fn(),
   preprocessFile: vi.fn(),
   enqueueBatch: vi.fn(),
 }))
@@ -21,6 +23,8 @@ vi.mock("@/commands/fs", async () => {
     fileExists: mocks.fileExists,
     getFileSize: mocks.getFileSize,
     listDirectory: mocks.listDirectory,
+    listExternalTree: mocks.listExternalTree,
+    importSourceFolderFiles: mocks.importSourceFolderFiles,
     preprocessFile: mocks.preprocessFile,
   }
 })
@@ -45,6 +49,8 @@ beforeEach(() => {
   mocks.fileExists.mockResolvedValue(false)
   mocks.getFileSize.mockResolvedValue(1024)
   mocks.listDirectory.mockResolvedValue([])
+  mocks.listExternalTree.mockResolvedValue([])
+  mocks.importSourceFolderFiles.mockResolvedValue({ imported: [], skipped: [] })
   mocks.preprocessFile.mockResolvedValue("")
   mocks.enqueueBatch.mockResolvedValue(["task"])
 })
@@ -85,15 +91,15 @@ describe("source-lifecycle path helpers", () => {
   })
 
   it("applies source watch exclusions during folder import before preprocess and ingest", async () => {
-    mocks.listDirectory.mockResolvedValue([
-      { name: "keep.md", path: "/external/imported/keep.md", is_dir: false },
-      { name: "config.json", path: "/external/imported/config.json", is_dir: false },
+    mocks.listExternalTree.mockResolvedValue([
+      { name: "keep.md", path: "/external/imported/keep.md", is_dir: false, size: 1024 },
+      { name: "config.json", path: "/external/imported/config.json", is_dir: false, size: 1024 },
       {
         name: "drafts",
         path: "/external/imported/drafts",
         is_dir: true,
         children: [
-          { name: "skip.md", path: "/external/imported/drafts/skip.md", is_dir: false },
+          { name: "skip.md", path: "/external/imported/drafts/skip.md", is_dir: false, size: 1024 },
         ],
       },
     ])
@@ -113,8 +119,6 @@ describe("source-lifecycle path helpers", () => {
         enabled: true,
         autoIngest: true,
         persistExtractedMarkdown: false,
-        parsingConcurrency: 2,
-        ingestConcurrency: 1,
         includeExtensions: ["md"],
         excludeExtensions: ["json"],
         excludeDirs: ["drafts"],
@@ -124,10 +128,15 @@ describe("source-lifecycle path helpers", () => {
     )
 
     expect(copied.imported).toEqual(["/project/raw/sources/imported/keep.md"])
-    expect(mocks.copyFile).toHaveBeenCalledTimes(1)
-    expect(mocks.copyFile).toHaveBeenCalledWith("/external/imported/keep.md", "/project/raw/sources/imported/keep.md")
-    expect(mocks.copyFile).not.toHaveBeenCalledWith("/external/imported/config.json", expect.anything())
-    expect(mocks.copyFile).not.toHaveBeenCalledWith("/external/imported/drafts/skip.md", expect.anything())
+    expect(mocks.listExternalTree).toHaveBeenCalledWith("/external/imported")
+    expect(mocks.importSourceFolderFiles).toHaveBeenCalledTimes(1)
+    expect(mocks.importSourceFolderFiles).toHaveBeenCalledWith(
+      "p1",
+      "/external/imported",
+      "imported",
+      ["keep.md"],
+    )
+    expect(mocks.copyFile).not.toHaveBeenCalled()
     expect(mocks.deleteFile).not.toHaveBeenCalled()
     expect(mocks.preprocessFile).toHaveBeenCalledOnce()
     expect(mocks.preprocessFile).toHaveBeenCalledWith("/project/raw/sources/imported/keep.md")
@@ -140,14 +149,14 @@ describe("source-lifecycle path helpers", () => {
   })
 
   it("does not import config-like files from hidden tool folders", async () => {
-    mocks.listDirectory.mockResolvedValue([
+    mocks.listExternalTree.mockResolvedValue([
       {
         name: ".claude",
         path: "/external/imported/.claude",
         is_dir: true,
         children: [
-          { name: "settings.json", path: "/external/imported/.claude/settings.json", is_dir: false },
-          { name: "research.md", path: "/external/imported/.claude/research.md", is_dir: false },
+          { name: "settings.json", path: "/external/imported/.claude/settings.json", is_dir: false, size: 1024 },
+          { name: "research.md", path: "/external/imported/.claude/research.md", is_dir: false, size: 1024 },
         ],
       },
       {
@@ -155,7 +164,7 @@ describe("source-lifecycle path helpers", () => {
         path: "/external/imported/.codex",
         is_dir: true,
         children: [
-          { name: "config.yaml", path: "/external/imported/.codex/config.yaml", is_dir: false },
+          { name: "config.yaml", path: "/external/imported/.codex/config.yaml", is_dir: false, size: 1024 },
         ],
       },
     ])
@@ -175,8 +184,6 @@ describe("source-lifecycle path helpers", () => {
         enabled: true,
         autoIngest: true,
         persistExtractedMarkdown: false,
-        parsingConcurrency: 2,
-        ingestConcurrency: 1,
         includeExtensions: ["json", "yaml", "md"],
         excludeExtensions: [],
         excludeDirs: [],
@@ -186,13 +193,12 @@ describe("source-lifecycle path helpers", () => {
     )
 
     expect(copied.imported).toEqual(["/project/raw/sources/imported/.claude/research.md"])
-    expect(mocks.copyFile).toHaveBeenCalledTimes(1)
-    expect(mocks.copyFile).toHaveBeenCalledWith(
-      "/external/imported/.claude/research.md",
-      "/project/raw/sources/imported/.claude/research.md",
+    expect(mocks.importSourceFolderFiles).toHaveBeenCalledWith(
+      "p1",
+      "/external/imported",
+      "imported",
+      [".claude/research.md"],
     )
-    expect(mocks.copyFile).not.toHaveBeenCalledWith("/external/imported/.claude/settings.json", expect.anything())
-    expect(mocks.copyFile).not.toHaveBeenCalledWith("/external/imported/.codex/config.yaml", expect.anything())
   })
 
   it("rejects importing the project folder or folders inside it", async () => {
@@ -226,8 +232,8 @@ describe("source-lifecycle path helpers", () => {
       ),
     ).rejects.toThrow("Cannot import the project folder")
 
-    expect(mocks.listDirectory).not.toHaveBeenCalled()
-    expect(mocks.copyFile).not.toHaveBeenCalled()
+    expect(mocks.listExternalTree).not.toHaveBeenCalled()
+    expect(mocks.importSourceFolderFiles).not.toHaveBeenCalled()
   })
 
   it("filters single-file imports using the original source path before copying", async () => {
@@ -246,8 +252,6 @@ describe("source-lifecycle path helpers", () => {
         enabled: true,
         autoIngest: true,
         persistExtractedMarkdown: false,
-        parsingConcurrency: 2,
-        ingestConcurrency: 1,
         includeExtensions: ["md"],
         excludeExtensions: [],
         excludeDirs: ["drafts"],
@@ -284,8 +288,6 @@ describe("source-lifecycle path helpers", () => {
         enabled: true,
         autoIngest: true,
         persistExtractedMarkdown: false,
-        parsingConcurrency: 2,
-        ingestConcurrency: 1,
         includeExtensions: ["md", "pdf"],
         excludeExtensions: [],
         excludeDirs: [],
@@ -348,10 +350,10 @@ describe("source-lifecycle path helpers", () => {
   })
 
   it("naturally orders imported folder files before enqueueing ingest tasks", async () => {
-    mocks.listDirectory.mockResolvedValue([
-      { name: "10.md", path: "/external/imported/10.md", is_dir: false },
-      { name: "2.md", path: "/external/imported/2.md", is_dir: false },
-      { name: "1.md", path: "/external/imported/1.md", is_dir: false },
+    mocks.listExternalTree.mockResolvedValue([
+      { name: "10.md", path: "/external/imported/10.md", is_dir: false, size: 1024 },
+      { name: "2.md", path: "/external/imported/2.md", is_dir: false, size: 1024 },
+      { name: "1.md", path: "/external/imported/1.md", is_dir: false, size: 1024 },
     ])
 
     const copied = await importSourceFolder(
@@ -369,8 +371,6 @@ describe("source-lifecycle path helpers", () => {
         enabled: true,
         autoIngest: true,
         persistExtractedMarkdown: false,
-        parsingConcurrency: 2,
-        ingestConcurrency: 1,
         includeExtensions: ["md"],
         excludeExtensions: [],
         excludeDirs: [],
@@ -379,6 +379,12 @@ describe("source-lifecycle path helpers", () => {
       },
     )
 
+    expect(mocks.importSourceFolderFiles).toHaveBeenCalledWith(
+      "p1",
+      "/external/imported",
+      "imported",
+      ["1.md", "2.md", "10.md"],
+    )
     expect(copied.imported).toEqual([
       "/project/raw/sources/imported/1.md",
       "/project/raw/sources/imported/2.md",
@@ -418,8 +424,6 @@ describe("source import skip reporting", () => {
       enabled: true,
       autoIngest: true,
       persistExtractedMarkdown: false,
-      parsingConcurrency: 2,
-      ingestConcurrency: 1,
       includeExtensions: [],
       excludeExtensions: [],
       excludeDirs: [],
@@ -537,14 +541,11 @@ describe("source import skip reporting", () => {
   })
 
   it("reports files a folder import left behind", async () => {
-    mocks.listDirectory.mockResolvedValue([
-      { name: "keep.md", path: "/external/imported/keep.md", is_dir: false },
-      { name: "huge.pdf", path: "/external/imported/huge.pdf", is_dir: false },
-      { name: "notes.py", path: "/external/imported/notes.py", is_dir: false },
+    mocks.listExternalTree.mockResolvedValue([
+      { name: "keep.md", path: "/external/imported/keep.md", is_dir: false, size: 1024 },
+      { name: "huge.pdf", path: "/external/imported/huge.pdf", is_dir: false, size: 149696996 },
+      { name: "notes.py", path: "/external/imported/notes.py", is_dir: false, size: 1024 },
     ])
-    mocks.getFileSize.mockImplementation(async (path: string) =>
-      path.endsWith("huge.pdf") ? 149696996 : 1024,
-    )
 
     const result = await importSourceFolder(
       project,
@@ -558,22 +559,29 @@ describe("source import skip reporting", () => {
       { name: "huge.pdf", reason: "too-large", detail: "142.8 MB" },
       { name: "notes.py", reason: "excluded" },
     ])
+    expect(mocks.importSourceFolderFiles).toHaveBeenCalledWith(
+      "p1",
+      "/external/imported",
+      "imported",
+      ["keep.md"],
+    )
   })
 
   it("continues a folder import after one nested file cannot be copied", async () => {
-    mocks.listDirectory.mockResolvedValue([
+    mocks.listExternalTree.mockResolvedValue([
       {
         name: "nested",
         path: "/external/imported/nested",
         is_dir: true,
         children: [
-          { name: "locked.md", path: "/external/imported/nested/locked.md", is_dir: false },
+          { name: "locked.md", path: "/external/imported/nested/locked.md", is_dir: false, size: 1024 },
         ],
       },
-      { name: "keep.md", path: "/external/imported/keep.md", is_dir: false },
+      { name: "keep.md", path: "/external/imported/keep.md", is_dir: false, size: 1024 },
     ])
-    mocks.copyFile.mockImplementation(async (source: string) => {
-      if (source.endsWith("locked.md")) throw new Error("EACCES")
+    mocks.importSourceFolderFiles.mockResolvedValue({
+      imported: [],
+      skipped: [{ name: "nested/locked.md", reason: "copy-failed", detail: "EACCES" }],
     })
 
     const result = await importSourceFolder(
