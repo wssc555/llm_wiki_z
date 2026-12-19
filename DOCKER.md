@@ -2,28 +2,32 @@
 
 镜像包含构建后的 WebUI 和 Python 服务，使用 Python 3.12，以 UID/GID `10001:10001` 运行。当前构建目标为 Linux AMD64。镜像不会包含本机项目、任务、API Key 或模型权重；这些数据需要通过持久化目录迁移。
 
-## 使用 GitHub Actions 发布
+## 使用 GitHub Actions 构建并下载
 
 1. 将这些文件提交并推送到 GitHub 默认分支。
-2. 打开仓库 **Actions → Build and publish Docker image → Run workflow**。
+2. 打开仓库 **Actions → Build downloadable Docker image → Run workflow**。
 3. 选择构建分支，填写 `tag`（默认 `latest`），然后手动运行。
-4. 镜像发布为 `ghcr.io/<仓库所有者>/<仓库名>:<tag>`，名称自动转为小写，同时生成 `sha-<完整提交 SHA>` 标签。构建摘要会显示镜像名称和 digest。
+4. 构建完成后，在运行页面底部的 **Artifacts** 下载 `llm-wiki-<tag>-linux-amd64`，也可点击构建摘要中的下载链接。下载包保留 7 天。
+5. 解压下载的 ZIP，得到 `llm-wiki.tar`，将它传到服务器并导入：
 
-该工作流只有 `workflow_dispatch` 触发器，push 和 pull request 不会触发镜像构建。原有 CI 工作流保持自己的触发方式。发布使用仓库自带的 `GITHUB_TOKEN` 和 `packages: write` 权限，无需另建 Docker Hub 密钥。组织策略必须允许工作流写入 Packages；如果已有同名 Package，需要授予当前仓库写入权限。
+```sh
+docker load --input llm-wiki.tar
+```
 
-GHCR Package 的可见性在 GitHub Packages 中设置。私有镜像需要在目标服务器先通过 `docker login ghcr.io` 登录，使用具有 `read:packages` 权限的凭据。
+导入后的镜像名称为 `llm-wiki:<tag>`。该工作流只有 `workflow_dispatch` 触发器，push 和 pull request 不会触发镜像构建。原有 CI 工作流保持自己的触发方式。不发布到镜像仓库，无需 registry 登录或 Packages 写入权限。
+
+构建直接导出 tar，不再额外载入 runner 的 Docker 镜像仓库；Artifact 使用低压缩级别 1，减少打包 CPU 开销。保留多阶段构建缓存（`mode=max`），方便后续构建复用前端和 Python 依赖层。未执行 runner 全盘工具清理。
 
 ## 在 Linux 服务器运行
 
-将仓库的 `compose.yaml` 下载到服务器，在同目录创建 `.env`，将下面的路径替换成实际镜像地址：
+先导入下载的镜像，再将仓库的 `compose.yaml` 下载到服务器。在同目录创建 `.env`，标签与构建时填写的值一致：
 
 ```dotenv
-LLM_WIKI_IMAGE=ghcr.io/owner/repository:latest
+LLM_WIKI_IMAGE=llm-wiki:latest
 ```
 
 ```sh
-docker compose pull
-docker compose up -d --no-build
+docker compose up -d --no-build --pull never
 docker compose logs -f
 ```
 
@@ -71,7 +75,7 @@ docker compose exec --user root llm-wiki chown -R 10001:10001 /data/projects/my-
 ## 构建与功能范围
 
 - 构建使用 `package-lock.json` 和 `uv.lock` 锁定依赖；前端先执行现有 `npm run build`，最终镜像不包含 Node.js 构建环境。
-- 当前 Python 依赖强制包含多个 PDF/OCR/机器学习引擎及其传递依赖，镜像和构建缓存可能很大，首次构建和拉取耗时较长。工作流会清理部分 runner 预装工具；若仍然磁盘不足，需要使用更大磁盘的 runner。
+- 当前 Python 依赖强制包含多个 PDF/OCR/机器学习引擎及其传递依赖，镜像、下载包和构建缓存可能很大，首次构建和下载耗时较长。工作流不再删除 runner 预装工具；若实际构建磁盘不足，需要使用更大磁盘的 runner。Artifacts 会占用仓库的 Actions 存储配额。
 - 模型权重在使用时按现有功能下载，不在构建阶段下载。镜像未配置 GPU 运行环境，也不保证所有可选 OCR 引擎无需额外组件即可运行。
 - 该镜像运行 WebUI/Python 服务，不包含可选的 Node.js MCP Server。浏览器扩展剪藏服务使用独立端口与本地地址，远程访问需要另行配置隧道和扩展。
 - 健康检查访问容器内的 `/health`；它只验证 HTTP 服务存活，不验证模型接口是否可用。

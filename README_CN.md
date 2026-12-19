@@ -453,7 +453,7 @@ start.bat     # Windows —— 关闭控制台窗口停止
 
 ### Docker 部署
 
-支持使用 Docker Compose 在 Linux 服务器运行，也可在 GitHub Actions 中手动触发镜像构建并发布到 GHCR。配置、项目文件和已保存的任务状态通过 `/data` 持久化。具体构建、SSH 隧道访问及迁移步骤见 [Docker 部署文档](DOCKER.md)。
+支持使用 Docker Compose 在 Linux 服务器运行，也可在 GitHub Actions 中手动构建镜像，在运行页面下载镜像包后使用 `docker load` 导入。配置、项目文件和已保存的任务状态通过 `/data` 持久化。具体构建、SSH 隧道访问及迁移步骤见 [Docker 部署文档](DOCKER.md)。
 
 ### Chrome 扩展
 

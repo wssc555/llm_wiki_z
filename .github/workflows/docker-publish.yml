@@ -1,10 +1,10 @@
-name: Build and publish Docker image
+name: Build downloadable Docker image
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Image tag to publish (for example latest or v0.6.13)
+        description: Image tag (for example latest or v0.6.13)
         required: true
         default: latest
         type: string
@@ -13,86 +13,65 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-publish-${{ github.ref }}-${{ inputs.tag }}
+  group: docker-build-${{ github.ref }}-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    permissions:
-      contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Validate tag and determine image name
-        id: image
+      - name: Validate image tag
         env:
           IMAGE_TAG: ${{ inputs.tag }}
-          REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
             echo "Invalid Docker image tag: $IMAGE_TAG" >&2
             exit 1
           fi
-          echo "name=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
-      # The locked PDF/OCR stack includes large native/ML dependencies.
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker system prune --all --force
-          df -h /
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate image metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ steps.image.outputs.name }}
-          tags: |
-            type=raw,value=${{ inputs.tag }}
-            type=sha,format=long
-
-      - name: Build and publish
-        id: build
+      - name: Build and export image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          push: false
+          tags: llm-wiki:${{ inputs.tag }}
+          outputs: type=docker,dest=${{ runner.temp }}/llm-wiki.tar
           cache-from: type=gha
           cache-to: type=gha,mode=max,ignore-error=true
 
+      - name: Upload downloadable image
+        id: artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llm-wiki-${{ inputs.tag }}-linux-amd64
+          path: ${{ runner.temp }}/llm-wiki.tar
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Write build summary
         env:
-          IMAGE_NAME: ${{ steps.image.outputs.name }}
           IMAGE_TAG: ${{ inputs.tag }}
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
         run: |
           {
-            echo '### Docker image published'
+            echo '### Docker image ready to download'
             echo
-            echo "Image: \`$IMAGE_NAME:$IMAGE_TAG\`"
+            echo "Image: \`llm-wiki:$IMAGE_TAG\` (linux/amd64)"
             echo
-            echo "Digest: \`$IMAGE_DIGEST\`"
+            echo "[Download image artifact]($ARTIFACT_URL) (retained for 7 days)"
             echo
-            echo 'Platform: linux/amd64'
+            echo 'Unzip the artifact, then run: `docker load --input llm-wiki.tar`'
             echo
             echo 'See DOCKER.md for deployment and persistence instructions.'
           } >> "$GITHUB_STEP_SUMMARY"
