@@ -1,0 +1,18 @@
+# Linux deployment: preserve loopback-only WebUI authentication with host networking.
+services:
+  llm-wiki:
+    image: ${LLM_WIKI_IMAGE:-llm-wiki:local}
+    build:
+      context: .
+    network_mode: host
+    init: true
+    restart: unless-stopped
+    environment:
+      LLM_WIKI_BIND_HOST: 127.0.0.1
+      LLM_WIKI_PORT: "19828"
+      LLM_WIKI_DATA_DIR: /data/app
+    volumes:
+      - wiki-data:/data
+
+volumes:
+  wiki-data:

@@ -451,6 +451,10 @@ start.bat     # Windows —— 关闭控制台窗口停止
 
 两个脚本都会先执行 `npm run build`（缺少 `node_modules/` 时自动安装依赖），确保首次启动即可使用 WebUI。设置 `LLM_WIKI_SKIP_BUILD=1` 可跳过构建、复用现有 `dist/`。
 
+### Docker 部署
+
+支持使用 Docker Compose 在 Linux 服务器运行，也可在 GitHub Actions 中手动触发镜像构建并发布到 GHCR。配置、项目文件和已保存的任务状态通过 `/data` 持久化。具体构建、SSH 隧道访问及迁移步骤见 [Docker 部署文档](DOCKER.md)。
+
 ### Chrome 扩展
 
 1. 打开 `chrome://extensions`
