@@ -111,7 +111,6 @@ function PdfPreview({ filePath, content }: { filePath: string; content: string }
   useEffect(() => {
     let disposed = false
     let loadingTask: PDFDocumentLoadingTask | null = null
-    let loadedDocument: PDFDocumentProxy | null = null
 
     setLoading(true)
     setLoadError(null)
@@ -137,9 +136,9 @@ function PdfPreview({ filePath, content }: { filePath: string; content: string }
         ])
         GlobalWorkerOptions.workerSrc = workerModule.default
         loadingTask = getDocument({ data: decodeBase64(file.base64) })
-        loadedDocument = await loadingTask.promise
+        const loadedDocument = await loadingTask.promise
         if (disposed) {
-          await loadedDocument.destroy()
+          await loadingTask.destroy()
           return
         }
         setDocument(loadedDocument)
@@ -154,7 +153,6 @@ function PdfPreview({ filePath, content }: { filePath: string; content: string }
     return () => {
       disposed = true
       if (loadingTask) void loadingTask.destroy()
-      else if (loadedDocument) void loadedDocument.destroy()
     }
   }, [filePath, reloadKey, t])
 
