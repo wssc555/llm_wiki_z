@@ -481,7 +481,23 @@
     "affectedPages": "Pages",
     "allClear": "All clear — nothing to review",
     "resolvedDivider": "— Resolved —",
-    "actionFailed": "The action failed and remains pending. You can retry: {{error}}"
+    "actionFailed": "The action failed and remains pending. You can retry: {{error}}",
+    "rebuild": {
+      "button": "Rebuild all",
+      "hint": "Re-check pending items with rules and the LLM",
+      "confirm": "Rebuild pending review items? Rules run first to drop stale items, then the LLM reviews the rest; items may be deleted or have their descriptions updated. If an ingest is running, consider waiting until it finishes.",
+      "runningRules": "Checking items against rules…",
+      "runningLlm": "LLM review {{done}} / {{total}}",
+      "cancel": "Cancel",
+      "failed": "Rebuild failed: {{error}}",
+      "summaryTitle": "Rebuild complete",
+      "summaryDescription": "Results were applied to the pending review list. Resolved items were left untouched.",
+      "summaryCounts": "Rule deletions {{ruleDeleted}} · LLM deletions {{llmDeleted}} · Updated {{updated}} · Kept {{kept}}",
+      "summaryUnprocessed": "Not re-checked: {{count}}",
+      "llmSkipped": "No LLM is configured, so only the rule check ran.",
+      "cancelled": "Cancelled — unprocessed items were left unchanged.",
+      "failuresTitle": "{{count}} items could not be reviewed and were kept"
+    }
   },
   "settings": {
     "title": "Settings",
@@ -640,6 +656,14 @@
         "testFunction": "Test function",
         "testingConnection": "Testing connection…",
         "testingFunction": "Testing function…",
+        "previewRequest": "Preview request",
+        "curlPreview": {
+          "title": "Request preview (curl)",
+          "warning": "This command contains your plaintext API key. Do not share it publicly. It targets POSIX shells (bash/zsh).",
+          "streamingHint": "Streaming is enabled: the preview matches the real request and returns an SSE event stream in the terminal, not a single JSON object.",
+          "copy": "Copy",
+          "copied": "Copied"
+        },
         "deploymentName": "Deployment name",
         "azureApiVersion": "Azure API version",
         "azureApiVersionHint": "Sent as the Azure OpenAI api-version query parameter.",
@@ -955,6 +979,35 @@
           "exportDownloaded": "Downloading {{name}} started",
           "imported": "Imported {{name}}. Switch projects to open it."
         },
+        "appConfig": {
+          "title": "Application configuration",
+          "description": "Export or import LLM providers, embeddings, parsing, network and general settings as a JSON file. Exports include plaintext API keys.",
+          "export": "Export config",
+          "import": "Import config",
+          "exportConfirm": "Export configuration? The file contains plaintext API keys — store it securely and do not share it.",
+          "exported": "Downloading {{name}} started",
+          "exportFailed": "Export failed: {{error}}",
+          "groupCount": "{{group}} ({{count}})",
+          "groups": {
+            "llm": "LLM configuration",
+            "retrieval": "Retrieval / embeddings",
+            "parsing": "Parsing",
+            "network": "Network / services",
+            "general": "General"
+          },
+          "importConfirm": "Importing will overwrite these current settings:\n{{scope}}\n\nThe file may contain plaintext API keys. Only import files from a source you trust.",
+          "importPartial": "Imported {{applied}} settings, but these keys failed:\n{{failed}}",
+          "importFailed": "Import failed: {{error}}",
+          "importNothing": "Nothing was imported.",
+          "importReloadConfirm": "Import complete. Reload the interface now for the changes to take effect?",
+          "importErrors": {
+            "invalidJson": "This file is not valid JSON.",
+            "unsupportedVersion": "This export file version is not supported.",
+            "invalidConfig": "The config section is missing or malformed.",
+            "invalidConfigKey": "The value for \"{{key}}\" has an invalid structure.",
+            "noConfigKeys": "No recognizable settings were found in this file."
+          }
+        },
         "history": {
           "title": "File version history",
           "description": "Optional rollback snapshots are stored in .llm-wiki/history. Current files are not stored here.",
@@ -1177,6 +1230,17 @@
         "review": "Review items",
         "cache": "Saving cache",
         "embed": "Generating embeddings"
+      },
+      "subSteps": {
+        "title": "Step breakdown",
+        "migrate": "Check legacy summary",
+        "file": "Write {{path}}",
+        "repair": "Repair truncated files",
+        "aggregates": "Update index & overview",
+        "log": "Update log",
+        "summary": "Write fallback summary",
+        "images": "Inject images",
+        "fileTree": "Refresh file tree"
       }
     },
     "retryCountdown": "Retrying in {{seconds}}s ({{attempt}}/{{max}})",

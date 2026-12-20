@@ -9,12 +9,16 @@ import { create } from "zustand"
 import {
   appendReasoning,
   beginStep,
+  beginSubStep,
   createTrace,
   endStep,
+  endSubStep,
+  failSubStep,
   finishTrace,
   skipStep,
   type TaskTrace,
   type TraceStepId,
+  type TraceSubStepId,
 } from "@/lib/task-trace"
 
 /** Reasoning flushes at most this often so a token stream cannot re-render
@@ -32,6 +36,20 @@ interface TaskTraceState {
   beginStep: (taskId: string, stepId: TraceStepId) => void
   endStep: (taskId: string, stepId: TraceStepId) => void
   skipStep: (taskId: string, stepId: TraceStepId) => void
+  /** Sub-step marks inside one step (currently the write step). */
+  beginSubStep: (
+    taskId: string,
+    stepId: TraceStepId,
+    subId: TraceSubStepId,
+    label?: string,
+  ) => void
+  endSubStep: (taskId: string, stepId: TraceStepId, subId: TraceSubStepId) => void
+  failSubStep: (
+    taskId: string,
+    stepId: TraceStepId,
+    subId: TraceSubStepId,
+    error?: string,
+  ) => void
   /** Marks `current` (or an explicit step) failed and closes the trace. */
   finishTrace: (taskId: string, error?: string) => void
   queueReasoning: (taskId: string, stepId: TraceStepId, chunk: string) => void
@@ -105,6 +123,36 @@ export const useTaskTraceStore = create<TaskTraceState>((set, get) => ({
     })
   },
 
+  beginSubStep: (taskId, stepId, subId, label) => {
+    set((state) => {
+      const trace = state.traces[taskId]
+      const base = trace ?? createTrace(taskId)
+      return {
+        traces: { ...state.traces, [taskId]: beginSubStep(base, stepId, subId, label) },
+      }
+    })
+  },
+
+  endSubStep: (taskId, stepId, subId) => {
+    set((state) => {
+      const trace = state.traces[taskId]
+      if (!trace) return state
+      return {
+        traces: { ...state.traces, [taskId]: endSubStep(trace, stepId, subId) },
+      }
+    })
+  },
+
+  failSubStep: (taskId, stepId, subId, error) => {
+    set((state) => {
+      const trace = state.traces[taskId]
+      if (!trace) return state
+      return {
+        traces: { ...state.traces, [taskId]: failSubStep(trace, stepId, subId, error) },
+      }
+    })
+  },
+
   finishTrace: (taskId, error) => {
     // Reasoning that arrived just before the failure must not be lost.
     if (reasoningBuffer.has(taskId)) flushReasoning()
@@ -158,6 +206,10 @@ export interface IngestTraceRecorder {
   end: (stepId: TraceStepId) => void
   skip: (stepId: TraceStepId) => void
   reasoning: (stepId: TraceStepId, chunk: string) => void
+  /** Sub-step marks inside one step; see `TraceSubStep`. */
+  beginSub: (stepId: TraceStepId, subId: TraceSubStepId, label?: string) => void
+  endSub: (stepId: TraceStepId, subId: TraceSubStepId) => void
+  failSub: (stepId: TraceStepId, subId: TraceSubStepId, error?: string) => void
 }
 
 /**
@@ -167,7 +219,15 @@ export interface IngestTraceRecorder {
  */
 export function createIngestTraceRecorder(taskId?: string | null): IngestTraceRecorder {
   if (!taskId) {
-    return { begin: () => {}, end: () => {}, skip: () => {}, reasoning: () => {} }
+    return {
+      begin: () => {},
+      end: () => {},
+      skip: () => {},
+      reasoning: () => {},
+      beginSub: () => {},
+      endSub: () => {},
+      failSub: () => {},
+    }
   }
   const store = useTaskTraceStore.getState()
   store.startTrace(taskId)
@@ -177,6 +237,12 @@ export function createIngestTraceRecorder(taskId?: string | null): IngestTraceRe
     skip: (stepId) => useTaskTraceStore.getState().skipStep(taskId, stepId),
     reasoning: (stepId, chunk) =>
       useTaskTraceStore.getState().queueReasoning(taskId, stepId, chunk),
+    beginSub: (stepId, subId, label) =>
+      useTaskTraceStore.getState().beginSubStep(taskId, stepId, subId, label),
+    endSub: (stepId, subId) =>
+      useTaskTraceStore.getState().endSubStep(taskId, stepId, subId),
+    failSub: (stepId, subId, error) =>
+      useTaskTraceStore.getState().failSubStep(taskId, stepId, subId, error),
   }
 }
 

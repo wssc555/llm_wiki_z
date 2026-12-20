@@ -13,7 +13,10 @@ import {
   RotateCcw,
   Clock,
   Archive,
+  Download,
   ListRestart,
+  Settings2,
+  Upload,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
@@ -43,6 +46,15 @@ import {
   type FileHistoryStats,
 } from "@/commands/fs"
 import { addToRecentProjects } from "@/lib/project-store"
+import {
+  applyImportedConfig,
+  buildConfigExportPayload,
+  collectExportableConfig,
+  describeConfigGroups,
+  parseConfigFile,
+  triggerConfigDownload,
+  type ParseConfigFileResult,
+} from "@/lib/config-transfer"
 
 interface GroupUiEntry {
   group: DuplicateGroup
@@ -217,11 +229,11 @@ export function MaintenanceSection() {
   }, [project, t])
 
   /** Browser <input type=file> wrapped in a Promise (no OS open dialog for files). */
-  const pickArchiveFile = useCallback(() => {
+  const pickLocalFile = useCallback((accept: string) => {
     return new Promise<File | null>((resolve) => {
       const input = document.createElement("input")
       input.type = "file"
-      input.accept = ".zip,application/zip"
+      input.accept = accept
       input.onchange = () => {
         resolve(input.files?.[0] ?? null)
       }
@@ -230,6 +242,8 @@ export function MaintenanceSection() {
       input.click()
     })
   }, [])
+
+  const pickArchiveFile = useCallback(() => pickLocalFile(".zip,application/zip"), [pickLocalFile])
 
   const handleImportProject = useCallback(async () => {
     const archive = await pickArchiveFile()
@@ -246,6 +260,104 @@ export function MaintenanceSection() {
       setProjectToolStatus(t("settings.sections.maintenance.projectData.imported", { name: imported.name }))
     } catch (error) { setProjectToolStatus(String(error)) } finally { setProjectToolBusy(false) }
   }, [pickArchiveFile, t])
+
+  const [configBusy, setConfigBusy] = useState(false)
+  const [configStatus, setConfigStatus] = useState<string | null>(null)
+
+  const describeConfigImportError = useCallback((result: ParseConfigFileResult) => {
+    switch (result.error) {
+      case "invalid-json":
+        return t("settings.sections.maintenance.appConfig.importErrors.invalidJson")
+      case "unsupported-version":
+        return t("settings.sections.maintenance.appConfig.importErrors.unsupportedVersion")
+      case "no-config-keys":
+        return t("settings.sections.maintenance.appConfig.importErrors.noConfigKeys")
+      case "invalid-config":
+      default:
+        return result.key
+          ? t("settings.sections.maintenance.appConfig.importErrors.invalidConfigKey", { key: result.key })
+          : t("settings.sections.maintenance.appConfig.importErrors.invalidConfig")
+    }
+  }, [t])
+
+  const handleExportConfig = useCallback(async () => {
+    if (configBusy) return
+    const confirmed = await appDialog.confirm({
+      message: t("settings.sections.maintenance.appConfig.exportConfirm"),
+    })
+    if (!confirmed) return
+    setConfigBusy(true)
+    setConfigStatus(null)
+    try {
+      const config = await collectExportableConfig()
+      const payload = buildConfigExportPayload(config)
+      const fileName = triggerConfigDownload(payload)
+      setConfigStatus(t("settings.sections.maintenance.appConfig.exported", { name: fileName }))
+    } catch (error) {
+      setConfigStatus(t("settings.sections.maintenance.appConfig.exportFailed", {
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    } finally {
+      setConfigBusy(false)
+    }
+  }, [appDialog, configBusy, t])
+
+  const handleImportConfig = useCallback(async () => {
+    if (configBusy) return
+    const file = await pickLocalFile(".json,application/json")
+    if (!file) return
+    setConfigStatus(null)
+
+    const parsed = parseConfigFile(await file.text())
+    if (!parsed.ok || !parsed.config) {
+      await appDialog.alert({ message: describeConfigImportError(parsed) })
+      return
+    }
+
+    const scope = describeConfigGroups(Object.keys(parsed.config))
+      .map(({ group, keys }) => t("settings.sections.maintenance.appConfig.groupCount", {
+        group: t(`settings.sections.maintenance.appConfig.groups.${group}`),
+        count: keys.length,
+      }))
+      .join(", ")
+    const confirmed = await appDialog.confirm({
+      message: t("settings.sections.maintenance.appConfig.importConfirm", { scope }),
+      variant: "destructive",
+    })
+    if (!confirmed) return
+
+    setConfigBusy(true)
+    try {
+      const result = await applyImportedConfig(parsed.config)
+      if (result.failed.length > 0) {
+        const failedList = result.failed.map(({ key, error }) => `${key}: ${error}`).join("\n")
+        await appDialog.alert({
+          message: t("settings.sections.maintenance.appConfig.importPartial", {
+            applied: result.applied.length,
+            failed: failedList,
+          }),
+        })
+      }
+      if (result.applied.length === 0) {
+        if (result.failed.length === 0) {
+          setConfigStatus(t("settings.sections.maintenance.appConfig.importNothing"))
+        }
+        return
+      }
+      const reload = await appDialog.confirm({
+        message: t("settings.sections.maintenance.appConfig.importReloadConfirm"),
+      })
+      if (reload) window.location.reload()
+    } catch (error) {
+      await appDialog.alert({
+        message: t("settings.sections.maintenance.appConfig.importFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      })
+    } finally {
+      setConfigBusy(false)
+    }
+  }, [appDialog, configBusy, describeConfigImportError, pickLocalFile, t])
 
   // Poll the queue at 1Hz so the UI reflects pending → processing →
   // failed transitions and cross-window queue activity (e.g. a merge
@@ -424,6 +536,25 @@ export function MaintenanceSection() {
           <Button variant="outline" onClick={() => void handleImportProject()} disabled={projectToolBusy}>{t("settings.sections.maintenance.projectData.import")}</Button>
         </div>
         {projectToolStatus && <p className="text-xs text-muted-foreground">{projectToolStatus}</p>}
+      </div>
+
+      <div className="space-y-3 rounded-lg border border-border/60 bg-muted/20 p-4">
+        <div className="flex items-center gap-2">
+          <Settings2 className="h-4 w-4 text-muted-foreground" />
+          <h3 className="text-sm font-semibold">{t("settings.sections.maintenance.appConfig.title")}</h3>
+        </div>
+        <p className="text-xs text-muted-foreground">{t("settings.sections.maintenance.appConfig.description")}</p>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" onClick={() => void handleExportConfig()} disabled={configBusy}>
+            {configBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+            {t("settings.sections.maintenance.appConfig.export")}
+          </Button>
+          <Button variant="outline" onClick={() => void handleImportConfig()} disabled={configBusy}>
+            {configBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+            {t("settings.sections.maintenance.appConfig.import")}
+          </Button>
+        </div>
+        {configStatus && <p className="text-xs text-muted-foreground">{configStatus}</p>}
       </div>
 
       <div className="space-y-3 rounded-lg border border-border/60 bg-muted/20 p-4">

@@ -16,6 +16,7 @@ import { parsePdfWithEngine } from "@/lib/pdf-engines"
 import { useChatStore } from "@/stores/chat-store"
 import { useActivityStore } from "@/stores/activity-store"
 import { createIngestTraceRecorder } from "@/stores/task-trace-store"
+import { fileSubStepId } from "@/lib/task-trace"
 import { useReviewStore, type ReviewItem } from "@/stores/review-store"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import {
@@ -1350,10 +1351,25 @@ async function autoIngestImpl(
   // ── Step 3: Write files ───────────────────────────────────────
   trace.end("generate")
   trace.begin("write")
+  // Sub-step marks for the task detail panel: the write step hides several
+  // distinct phases (migration, per-file writes, repair, aggregates, …), and
+  // the panel expands to show which one is running and for how long.
+  const traceFileBlock = (
+    event: "begin" | "end" | "fail",
+    blockPath: string,
+    error?: string,
+  ) => {
+    const subId = fileSubStepId(blockPath)
+    if (event === "begin") trace.beginSub("write", subId, blockPath)
+    else if (event === "end") trace.endSub("write", subId)
+    else trace.failSub("write", subId, error)
+  }
   return runCommit(async () => {
   throwIfIngestAborted(signal, activityId)
   activity.updateItem(activityId, { detail: "Writing files..." })
+  trace.beginSub("write", "migrate")
   await migrateLegacySourceSummaryIfSafe(pp, sourceIdentity, sourceSummaryPath)
+  trace.endSub("write", "migrate")
   const writeResult = await writeFileBlocks(
     pp,
     generation,
@@ -1364,6 +1380,7 @@ async function autoIngestImpl(
     activityId,
     onFileWritten,
     previouslyCompletedPaths.includes(sourceSummaryPath),
+    traceFileBlock,
   )
   throwIfIngestAborted(signal, activityId)
   const writtenPaths = uniqueNormalizedPaths([
@@ -1379,11 +1396,13 @@ async function autoIngestImpl(
   )
 
   if (unrecoveredTruncatedPaths.length > 0 && !signal?.aborted) {
+    trace.beginSub("write", "repair")
     activity.updateItem(activityId, {
       detail: `Retrying truncated wiki files: ${unrecoveredTruncatedPaths.join(", ")}`,
     })
     let repairOutput = ""
     let repairFailed = false
+    let repairError = ""
     try {
       await streamChat(
         llmConfig,
@@ -1412,6 +1431,7 @@ async function autoIngestImpl(
           onDone: () => {},
           onError: (err) => {
             repairFailed = true
+            repairError = err.message
             writeWarnings.push(`Truncated FILE repair failed: ${err.message}`)
           },
         },
@@ -1426,6 +1446,12 @@ async function autoIngestImpl(
         },
       )
       throwIfIngestAborted(signal, activityId)
+
+      // Close the repair phase as soon as the LLM turn is over: the repair
+      // pass's per-file writes below post their own `file:` rows, and only
+      // one sub-step may be running at a time.
+      if (repairFailed) trace.failSub("write", "repair", repairError)
+      else trace.endSub("write", "repair")
 
       if (!repairFailed && repairOutput.trim()) {
         const filteredRepair = filterTruncatedFileRepairOutput(
@@ -1443,6 +1469,7 @@ async function autoIngestImpl(
           activityId,
           onFileWritten,
           writtenPaths.includes(sourceSummaryPath),
+          traceFileBlock,
         )
         // Match successful writes against the paths requested from the model,
         // not the final on-disk paths. writeFileBlocks may legitimately rewrite
@@ -1472,6 +1499,11 @@ async function autoIngestImpl(
         )
       }
     } catch (err) {
+      trace.failSub(
+        "write",
+        "repair",
+        err instanceof Error ? err.message : String(err),
+      )
       throwIfIngestAborted(signal, activityId)
       writeWarnings.push(
         `Truncated FILE repair failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1479,6 +1511,7 @@ async function autoIngestImpl(
     }
   }
 
+  trace.beginSub("write", "aggregates")
   try {
     if (await updateWikiIndexDeterministically(pp, writtenPaths)) {
       writtenPaths.push("wiki/index.md")
@@ -1488,7 +1521,9 @@ async function autoIngestImpl(
       writtenPaths.push("wiki/overview.md")
       onFileWritten?.("wiki/overview.md")
     }
+    trace.endSub("write", "aggregates")
   } catch (err) {
+    trace.failSub("write", "aggregates", err instanceof Error ? err.message : String(err))
     writeWarnings.push(
       `Deterministic aggregate update failed: ${err instanceof Error ? err.message : String(err)}`,
     )
@@ -1499,13 +1534,16 @@ async function autoIngestImpl(
   // This keeps multi-file imports at two generation stages per source and
   // prevents a slow provider from making the queue appear stuck in "repair".
   if (!writtenPaths.some((path) => normalizePath(path).toLowerCase() === "wiki/log.md") && !signal?.aborted) {
+    trace.beginSub("write", "log")
     try {
       const logPath = `${pp}/wiki/log.md`
       const existingLog = await tryReadFile(logPath)
       await writeFile(logPath, buildDeterministicIngestLog(existingLog, sourceIdentity))
       writtenPaths.push("wiki/log.md")
       onFileWritten?.("wiki/log.md")
+      trace.endSub("write", "log")
     } catch (err) {
+      trace.failSub("write", "log", err instanceof Error ? err.message : String(err))
       writeWarnings.push(
         `Deterministic log update failed: ${err instanceof Error ? err.message : String(err)}`,
       )
@@ -1538,11 +1576,14 @@ async function autoIngestImpl(
   if (!hasSourceSummary && !signal?.aborted) {
     const date = new Date().toISOString().slice(0, 10)
     const fallbackContent = buildFallbackSourceSummary(sourceIdentity, analysis, date)
+    trace.beginSub("write", "summary")
     try {
       await writeFile(sourceSummaryFullPath, fallbackContent)
       writtenPaths.push(sourceSummaryPath)
       onFileWritten?.(sourceSummaryPath)
-    } catch {
+      trace.endSub("write", "summary")
+    } catch (err) {
+      trace.failSub("write", "summary", err instanceof Error ? err.message : String(err))
       // non-critical
     }
   }
@@ -1553,6 +1594,7 @@ async function autoIngestImpl(
   // want the safety-net section to slip image refs into the wiki
   // through the back door.
   if (mmCfg.enabled && savedImages.length > 0 && !signal?.aborted) {
+    trace.beginSub("write", "images")
     await injectImagesIntoSourceSummary(
       pp,
       sourceIdentity,
@@ -1560,14 +1602,19 @@ async function autoIngestImpl(
       savedImages,
       getLanguagePromptName(getOutputLanguage(sourceContent)),
     )
+    trace.endSub("write", "images")
   }
 
   if (writtenPaths.length > 0) {
+    // The refresh is best-effort (errors swallowed below), so the sub-step
+    // always ends as done regardless.
+    trace.beginSub("write", "fileTree")
     try {
       await refreshProjectFileTree(pp, { bumpDataVersion: true })
     } catch {
       // ignore
     }
+    trace.endSub("write", "fileTree")
   }
 
   // A partial write is not a successful ingest. Keep the generated files on
@@ -2206,6 +2253,11 @@ async function writeFileBlocks(
   activityId?: string,
   onFileWritten?: (relativePath: string) => void,
   summaryAlreadyWritten = false,
+  onBlockTrace?: (
+    event: "begin" | "end" | "fail",
+    blockPath: string,
+    error?: string,
+  ) => void,
 ): Promise<{
   writtenPaths: string[]
   completedInputPaths: string[]
@@ -2338,6 +2390,10 @@ async function writeFileBlocks(
     }
 
     const fullPath = `${projectPath}/${relativePath}`
+    // Begin the per-file sub-step only here — after every drop guard — so
+    // rejected blocks never appear as panel rows. The page merge below may
+    // invoke an LLM, so this entry can legitimately take seconds.
+    onBlockTrace?.("begin", relativePath)
     try {
       if (isLogPath(relativePath)) {
         const existing = await tryReadFile(fullPath)
@@ -2396,11 +2452,13 @@ async function writeFileBlocks(
       if (relativePath === sourceSummaryPath) summaryWritten = true
       completedInputPaths.push(rawRelativePath)
       onFileWritten?.(relativePath)
+      onBlockTrace?.("end", relativePath)
     } catch (err) {
       const msg = `Failed to write "${relativePath}": ${err instanceof Error ? err.message : String(err)}`
       console.error(`[ingest] ${msg}`)
       warnings.push(msg)
       hardFailures.push(relativePath)
+      onBlockTrace?.("fail", relativePath, msg)
     }
   }
 

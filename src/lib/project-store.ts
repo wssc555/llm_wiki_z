@@ -153,12 +153,46 @@ export async function loadProjectLlmOverride(projectId: string): Promise<Project
   const store = await getStore()
   const existing = await store.get<Record<string, Partial<ProjectLlmOverride>>>(PROJECT_LLM_OVERRIDES_KEY)
   const saved = existing?.[projectId]
+  return normalizeProjectLlmOverride(saved)
+}
+
+function normalizeProjectLlmOverride(saved: Partial<ProjectLlmOverride> | undefined): ProjectLlmOverride {
   return {
     enabled: saved?.enabled === true,
     presetId: typeof saved?.presetId === "string" ? saved.presetId : null,
     model: typeof saved?.model === "string" ? saved.model : "",
     profile: saved?.profile,
   }
+}
+
+/** Bulk read used by configuration export (app-state.json `projectLlmOverrides`). */
+export async function loadProjectLlmOverrides(): Promise<Record<string, ProjectLlmOverride> | null> {
+  const store = await getStore()
+  const raw = await store.get<Record<string, Partial<ProjectLlmOverride>>>(PROJECT_LLM_OVERRIDES_KEY)
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  const normalized: Record<string, ProjectLlmOverride> = {}
+  for (const [projectId, saved] of Object.entries(raw)) {
+    if (!saved || typeof saved !== "object") continue
+    normalized[projectId] = normalizeProjectLlmOverride(saved)
+  }
+  return normalized
+}
+
+/** Bulk replace used by configuration import (app-state.json `projectLlmOverrides`). */
+export async function saveProjectLlmOverrides(
+  overrides: Record<string, ProjectLlmOverride>,
+): Promise<void> {
+  const cleaned: Record<string, ProjectLlmOverride> = {}
+  for (const [projectId, config] of Object.entries(overrides ?? {})) {
+    if (!config || typeof config !== "object") continue
+    cleaned[projectId] = normalizeProjectLlmOverride(config)
+  }
+  const write = projectLlmOverrideWrite.then(async () => {
+    const store = await getStore()
+    await store.set(PROJECT_LLM_OVERRIDES_KEY, cleaned)
+  })
+  projectLlmOverrideWrite = write.catch(() => {})
+  await write
 }
 
 const SEARCH_API_KEY = "searchApiConfig"

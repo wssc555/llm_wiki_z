@@ -470,7 +470,7 @@ export function TaskDock() {
             real width and never covers the queue rows. */}
         {detailTask && (
           <div className="absolute right-[calc(100%+0.5rem)] bottom-0 z-50">
-            <TaskDetailPanel task={detailTask} onClose={closeDetail} />
+            <TaskDetailPanel key={detailTask.id} task={detailTask} onClose={closeDetail} />
           </div>
         )}
         {expanded ? (

@@ -6,10 +6,13 @@ import {
 import {
   TRACE_STEP_IDS,
   TRACE_STEP_LABEL_KEYS,
+  resolveSubStepLabel,
   traceElapsedMs,
   type TaskTrace,
   type TraceStep,
   type TraceStepId,
+  type TraceStepStatus,
+  type TraceSubStep,
 } from "@/lib/task-trace"
 import { useTaskTraceStore } from "@/stores/task-trace-store"
 import { getFileName } from "@/lib/path-utils"
@@ -18,20 +21,52 @@ import type { IngestTask } from "@/lib/ingest-queue"
 /** Clock tick for the live elapsed time of a running trace. */
 const TICK_MS = 250
 
-/** Promote duration to the largest sensible unit: ms → s → m → h → d. */
-function formatDuration(ms: number): string {
-  if (ms < 1_000) return `${Math.round(ms)} ms`
-  const s = ms / 1_000
-  if (Math.round(s) < 60) return `${s < 9.95 ? s.toFixed(1) : Math.round(s)} s`
-  const m = ms / 60_000
-  if (Math.round(m) < 60) return `${Math.round(m)} m`
-  const h = ms / 3_600_000
-  if (Math.round(h) < 24) return `${Math.round(h)} h`
-  return `${Math.round(ms / 86_400_000)} d`
+/**
+ * Format a duration as composite segmented units (design doc §3.2):
+ *
+ *   < 1 s   → "N ms"
+ *   < 60 s  → "N s" (one decimal below 9.95 s)
+ *   < 60 m  → "M m S s"
+ *   < 24 h  → "H h M m S s"
+ *   ≥ 24 h  → "D d H h M m S s"
+ *
+ * High-order segments are floored integers; the trailing seconds segment keeps
+ * the established precision (one decimal under 10 s). Intermediate zero
+ * segments are kept (`2 h 0 m 5.0 s`) so `tabular-nums` rows stay aligned.
+ * Rounding the seconds up to 60 carries into the next minute/hour/day instead
+ * of ever displaying "60 s" or "59 m 60 s".
+ * Unit symbols are universal abbreviations and intentionally not localized.
+ */
+export function formatDuration(ms: number): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0
+  if (safeMs < 1_000) return `${Math.round(safeMs)} ms`
+  const totalSec = safeMs / 1_000
+  if (totalSec < 60) {
+    const s = Math.round(totalSec)
+    if (s >= 60) return "1 m 0 s"
+    return `${totalSec < 9.95 ? totalSec.toFixed(1) : s} s`
+  }
+  // Same carry rule inside the composite segments: when the seconds would
+  // round up to 60, roll the whole duration over before splitting it.
+  const carry = Math.round(totalSec % 60) >= 60
+  const total = carry ? Math.round(totalSec) : Math.floor(totalSec)
+  const parts: string[] = []
+  const d = Math.floor(total / 86_400)
+  const h = Math.floor(total / 3_600) % 24
+  const m = Math.floor(total / 60) % 60
+  // Without a carry the trailing segment keeps its fractional precision; with
+  // a carry the rolled-over seconds are already whole.
+  const s = carry ? total % 60 : totalSec % 60
+  if (d > 0) parts.push(`${d} d`)
+  if (d > 0 || h > 0) parts.push(`${h} h`)
+  if (d > 0 || h > 0 || m > 0) parts.push(`${m} m`)
+  const sText = carry ? String(s) : s < 9.95 ? s.toFixed(1) : String(Math.round(s))
+  parts.push(`${sText} s`)
+  return parts.join(" ")
 }
 
-function StatusIcon({ step }: { step: TraceStep }) {
-  switch (step.status) {
+function StatusIcon({ status }: { status: TraceStepStatus }) {
+  switch (status) {
     case "running":
       return <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />
     case "done":
@@ -118,6 +153,7 @@ export function TaskDetailPanel({ task, onClose }: { task: IngestTask; onClose: 
               step={step}
               index={index + 1}
               active={trace?.currentStepId === step.id}
+              nowMs={clock}
             />
           ))}
         </ol>
@@ -126,11 +162,43 @@ export function TaskDetailPanel({ task, onClose }: { task: IngestTask; onClose: 
   )
 }
 
-function TraceStepRow({ step, index, active }: { step: TraceStep; index: number; active: boolean }) {
+function TraceStepRow({
+  step,
+  index,
+  active,
+  nowMs,
+}: {
+  step: TraceStep
+  index: number
+  active: boolean
+  /** Current `performance.now()` from the panel's live clock (running rows). */
+  nowMs: number
+}) {
   const { t } = useTranslation()
-  const [open, setOpen] = useState(false)
+  const subSteps = step.subSteps ?? []
+  const hasSubSteps = subSteps.length > 0
   const reasoning = step.reasoning?.trim() ?? ""
   const hasReasoning = reasoning.length > 0 && (step.id === "analyze" || step.id === "generate")
+  // A running step with recorded sub-steps starts expanded so the live
+  // progress is visible without an extra click; finished tasks open collapsed.
+  const [open, setOpen] = useState(() => hasSubSteps && step.status === "running")
+
+  // Re-expand when the step starts running (e.g. the panel was opened after
+  // the write step had already begun). Manual collapsing is never overridden
+  // because this only fires on status/sub-step changes.
+  useEffect(() => {
+    if (step.status === "running" && hasSubSteps) setOpen(true)
+  }, [step.status, hasSubSteps])
+
+  const expandable = hasSubSteps || hasReasoning
+  const durationText =
+    step.status === "skipped"
+      ? t("activity.taskDetails.stepSkipped")
+      : step.durationMs !== undefined
+        ? formatDuration(step.durationMs)
+        : step.status === "running" && step.startedAt !== undefined
+          ? formatDuration(Math.max(0, nowMs - step.startedAt))
+          : ""
 
   return (
     <li
@@ -142,7 +210,7 @@ function TraceStepRow({ step, index, active }: { step: TraceStep; index: number;
         <span className="w-3 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground/60">
           {index}
         </span>
-        <StatusIcon step={step} />
+        <StatusIcon status={step.status} />
         <span
           className={`min-w-0 flex-1 truncate ${
             step.status === "pending" || step.status === "skipped"
@@ -153,18 +221,18 @@ function TraceStepRow({ step, index, active }: { step: TraceStep; index: number;
           {t(TRACE_STEP_LABEL_KEYS[step.id])}
         </span>
         <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
-          {step.status === "skipped"
-            ? t("activity.taskDetails.stepSkipped")
-            : step.durationMs !== undefined
-              ? formatDuration(step.durationMs)
-              : ""}
+          {durationText}
         </span>
-        {hasReasoning && (
+        {expandable && (
           <button
             type="button"
             onClick={() => setOpen((current) => !current)}
             className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-            title={t("activity.taskDetails.reasoning")}
+            title={
+              hasSubSteps
+                ? t("activity.taskDetails.subSteps.title")
+                : t("activity.taskDetails.reasoning")
+            }
             aria-expanded={open}
           >
             {open
@@ -178,9 +246,57 @@ function TraceStepRow({ step, index, active }: { step: TraceStep; index: number;
           {step.error}
         </div>
       )}
-      {hasReasoning && open && (
+      {open && hasSubSteps && (
+        <ol className="mt-1 ml-3 space-y-0.5 border-l border-border/60 pl-2">
+          {subSteps.map((sub) => (
+            <SubStepRow key={sub.id} sub={sub} nowMs={nowMs} />
+          ))}
+        </ol>
+      )}
+      {open && hasReasoning && (
         <div className="mt-1 ml-6 max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded border border-border/60 bg-muted/30 p-1.5 text-[10px] leading-relaxed text-muted-foreground">
           {reasoning}
+        </div>
+      )}
+    </li>
+  )
+}
+
+/**
+ * One phase inside an expandable step (write step sub-steps): fixed phases
+ * resolve their label through i18n; per-file entries interpolate the path.
+ * A still-running sub-step shows its live elapsed time from `nowMs`.
+ */
+function SubStepRow({ sub, nowMs }: { sub: TraceSubStep; nowMs: number }) {
+  const { t } = useTranslation()
+  const label = resolveSubStepLabel(sub, (key, params) => t(key, params))
+
+  const durationText =
+    sub.durationMs !== undefined
+      ? formatDuration(sub.durationMs)
+      : sub.status === "running" && sub.startedAt !== undefined
+        ? formatDuration(Math.max(0, nowMs - sub.startedAt))
+        : ""
+
+  return (
+    <li>
+      <div className="flex items-center gap-1.5">
+        <StatusIcon status={sub.status} />
+        <span
+          className={`min-w-0 flex-1 truncate ${
+            sub.status === "running" ? "font-medium text-foreground" : "text-muted-foreground"
+          }`}
+          title={label}
+        >
+          {label}
+        </span>
+        <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
+          {durationText}
+        </span>
+      </div>
+      {sub.status === "failed" && sub.error && (
+        <div className="mt-0.5 pl-4 whitespace-pre-wrap break-words text-[10px] text-destructive">
+          {sub.error}
         </div>
       )}
     </li>

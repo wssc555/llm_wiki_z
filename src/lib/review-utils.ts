@@ -26,3 +26,27 @@ export function normalizeReviewTitle(title: string): string {
     .trim()
     .toLowerCase()
 }
+
+/**
+ * Normalize a page name for existence comparison. NFKC folds full-width and
+ * compatibility forms so CJK / full-width variants compare equal.
+ */
+export function normalizeForExistence(value: string): string {
+  return normalizeReviewTitle(value).normalize("NFKC").trim().toLowerCase()
+}
+
+/**
+ * Decide whether an LLM `missing-page` finding actually refers to a page that
+ * already exists. The LLM does not reliably cross-reference the file list, so
+ * it flags entities whose page is already present. Only exact normalized names
+ * are accepted here. Substring matching is unsafe because short, valid page
+ * titles can also be ordinary words inside an unrelated missing-page finding.
+ */
+export function missingPageAlreadyExists(
+  llmTitle: string,
+  existingPageNames: Set<string>,
+): boolean {
+  const normalized = normalizeForExistence(llmTitle)
+  if (!normalized) return false
+  return existingPageNames.has(normalized)
+}

@@ -481,7 +481,23 @@
     "affectedPages": "相关页面",
     "allClear": "一切正常，无需审阅",
     "resolvedDivider": "— 已解决 —",
-    "actionFailed": "操作失败，该条目仍保持待处理，可以重试：{{error}}"
+    "actionFailed": "操作失败，该条目仍保持待处理，可以重试：{{error}}",
+    "rebuild": {
+      "button": "一键重建",
+      "hint": "先用规则、再用 LLM 复核未解决条目",
+      "confirm": "一键重建待审阅条目？将先按规则筛除失效条目，再调用 LLM 复核剩余条目，可能删除条目或更新其描述。若摄取任务正在进行，建议暂缓执行。",
+      "runningRules": "正在按规则复核…",
+      "runningLlm": "LLM 复核 {{done}} / {{total}}",
+      "cancel": "取消",
+      "failed": "重建失败：{{error}}",
+      "summaryTitle": "重建完成",
+      "summaryDescription": "结果已应用到待审阅列表，已解决条目未做改动。",
+      "summaryCounts": "规则删除 {{ruleDeleted}} · LLM 删除 {{llmDeleted}} · 更新 {{updated}} · 保留 {{kept}}",
+      "summaryUnprocessed": "未复核：{{count}}",
+      "llmSkipped": "未配置 LLM，仅完成规则检查。",
+      "cancelled": "已取消：未处理的条目保持不变。",
+      "failuresTitle": "以下 {{count}} 条复核失败（已保留原条目）"
+    }
   },
   "settings": {
     "title": "设置",
@@ -640,6 +656,14 @@
         "testFunction": "测试功能",
         "testingConnection": "正在测试连接…",
         "testingFunction": "正在测试功能…",
+        "previewRequest": "预览请求",
+        "curlPreview": {
+          "title": "请求预览（curl）",
+          "warning": "该命令包含明文 API Key，请勿公开分享；命令面向 POSIX shell（bash/zsh 等）。",
+          "streamingHint": "已开启流式输出：预览与实际请求一致为流式（SSE），终端中将看到逐块的事件流而非单个 JSON。",
+          "copy": "复制",
+          "copied": "已复制"
+        },
         "deploymentName": "部署名称",
         "azureApiVersion": "Azure API 版本",
         "azureApiVersionHint": "会作为 Azure OpenAI 的 api-version 查询参数发送。",
@@ -955,6 +979,35 @@
           "exportDownloaded": "已开始下载 {{name}}",
           "imported": "已导入 {{name}}，请切换项目后打开。"
         },
+        "appConfig": {
+          "title": "应用配置",
+          "description": "将 LLM 提供商、嵌入、解析、网络与通用设置导出为 JSON 文件，或从文件导入。导出文件包含明文 API Key。",
+          "export": "导出配置",
+          "import": "导入配置",
+          "exportConfirm": "导出配置？导出文件包含明文 API Key，请妥善保管，切勿公开分享。",
+          "exported": "已开始下载 {{name}}",
+          "exportFailed": "导出失败：{{error}}",
+          "groupCount": "{{group}}（{{count}} 项）",
+          "groups": {
+            "llm": "LLM 配置",
+            "retrieval": "检索 / 嵌入",
+            "parsing": "解析",
+            "network": "网络 / 服务",
+            "general": "通用"
+          },
+          "importConfirm": "导入将覆盖以下当前配置：\n{{scope}}\n\n文件可能包含明文密钥，仅请导入来自可信来源的文件。",
+          "importPartial": "已导入 {{applied}} 项配置，但以下配置项写入失败：\n{{failed}}",
+          "importFailed": "导入失败：{{error}}",
+          "importNothing": "未导入任何配置。",
+          "importReloadConfirm": "导入完成，刷新界面以生效？",
+          "importErrors": {
+            "invalidJson": "文件不是有效的 JSON。",
+            "unsupportedVersion": "导出文件版本不兼容。",
+            "invalidConfig": "配置文件缺少 config 区块或格式不正确。",
+            "invalidConfigKey": "配置项 \"{{key}}\" 的数据结构无效。",
+            "noConfigKeys": "文件中没有可识别的配置项。"
+          }
+        },
         "history": {
           "title": "文件版本历史",
           "description": "可选的回滚快照保存在 .llm-wiki/history，当前文件不存放在这里。",
@@ -1177,6 +1230,17 @@
         "review": "审查项",
         "cache": "保存缓存",
         "embed": "生成向量"
+      },
+      "subSteps": {
+        "title": "步骤明细",
+        "migrate": "检查旧版摘要",
+        "file": "写入 {{path}}",
+        "repair": "修复截断文件",
+        "aggregates": "更新索引与概览",
+        "log": "更新日志",
+        "summary": "补写来源摘要",
+        "images": "注入图片",
+        "fileTree": "刷新文件树"
       }
     },
     "retryCountdown": "{{seconds}}s 后重试 ({{attempt}}/{{max}})",

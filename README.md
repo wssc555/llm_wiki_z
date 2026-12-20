@@ -25,6 +25,15 @@
 
 ## Project Changes
 
+**2026.12.20**
+
+- **Application config export / import** — Settings → General can export app configuration to a JSON file and import it back: LLM providers & presets, task model routing, project overrides, search / embedding, parsing (multimodal / MinerU / PDF engine), network / proxy / API and general settings. Exports are whitelisted full snapshots with schema versioning; imports confirm the affected groups key by key, handle partial failures, and warn that the file contains plaintext API keys.
+- **LLM request preview (curl)** — the LLM provider settings can generate a runnable curl command that mirrors the exact request the runtime would send (URL, headers, body, streaming mode, reasoning and token budget). Works for all HTTP providers (local-subprocess providers like Claude Code / Codex CLI are excluded); warns about plaintext credentials and about SSE output when streaming is on.
+- **One-click review rebuild** — the review page can re-audit pending items in two stages: deterministic rules first prune items whose premise has disappeared (e.g. a missing-page item whose page now exists), then an LLM audits the surviving contradiction / duplicate / confirm / suggestion items against current page contents and updates descriptions where needed. Resolved items are left untouched; supports progress, cancellation, concurrency and per-item failure reporting.
+- **Task trace sub-steps** — the write phase is broken into timed sub-steps (legacy-summary migration, per-file writes, truncated-file repair, index / overview updates, log update, source summaries, image injection, file-tree refresh), shown as a step-detail list in the task panel.
+- **start.sh / stop.sh improvements** — `./start.sh --bg` runs the service in the background via nohup (logs to `wiki.log`, PID to `wiki.pid`); the WebUI is rebuilt only when sources are newer than `dist/` (`LLM_WIKI_FORCE_BUILD=1` forces a rebuild); a new `./stop.sh` stops the service by PID, process name or port.
+- i18n updates (en / zh / it / ru) and extensive new unit tests for the above.
+
 **2026.12.14**
 
 - **Global task dock & per-task trace panel** — the sidebar-attached activity panel is replaced by a global task dock that stays visible across all views (minimized capsule with a pending/processing badge, rows kept in enqueue order), plus a task detail panel that traces the full ingest pipeline — read → parse → images → analyze → generate → write → review → cache → embed — with per-step wall-clock timing.

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { queueResearch, queueResearchBatch } from "@/lib/deep-research"
 import {
   AlertTriangle,
@@ -6,15 +6,27 @@ import {
   FileQuestion,
   CheckCircle2,
   Lightbulb,
+  Loader2,
   MessageSquare,
+  RefreshCw,
   X,
   Check,
   Trash2,
   RotateCcw,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { useReviewStore, type ReviewItem } from "@/stores/review-store"
 import { useWikiStore } from "@/stores/wiki-store"
+import { getTaskLlmConfig } from "@/lib/llm-task-routing"
+import { applyReviewRebuild, runReviewRebuild, type ReviewRebuildOutcome } from "@/lib/review-rebuild"
 import { writeFile, readFile, deleteFile, fileExists } from "@/commands/fs"
 import { normalizePath } from "@/lib/path-utils"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
@@ -49,6 +61,16 @@ export function ReviewView() {
   const [workingReviewIds, setWorkingReviewIds] = useState<Set<string>>(() => new Set())
   const [reviewErrors, setReviewErrors] = useState<Record<string, string>>({})
   const researchTasks = useResearchStore((s) => s.tasks)
+  const [rebuildProgress, setRebuildProgress] = useState<
+    { phase: "rules" | "llm"; done: number; total: number } | null
+  >(null)
+  const [rebuildSummary, setRebuildSummary] = useState<ReviewRebuildOutcome | null>(null)
+  const rebuildAbortRef = useRef<AbortController | null>(null)
+
+  // Leaving the review page must cancel an in-flight rebuild: the progress
+  // bar and its cancel button disappear with the component, so the abort
+  // controller would otherwise be unreachable while LLM calls keep running.
+  useEffect(() => () => rebuildAbortRef.current?.abort(), [])
 
   const setReviewWorking = useCallback((id: string, working: boolean) => {
     setWorkingReviewIds((current) => {
@@ -86,6 +108,49 @@ export function ReviewView() {
       setRefreshing(false)
     }
   }, [project, refreshing, setItems])
+
+  const handleRebuildAll = useCallback(async () => {
+    if (!project || rebuildProgress) return
+    const confirmed = await appDialog.confirm({
+      message: t("review.rebuild.confirm"),
+      variant: "destructive",
+    })
+    if (!confirmed) return
+
+    const projectPath = project.path
+    const controller = new AbortController()
+    rebuildAbortRef.current = controller
+    setRebuildProgress({ phase: "rules", done: 0, total: 0 })
+    try {
+      const outcome = await runReviewRebuild({
+        projectPath,
+        llmConfig: getTaskLlmConfig("ingest"),
+        items: useReviewStore.getState().items,
+        signal: controller.signal,
+        onProgress: (done, total) => {
+          setRebuildProgress({ phase: "llm", done, total })
+        },
+      })
+      const currentPath = useWikiStore.getState().project?.path
+      if (!currentPath || normalizePath(currentPath) !== normalizePath(projectPath)) return
+      setItems(applyReviewRebuild(useReviewStore.getState().items, outcome))
+      setRebuildSummary(outcome)
+    } catch (error) {
+      console.error("Failed to rebuild review items:", error)
+      await appDialog.alert({
+        message: t("review.rebuild.failed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      })
+    } finally {
+      rebuildAbortRef.current = null
+      setRebuildProgress(null)
+    }
+  }, [appDialog, project, rebuildProgress, setItems, t])
+
+  const handleCancelRebuild = useCallback(() => {
+    rebuildAbortRef.current?.abort()
+  }, [])
 
   const handleResolve = useCallback(async (id: string, action: string) => {
     const pp = project ? normalizePath(project.path) : ""
@@ -405,6 +470,19 @@ export function ReviewView() {
           <Button
             variant="ghost"
             size="sm"
+            onClick={() => void handleRebuildAll()}
+            disabled={!project || pending.length === 0 || rebuildProgress !== null}
+            className="text-xs"
+            title={t("review.rebuild.hint")}
+          >
+            {rebuildProgress
+              ? <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+              : <RefreshCw className="mr-1 h-3 w-3" />}
+            {t("review.rebuild.button")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
             onClick={handleRefresh}
             disabled={refreshing}
             className="text-xs"
@@ -421,6 +499,30 @@ export function ReviewView() {
           )}
         </div>
       </div>
+
+      {rebuildProgress && (
+        <div className="flex items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs text-muted-foreground">
+          {rebuildProgress.phase === "rules" ? (
+            <span className="flex-1">{t("review.rebuild.runningRules")}</span>
+          ) : (
+            <span className="flex flex-1 items-center gap-1.5">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              {t("review.rebuild.runningLlm", {
+                done: rebuildProgress.done,
+                total: rebuildProgress.total,
+              })}
+            </span>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-xs"
+            onClick={handleCancelRebuild}
+          >
+            {t("review.rebuild.cancel")}
+          </Button>
+        </div>
+      )}
 
       {pending.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs">
@@ -506,6 +608,65 @@ export function ReviewView() {
           </div>
         )}
       </div>
+
+      <Dialog
+        open={rebuildSummary !== null}
+        onOpenChange={(next) => {
+          if (!next) setRebuildSummary(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("review.rebuild.summaryTitle")}</DialogTitle>
+            <DialogDescription>{t("review.rebuild.summaryDescription")}</DialogDescription>
+          </DialogHeader>
+          {rebuildSummary && (
+            <div className="space-y-3 text-xs">
+              <div className="rounded-md border bg-muted/30 px-3 py-2 tabular-nums">
+                {t("review.rebuild.summaryCounts", {
+                  ruleDeleted: rebuildSummary.counts.ruleDeleted,
+                  llmDeleted: rebuildSummary.counts.llmDeleted,
+                  updated: rebuildSummary.counts.updated,
+                  kept: rebuildSummary.counts.kept,
+                })}
+              </div>
+              {rebuildSummary.counts.unprocessed > 0 && (
+                <p className="text-muted-foreground">
+                  {t("review.rebuild.summaryUnprocessed", { count: rebuildSummary.counts.unprocessed })}
+                </p>
+              )}
+              {rebuildSummary.llmSkipped && (
+                <p className="text-amber-700 dark:text-amber-400">
+                  {t("review.rebuild.llmSkipped")}
+                </p>
+              )}
+              {rebuildSummary.cancelled && (
+                <p className="text-muted-foreground">{t("review.rebuild.cancelled")}</p>
+              )}
+              {rebuildSummary.failures.length > 0 && (
+                <div className="space-y-1">
+                  <div className="font-medium text-destructive">
+                    {t("review.rebuild.failuresTitle", { count: rebuildSummary.failures.length })}
+                  </div>
+                  <ul className="max-h-40 space-y-1 overflow-y-auto rounded-md border border-destructive/30 bg-destructive/5 p-2">
+                    {rebuildSummary.failures.map((failure) => (
+                      <li key={failure.id} className="break-words">
+                        <span className="font-medium">{failure.title}</span>
+                        <span className="text-muted-foreground"> — {failure.error}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setRebuildSummary(null)}>
+              {t("common.close")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

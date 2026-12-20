@@ -1,16 +1,42 @@
 #!/usr/bin/env bash
 # LLM Wiki headless service.
 #
-# Serves the WebUI and the HTTP/SSE API on 127.0.0.1:19828, then opens the
-# default browser. Foreground process: Ctrl+C stops it. Daemonizing is the job
-# of systemd / launchd, not this script.
+# ./start.sh        Foreground: serves the WebUI and HTTP/SSE API on
+#                   127.0.0.1:19828, then opens the default browser.
+#                   Ctrl+C stops it.
+# ./start.sh --bg   Background via nohup: output goes to wiki.log,
+#                   PID is written to wiki.pid. Stop with ./stop.sh.
 #
-# Builds the WebUI first so a fresh checkout works on first launch. Set
-# LLM_WIKI_SKIP_BUILD=1 to reuse an existing dist/ build. Set
-# LLM_WIKI_USE_PREBUILT=1 to prefer an already-packaged server binary.
+# WebUI build policy: skipped automatically when dist/index.html is newer
+# than every source (build once, reuse afterwards). Set
+# LLM_WIKI_FORCE_BUILD=1 to rebuild anyway, LLM_WIKI_SKIP_BUILD=1 to never
+# build, LLM_WIKI_USE_PREBUILT=1 to prefer an already-packaged server binary.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")"
+
+LOG_FILE="wiki.log"
+PID_FILE="wiki.pid"
+
+# --- Background mode: re-exec self under nohup ---------------------------
+if [ "${1:-}" = "--bg" ] && [ "${LLM_WIKI_BG_CHILD:-0}" != "1" ]; then
+  shift
+  LLM_WIKI_BG_CHILD=1 nohup "$0" "$@" > "$LOG_FILE" 2>&1 &
+  pid=$!
+  echo "$pid" > "$PID_FILE"
+  echo "LLM Wiki starting in background (PID $pid)."
+  echo "  Log:  tail -f $LOG_FILE"
+  echo "  Stop: ./stop.sh"
+  exit 0
+fi
+
+needs_build() {
+  [ -f dist/index.html ] || return 0
+  [ "${LLM_WIKI_FORCE_BUILD:-0}" = "1" ] && return 0
+  # Rebuild only when some source is newer than the last build output.
+  [ -z "$(find src index.html package.json vite.config.ts tsconfig.app.json \
+        -newer dist/index.html -print -quit 2>/dev/null)" ]
+}
 
 build_webui() {
   if [ "${LLM_WIKI_SKIP_BUILD:-0}" = "1" ]; then
@@ -18,6 +44,12 @@ build_webui() {
       echo "LLM_WIKI_SKIP_BUILD=1 but dist/index.html is missing." >&2
       exit 1
     fi
+    echo "LLM_WIKI_SKIP_BUILD=1, skipping WebUI build."
+    return
+  fi
+
+  if ! needs_build; then
+    echo "dist/ is up to date, skipping WebUI build."
     return
   fi
 

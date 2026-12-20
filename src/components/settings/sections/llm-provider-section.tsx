@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2, Server } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Copy, Loader2, XCircle, Plus, Trash2, Server } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { invoke } from "@/lib/transport"
 import { Input } from "@/components/ui/input"
@@ -17,6 +17,7 @@ import { testLlmConnection, testLlmFunction, type ProviderTestResult } from "@/l
 import { projectLlmProfile, resolveProjectLlmConfig } from "@/lib/llm-task-routing"
 import { saveProjectLlmOverride } from "@/lib/project-store"
 import { normalizeReasoningForProvider, resolveReasoningCapabilities } from "@/lib/reasoning-capabilities"
+import { buildCurlCommand } from "@/lib/curl-preview"
 
 const HTTP_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 
@@ -77,7 +78,12 @@ export function LlmProviderSection() {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [savedId, setSavedId] = useState<string | null>(null)
   const [addDialogOpen, setAddDialogOpen] = useState(false)
-  const presets = useMemo(() => availableLlmPresets(customLlmPresets), [customLlmPresets])
+  const presets = useMemo(() => {
+    const all = availableLlmPresets(customLlmPresets)
+    if (!activePresetId) return all
+    const active = all.find((preset) => preset.id === activePresetId)
+    return active ? [active, ...all.filter((preset) => preset.id !== activePresetId)] : all
+  }, [customLlmPresets, activePresetId])
 
   function toggleExpand(id: string) {
     setExpanded((prev) => ({ ...prev, [id]: !prev[id] }))
@@ -569,6 +575,8 @@ function PresetRow({
   const [extraBodyError, setExtraBodyError] = useState(false)
   const isLocalCliProvider = preset.provider === "claude-code" || preset.provider === "codex-cli"
   const [testState, setTestState] = useState<ProviderTestState>({ kind: "idle" })
+  const [curlOpen, setCurlOpen] = useState(false)
+  const [curlCopied, setCurlCopied] = useState(false)
   const hasConfig = !!apiKey || !!ov.baseUrl || !!ov.model || !!ov.azureApiVersion || !!ov.azureModelFamily
     || Object.keys(ov.customHeaders ?? {}).length > 0
     || Object.keys(ov.extraRequestBody ?? {}).length > 0
@@ -585,6 +593,25 @@ function PresetRow({
     () => resolveConfig(preset, ov, useWikiStore.getState().globalLlmConfig),
     [apiKey, apiMode, azureApiVersion, azureModelFamily, baseUrl, context, model, preset, reasoning, ov],
   )
+
+  const curlCommand = useMemo(() => {
+    if (!curlOpen || isLocalCliProvider) return ""
+    try {
+      return buildCurlCommand(resolvedConfig)
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+  }, [curlOpen, isLocalCliProvider, resolvedConfig])
+
+  async function copyCurlCommand() {
+    try {
+      await navigator.clipboard.writeText(curlCommand)
+      setCurlCopied(true)
+      setTimeout(() => setCurlCopied(false), 1500)
+    } catch (error) {
+      console.error("[llm-provider] copy curl failed:", error)
+    }
+  }
 
   async function runProviderTest(kind: "connection" | "function") {
     setTestState({
@@ -1026,6 +1053,18 @@ function PresetRow({
               >
                 {t("settings.sections.llm.testFunction")}
               </button>
+              {!isLocalCliProvider && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurlCopied(false)
+                    setCurlOpen(true)
+                  }}
+                  className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {t("settings.sections.llm.previewRequest")}
+                </button>
+              )}
             </div>
             {testState.kind === "running" && (
               <p className="text-xs text-muted-foreground">{testState.label}</p>
@@ -1052,6 +1091,39 @@ function PresetRow({
           )}
         </div>
       )}
+
+      <Dialog
+        open={curlOpen}
+        onOpenChange={(next) => {
+          setCurlOpen(next)
+          if (!next) setCurlCopied(false)
+        }}
+      >
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t("settings.sections.llm.curlPreview.title")}</DialogTitle>
+            <DialogDescription>
+              {t("settings.sections.llm.curlPreview.warning")}
+              {streamingEnabled && (
+                <span className="mt-1 block">
+                  {t("settings.sections.llm.curlPreview.streamingHint")}
+                </span>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <pre className="max-h-[50vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">
+            <code>{curlCommand}</code>
+          </pre>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => void copyCurlCommand()}>
+              {curlCopied ? <Check className="mr-1 h-4 w-4" /> : <Copy className="mr-1 h-4 w-4" />}
+              {curlCopied
+                ? t("settings.sections.llm.curlPreview.copied")
+                : t("settings.sections.llm.curlPreview.copy")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

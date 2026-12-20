@@ -58,3 +58,6 @@ pnpm-debug.log*
 .claude/
 # WorkBuddy assistant workspace (session logs, memory) — local only
 .workbuddy/
+
+# Tool caches
+.codegraph/

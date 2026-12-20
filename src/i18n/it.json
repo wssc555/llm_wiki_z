@@ -481,7 +481,23 @@
     "affectedPages": "Pagine",
     "allClear": "Tutto a posto — niente da revisionare",
     "resolvedDivider": "— Risolti —",
-    "actionFailed": "L'azione non è riuscita e resta in sospeso. Puoi riprovare: {{error}}"
+    "actionFailed": "L'azione non è riuscita e resta in sospeso. Puoi riprovare: {{error}}",
+    "rebuild": {
+      "button": "Ricostruisci tutto",
+      "hint": "Ricontrolla le voci in sospeso con regole e LLM",
+      "confirm": "Ricostruire le voci di revisione in sospeso? Prima le regole eliminano le voci obsolete, poi l'LLM esamina le restanti; le voci possono essere eliminate o aggiornate nella descrizione. Se è in corso un'importazione, è meglio attendere.",
+      "runningRules": "Controllo delle voci con le regole…",
+      "runningLlm": "Revisione LLM {{done}} / {{total}}",
+      "cancel": "Annulla",
+      "failed": "Ricostruzione non riuscita: {{error}}",
+      "summaryTitle": "Ricostruzione completata",
+      "summaryDescription": "I risultati sono stati applicati all'elenco in sospeso. Le voci risolte non sono state modificate.",
+      "summaryCounts": "Eliminate per regola {{ruleDeleted}} · Eliminate dall'LLM {{llmDeleted}} · Aggiornate {{updated}} · Mantenute {{kept}}",
+      "summaryUnprocessed": "Non ricontrollate: {{count}}",
+      "llmSkipped": "Nessun LLM configurato: è stato eseguito solo il controllo con regole.",
+      "cancelled": "Annullato: le voci non elaborate sono rimaste invariate.",
+      "failuresTitle": "{{count}} voci non sono state esaminate e sono state mantenute"
+    }
   },
   "settings": {
     "title": "Impostazioni",
@@ -640,6 +656,14 @@
         "testFunction": "Testa il funzionamento",
         "testingConnection": "Test della connessione…",
         "testingFunction": "Test del funzionamento…",
+        "previewRequest": "Anteprima richiesta",
+        "curlPreview": {
+          "title": "Anteprima della richiesta (curl)",
+          "warning": "Questo comando contiene la tua API key in chiaro. Non condividerlo pubblicamente. È pensato per shell POSIX (bash/zsh).",
+          "streamingHint": "Lo streaming è attivo: l'anteprima corrisponde alla richiesta reale e restituisce un flusso di eventi SSE nel terminale, non un singolo oggetto JSON.",
+          "copy": "Copia",
+          "copied": "Copiato"
+        },
         "deploymentName": "Nome del deployment",
         "azureApiVersion": "Versione API di Azure",
         "azureApiVersionHint": "Inviata come parametro di query api-version di Azure OpenAI.",
@@ -955,6 +979,35 @@
           "exportDownloaded": "Download di {{name}} avviato",
           "imported": "{{name}} importato. Cambia progetto per aprirlo."
         },
+        "appConfig": {
+          "title": "Configurazione dell'applicazione",
+          "description": "Esporta o importa impostazioni di provider LLM, embedding, parsing, rete e generali come file JSON. Le esportazioni includono le API key in chiaro.",
+          "export": "Esporta configurazione",
+          "import": "Importa configurazione",
+          "exportConfirm": "Esportare la configurazione? Il file contiene API key in chiaro: conservalo in modo sicuro e non condividerlo.",
+          "exported": "Download di {{name}} avviato",
+          "exportFailed": "Esportazione non riuscita: {{error}}",
+          "groupCount": "{{group}} ({{count}})",
+          "groups": {
+            "llm": "Configurazione LLM",
+            "retrieval": "Ricerca / embedding",
+            "parsing": "Parsing",
+            "network": "Rete / servizi",
+            "general": "Generali"
+          },
+          "importConfirm": "L'importazione sovrascriverà queste impostazioni attuali:\n{{scope}}\n\nIl file potrebbe contenere API key in chiaro. Importa solo file da una fonte affidabile.",
+          "importPartial": "Importate {{applied}} impostazioni, ma queste chiavi non sono state scritte:\n{{failed}}",
+          "importFailed": "Importazione non riuscita: {{error}}",
+          "importNothing": "Nessuna impostazione importata.",
+          "importReloadConfirm": "Importazione completata. Ricaricare l'interfaccia per applicare le modifiche?",
+          "importErrors": {
+            "invalidJson": "Il file non è un JSON valido.",
+            "unsupportedVersion": "La versione del file di esportazione non è supportata.",
+            "invalidConfig": "La sezione config è mancante o non valida.",
+            "invalidConfigKey": "Il valore di \"{{key}}\" ha una struttura non valida.",
+            "noConfigKeys": "Nessuna impostazione riconoscibile trovata nel file."
+          }
+        },
         "history": {
           "title": "Cronologia delle versioni dei file",
           "description": "Gli snapshot di rollback opzionali sono salvati in .llm-wiki/history. I file attuali non vengono conservati qui.",
@@ -1177,6 +1230,17 @@
         "review": "Elementi di revisione",
         "cache": "Salvataggio cache",
         "embed": "Generazione embedding"
+      },
+      "subSteps": {
+        "title": "Dettaglio fasi",
+        "migrate": "Controllo riepilogo legacy",
+        "file": "Scrittura {{path}}",
+        "repair": "Riparazione file troncati",
+        "aggregates": "Aggiornamento indice e panoramica",
+        "log": "Aggiornamento log",
+        "summary": "Scrittura riepilogo di riserva",
+        "images": "Inserimento immagini",
+        "fileTree": "Aggiornamento albero file"
       }
     },
     "retryCountdown": "Nuovo tentativo tra {{seconds}}s ({{attempt}}/{{max}})",
