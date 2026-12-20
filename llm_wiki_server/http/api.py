@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import ipaddress
 import json
 import logging
 import mimetypes
 import os
+import re
+import time
 from collections import deque
 from pathlib import Path
 
@@ -36,6 +39,9 @@ from ..events import (
     wait_sse_item,
 )
 from ..storage import lance
+from ..usage import UsageEvent, record_event
+from ..usage import tokens as usage_tokens
+from ..usage.redact import TRUNCATION_MARKER
 from ..wiki_pages import write_wiki_page_verified
 from . import security, static_files
 
@@ -966,6 +972,126 @@ async def events(request: Request) -> StreamingResponse:
 # ── upstream proxy ───────────────────────────────────────────────────────
 
 
+_LLM_PROXY_URL_MARKERS = (
+    "/chat/completions",
+    ":generatecontent",
+    ":streamgeneratecontent",
+    "/messages",
+    "/embeddings",
+    ":embedcontent",
+    ":batchembedcontents",
+)
+_LLM_PROXY_PAYLOAD_KEYS = ("messages", "contents", "input")
+_GOOGLE_MODEL_IN_URL_RE = re.compile(r"/models/([^/:?]+)")
+_PROXY_CAPTURE_LIMIT = 256 * 1024
+_PROXY_GZIP_CAPTURE_LIMIT = 1024 * 1024
+
+
+def _parse_proxy_request_payload(payload: object) -> dict | None:
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", "replace")
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _proxy_provider_name(url: str) -> str:
+    try:
+        host = (httpx.URL(url).host or "").lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    if not host:
+        return "proxy"
+    if "openai.azure.com" in host or "azure" in host:
+        return "azure"
+    if host == "api.openai.com" or host.endswith(".openai.com"):
+        return "openai"
+    if "anthropic.com" in host:
+        return "anthropic"
+    if "googleapis.com" in host:
+        return "google"
+    if "ollama" in host:
+        return "ollama"
+    return host
+
+
+def _detect_llm_proxy_call(url: str, payload: object) -> dict | None:
+    """Identify LLM traffic passing through ``/proxy``.
+
+    Requires both an LLM-style URL marker and a JSON body carrying a
+    ``messages`` / ``contents`` / ``input`` field so non-LLM APIs are ignored.
+    """
+    lower_url = url.lower()
+    if not any(marker in lower_url for marker in _LLM_PROXY_URL_MARKERS):
+        return None
+    parsed = _parse_proxy_request_payload(payload)
+    if parsed is None:
+        return None
+    if not any(key in parsed for key in _LLM_PROXY_PAYLOAD_KEYS):
+        return None
+    raw_model = parsed.get("model")
+    model = raw_model if isinstance(raw_model, str) else ""
+    if not model:
+        match = _GOOGLE_MODEL_IN_URL_RE.search(url)
+        if match:
+            model = match.group(1)
+    is_embedding = (
+        "/embeddings" in lower_url
+        or ":embedcontent" in lower_url
+        or ":batchembedcontents" in lower_url
+    )
+    return {
+        "provider": _proxy_provider_name(url),
+        "model": model or "unknown",
+        "request_kind": "embedding" if is_embedding else "chat",
+        "stream": bool(parsed.get("stream")) or "streamgeneratecontent" in lower_url,
+        "request_body": parsed,
+    }
+
+
+def _record_proxy_event(
+    info: dict,
+    *,
+    started_at_ms: int,
+    t0: float,
+    status: str,
+    error: str | None,
+    first_chunk_ms: int | None,
+    response_text: str | None,
+    usage: tuple[int | None, int | None] | None,
+    completion_text: str | None,
+) -> None:
+    try:
+        usage_input, usage_output = usage if usage is not None else (None, None)
+        record_event(
+            UsageEvent(
+                source="proxy",
+                provider=info["provider"],
+                model=info["model"],
+                started_at_ms=started_at_ms,
+                request_kind=info["request_kind"],
+                stream=bool(info.get("stream")),
+                status=status,
+                duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+                first_token_ms=first_chunk_ms,
+                request_body=info["request_body"],
+                response_body=response_text,
+                usage_input=usage_input,
+                usage_output=usage_output,
+                completion_text=completion_text,
+                error=error,
+            )
+        )
+    except Exception:  # noqa: BLE001 - usage logging must never break proxy
+        logger.debug("[usage] failed to record proxy event", exc_info=True)
+
+
 def _is_link_local_url(url: str) -> bool:
     try:
         parsed = httpx.URL(url)
@@ -1012,6 +1138,10 @@ async def upstream_proxy(request: Request) -> Response:
     }
     payload = body.get("body")
 
+    started_at_ms = int(time.time() * 1000)
+    t0 = time.monotonic()
+    llm_info = _detect_llm_proxy_call(url, payload)
+
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=30.0, read=PROXY_IDLE_TIMEOUT, write=30.0, pool=30.0),
         # Mirror Rust `configure_http_client`: accept invalid certificates only
@@ -1025,13 +1155,128 @@ async def upstream_proxy(request: Request) -> Response:
         )
     except httpx.HTTPError as err:
         await client.aclose()
+        if llm_info is not None:
+            _record_proxy_event(
+                llm_info,
+                started_at_ms=started_at_ms,
+                t0=t0,
+                status="error",
+                error=str(err),
+                first_chunk_ms=None,
+                response_text=None,
+                usage=None,
+                completion_text=None,
+            )
         raise ApiError(502, f"Upstream request failed: {err}") from err
 
+    response_encoding = (upstream.headers.get("content-encoding") or "").strip().lower()
+    collector = usage_tokens.SseUsageCollector() if llm_info is not None else None
+    raw_capture = bytearray()
+    gzip_capture = bytearray()
+    line_buffer = bytearray()
+    capture_truncated = False
+    first_chunk_ms: int | None = None
+    status = "ok"
+    error_text: str | None = None
+    completed = False
+    upstream_failed = upstream.status_code >= 400
+
+    def _feed_plain_chunk(chunk: bytes) -> None:
+        if collector is None:
+            return
+        line_buffer.extend(chunk)
+        while True:
+            newline = line_buffer.find(b"\n")
+            if newline < 0:
+                break
+            line = bytes(line_buffer[:newline])
+            del line_buffer[: newline + 1]
+            collector.feed(line)
+
     async def forward():
+        nonlocal capture_truncated, first_chunk_ms, status, error_text, completed
         try:
             async for chunk in upstream.aiter_raw():
+                if llm_info is not None:
+                    if first_chunk_ms is None:
+                        first_chunk_ms = int((time.monotonic() - t0) * 1000)
+                    if response_encoding == "gzip":
+                        if len(gzip_capture) < _PROXY_GZIP_CAPTURE_LIMIT:
+                            room = _PROXY_GZIP_CAPTURE_LIMIT - len(gzip_capture)
+                            gzip_capture.extend(chunk[:room])
+                            if len(chunk) > room:
+                                capture_truncated = True
+                        else:
+                            capture_truncated = True
+                    elif response_encoding in ("", "identity"):
+                        if len(raw_capture) < _PROXY_CAPTURE_LIMIT:
+                            room = _PROXY_CAPTURE_LIMIT - len(raw_capture)
+                            raw_capture.extend(chunk[:room])
+                            if len(chunk) > room:
+                                capture_truncated = True
+                        else:
+                            capture_truncated = True
+                        _feed_plain_chunk(chunk)
                 yield chunk
+            completed = True
+        except (asyncio.CancelledError, GeneratorExit):
+            status = "cancelled"
+            raise
+        except Exception as err:  # noqa: BLE001 - recorded below, then re-raised
+            status = "error"
+            error_text = str(err)
+            raise
         finally:
+            if not completed and status == "ok":
+                status = "cancelled"
+            if completed and upstream_failed:
+                status = "error"
+                error_text = f"HTTP {upstream.status_code}"
+            if llm_info is not None:
+                response_text: str | None = None
+                usage_hint: tuple[int | None, int | None] | None = None
+                completion_text: str | None = None
+                try:
+                    if response_encoding == "gzip":
+                        if gzip_capture:
+                            try:
+                                decoded = gzip.decompress(bytes(gzip_capture)).decode(
+                                    "utf-8", "replace"
+                                )
+                                response_text = decoded
+                                if collector is not None:
+                                    collector.feed_text(decoded)
+                            except Exception:  # noqa: BLE001 - truncated/invalid gzip
+                                response_text = f"<binary: {response_encoding}>"
+                        else:
+                            response_text = f"<binary: {response_encoding}>"
+                    elif response_encoding in ("", "identity"):
+                        if line_buffer.strip() and collector is not None:
+                            collector.feed(bytes(line_buffer))
+                        response_text = raw_capture.decode("utf-8", "replace")
+                        if capture_truncated:
+                            response_text += f"\n{TRUNCATION_MARKER}"
+                    else:
+                        # brotli / deflate / zstd: skip usage parsing, keep a marker.
+                        response_text = f"<binary: {response_encoding}>"
+                    if collector is not None:
+                        usage_in, usage_out = collector.usage()
+                        if usage_in is not None or usage_out is not None:
+                            usage_hint = (usage_in, usage_out)
+                        completion_text = collector.text() or None
+                except Exception:  # noqa: BLE001 - capture failures are non-fatal
+                    response_text = response_text or None
+                _record_proxy_event(
+                    llm_info,
+                    started_at_ms=started_at_ms,
+                    t0=t0,
+                    status=status,
+                    error=error_text,
+                    first_chunk_ms=first_chunk_ms,
+                    response_text=response_text,
+                    usage=usage_hint,
+                    completion_text=completion_text,
+                )
             await upstream.aclose()
             await client.aclose()
 

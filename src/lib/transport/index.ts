@@ -8,6 +8,7 @@
 
 export {
   invoke,
+  requestJson,
   listen,
   convertFileSrc,
   openDialog as open,

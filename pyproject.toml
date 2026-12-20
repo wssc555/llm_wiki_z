@@ -21,6 +21,7 @@ dependencies = [
   "ebooklib>=0.18",
   "Pillow>=10",
   "pydantic>=2.7",
+  "tiktoken>=0.8",            # local token estimate fallback for LLM usage logs
   "pymupdf>=1.24",            # PyMuPDF4LLM -> Markdown
   "pdfmux~=1.9",              # self-healing multi-channel extraction (1.x API, see design R4)
   "docling>=2",               # IBM layout/table model pipeline

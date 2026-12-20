@@ -108,6 +108,7 @@ import logging
 import math
 import os
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -118,6 +119,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 
 from llm_wiki_server.storage import lance
+from llm_wiki_server.usage import UsageEvent, record_event
 
 _LOG = logging.getLogger(__name__)
 
@@ -870,6 +872,55 @@ def enrich_chunk(title: str, chunk: MarkdownChunk) -> str:
 # ── embedding HTTP transport (mirror of search.rs) ───────────────────────
 
 
+def _embedding_usage_provider(settings: EmbeddingSettings, endpoint: str) -> str:
+    if is_google_embedding_config(settings):
+        return "google"
+    if is_doubao_multimodal_embedding_config(settings):
+        return "doubao"
+    try:
+        host = (httpx.URL(endpoint).host or "").lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    if not host:
+        return "embedding"
+    if "volces.com" in host or "volcengine" in host:
+        return "volcengine"
+    if host in ("api.openai.com",) or host.endswith(".openai.com"):
+        return "openai"
+    return "embedding" if is_local_or_private_http_endpoint(endpoint) else host
+
+
+def _record_embedding_usage(
+    settings: EmbeddingSettings,
+    endpoint: str,
+    request_body: Any,
+    *,
+    started_at_ms: int,
+    t0: float,
+    status: str,
+    error: str | None,
+) -> None:
+    try:
+        record_event(
+            UsageEvent(
+                source="embedding",
+                provider=_embedding_usage_provider(settings, endpoint),
+                model=settings.model,
+                started_at_ms=started_at_ms,
+                request_kind="embedding",
+                stream=False,
+                status=status,
+                duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+                first_token_ms=None,
+                request_body=request_body,
+                response_body=None,
+                error=error,
+            )
+        )
+    except Exception:  # noqa: BLE001 - usage logging must never break embedding
+        _LOG.debug("[usage] failed to record embedding event", exc_info=True)
+
+
 def supports_embedding_batch(settings: EmbeddingSettings) -> bool:
     """``supports_embedding_batch``: everything except Gemini native / Doubao vision."""
     return not is_google_embedding_config(settings) and not is_doubao_multimodal_embedding_config(
@@ -890,25 +941,48 @@ async def fetch_embedding_batch(
 
     endpoint = volcengine_embedding_endpoint(settings)
     headers = _request_headers(settings, endpoint, google=False)
-    async with _client(endpoint) as client:
-        try:
-            response = await client.post(
-                endpoint, headers=headers, json={"model": settings.model, "input": list(texts)}
-            )
-        except httpx.HTTPError as err:
-            raise _EmbeddingOther(f"Embedding batch request failed: {err}") from err
-        response_text = response.text
-    if not 200 <= response.status_code < 300:
-        raise _EmbeddingOther(
-            f"Embedding batch API HTTP {_status_text(response.status_code)}: {response_text[:200]}"
-        )
+    request_body = {"model": settings.model, "input": list(texts)}
+    started_at_ms = int(time.time() * 1000)
+    t0 = time.monotonic()
+    status = "ok"
+    error_text: str | None = None
     try:
-        data = json.loads(response_text)
-    except ValueError as err:
-        raise _EmbeddingOther(
-            f"Embedding batch response parse failed: {err}: {response_text[:200]}"
-        ) from err
-    return parse_embedding_batch_values(data, len(texts))
+        async with _client(endpoint) as client:
+            try:
+                response = await client.post(
+                    endpoint, headers=headers, json=request_body
+                )
+            except httpx.HTTPError as err:
+                raise _EmbeddingOther(f"Embedding batch request failed: {err}") from err
+            response_text = response.text
+        if not 200 <= response.status_code < 300:
+            raise _EmbeddingOther(
+                f"Embedding batch API HTTP {_status_text(response.status_code)}: {response_text[:200]}"
+            )
+        try:
+            data = json.loads(response_text)
+        except ValueError as err:
+            raise _EmbeddingOther(
+                f"Embedding batch response parse failed: {err}: {response_text[:200]}"
+            ) from err
+        return parse_embedding_batch_values(data, len(texts))
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    except Exception as err:
+        status = "error"
+        error_text = str(err)
+        raise
+    finally:
+        _record_embedding_usage(
+            settings,
+            endpoint,
+            request_body,
+            started_at_ms=started_at_ms,
+            t0=t0,
+            status=status,
+            error=error_text,
+        )
 
 
 def parse_embedding_batch_values(data: Any, expected: int) -> list[list[float]]:
@@ -1010,26 +1084,48 @@ async def _fetch_embedding_once(text: str, settings: EmbeddingSettings) -> list[
     else:
         body = {"model": settings.model, "input": text}
 
-    async with _client(endpoint) as client:
-        try:
-            response = await client.post(endpoint, headers=headers, json=body)
-        except httpx.HTTPError as err:
-            raise _EmbeddingOther(f"Embedding request failed: {err}") from err
-        response_text = response.text
-    status = response.status_code
-    if not 200 <= status < 300:
-        preview = response_text[:200]
-        message = f"Embedding API HTTP {_status_text(status)}: {preview}"
-        if looks_like_oversize_error(status, response_text):
-            raise _EmbeddingOversize(message)
-        raise _EmbeddingOther(message)
+    started_at_ms = int(time.time() * 1000)
+    t0 = time.monotonic()
+    status = "ok"
+    error_text: str | None = None
     try:
-        data = json.loads(response_text)
-    except ValueError as err:
-        raise _EmbeddingOther(
-            f"Embedding response parse failed: {err}: {response_text[:200]}"
-        ) from err
-    return parse_embedding_values(data, is_google, is_doubao_multimodal)
+        async with _client(endpoint) as client:
+            try:
+                response = await client.post(endpoint, headers=headers, json=body)
+            except httpx.HTTPError as err:
+                raise _EmbeddingOther(f"Embedding request failed: {err}") from err
+            response_text = response.text
+        status_code = response.status_code
+        if not 200 <= status_code < 300:
+            preview = response_text[:200]
+            message = f"Embedding API HTTP {_status_text(status_code)}: {preview}"
+            if looks_like_oversize_error(status_code, response_text):
+                raise _EmbeddingOversize(message)
+            raise _EmbeddingOther(message)
+        try:
+            data = json.loads(response_text)
+        except ValueError as err:
+            raise _EmbeddingOther(
+                f"Embedding response parse failed: {err}: {response_text[:200]}"
+            ) from err
+        return parse_embedding_values(data, is_google, is_doubao_multimodal)
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    except Exception as err:
+        status = "error"
+        error_text = str(err)
+        raise
+    finally:
+        _record_embedding_usage(
+            settings,
+            endpoint,
+            body,
+            started_at_ms=started_at_ms,
+            t0=t0,
+            status=status,
+            error=error_text,
+        )
 
 
 def parse_embedding_values(data: Any, is_google: bool, is_doubao_multimodal: bool) -> list[float]:

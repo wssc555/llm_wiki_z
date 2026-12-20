@@ -24,6 +24,7 @@
     "graph": "关系图",
     "lint": "检查",
     "review": "待审阅",
+    "usageLog": "用量日志",
     "skills": "Skills",
     "settings": "设置",
     "settingsShortcut": " (Cmd/Ctrl+,)",
@@ -1369,5 +1370,63 @@
     "minutesAgo": "{{count}} 分钟前",
     "hoursAgo": "{{count}} 小时前",
     "daysAgo": "{{count}} 天前"
+  },
+  "usageLog": {
+    "title": "LLM 用量日志",
+    "rpm": "RPM（近 60 秒）",
+    "tpm": "TPM（近 60 秒）",
+    "totalRequests": "请求总数",
+    "totalTokens": "Token 总量",
+    "dropped": "丢弃的日志记录数",
+    "startDate": "开始日期",
+    "endDate": "结束日期",
+    "source": "来源",
+    "allSources": "全部来源",
+    "provider": "提供商",
+    "allProviders": "全部提供商",
+    "model": "模型",
+    "allModels": "全部模型",
+    "status": "状态",
+    "allStatuses": "全部状态",
+    "refresh": "刷新",
+    "empty": "暂无用量记录",
+    "loadFailed": "加载用量日志失败",
+    "loading": "加载中……",
+    "estimatedHint": "~ 表示估算值（非 API 返回）",
+    "prev": "上一页",
+    "next": "下一页",
+    "pageInfo": "第 {{page}} / {{pages}} 页",
+    "columns": {
+      "time": "时间",
+      "source": "来源",
+      "provider": "提供商",
+      "model": "模型",
+      "status": "状态",
+      "duration": "用时",
+      "firstToken": "首字",
+      "inputTokens": "输入 Token",
+      "outputTokens": "输出 Token"
+    },
+    "statuses": {
+      "ok": "成功",
+      "error": "失败",
+      "cancelled": "已取消"
+    },
+    "sources": {
+      "agent": "Agent",
+      "proxy": "直连",
+      "embedding": "Embedding"
+    },
+    "detail": {
+      "title": "请求详情",
+      "request": "请求参数",
+      "responseRaw": "响应 raw",
+      "responseFormatted": "响应格式化",
+      "copy": "复制",
+      "copied": "已复制",
+      "noRequest": "无请求内容",
+      "noResponse": "无响应内容",
+      "error": "错误信息"
+    }
   }
 }

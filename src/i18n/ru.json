@@ -24,6 +24,7 @@
     "graph": "Граф",
     "lint": "Проверка",
     "review": "Ревью",
+    "usageLog": "Журнал использования",
     "skills": "Навыки",
     "settings": "Настройки",
     "settingsShortcut": " (Cmd/Ctrl+,)",
@@ -1369,5 +1370,63 @@
     "minutesAgo": "{{count}} мин назад",
     "hoursAgo": "{{count}} ч назад",
     "daysAgo": "{{count}} дн. назад"
+  },
+  "usageLog": {
+    "title": "Журнал использования LLM",
+    "rpm": "RPM (последние 60 с)",
+    "tpm": "TPM (последние 60 с)",
+    "totalRequests": "Всего запросов",
+    "totalTokens": "Всего токенов",
+    "dropped": "Отброшенные записи журнала",
+    "startDate": "Дата начала",
+    "endDate": "Дата окончания",
+    "source": "Источник",
+    "allSources": "Все источники",
+    "provider": "Провайдер",
+    "allProviders": "Все провайдеры",
+    "model": "Модель",
+    "allModels": "Все модели",
+    "status": "Статус",
+    "allStatuses": "Все статусы",
+    "refresh": "Обновить",
+    "empty": "Записей об использовании нет",
+    "loadFailed": "Не удалось загрузить журнал использования",
+    "loading": "Загрузка...",
+    "estimatedHint": "~ означает оценочное значение токенов",
+    "prev": "Назад",
+    "next": "Вперёд",
+    "pageInfo": "Страница {{page}} / {{pages}}",
+    "columns": {
+      "time": "Время",
+      "source": "Источник",
+      "provider": "Провайдер",
+      "model": "Модель",
+      "status": "Статус",
+      "duration": "Длительность",
+      "firstToken": "Первый токен",
+      "inputTokens": "Входные токены",
+      "outputTokens": "Выходные токены"
+    },
+    "statuses": {
+      "ok": "Успех",
+      "error": "Ошибка",
+      "cancelled": "Отменено"
+    },
+    "sources": {
+      "agent": "Agent",
+      "proxy": "Напрямую",
+      "embedding": "Embedding"
+    },
+    "detail": {
+      "title": "Детали запроса",
+      "request": "Запрос",
+      "responseRaw": "Ответ (raw)",
+      "responseFormatted": "Ответ (форматированный)",
+      "copy": "Копировать",
+      "copied": "Скопировано",
+      "noRequest": "Нет тела запроса",
+      "noResponse": "Нет тела ответа",
+      "error": "Ошибка"
+    }
   }
 }

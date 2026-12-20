@@ -80,9 +80,11 @@ Not aligned / absent on purpose:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import json
 import logging
+import time
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -98,6 +100,10 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+
+from ..usage import UsageEvent, record_event
+from ..usage import tokens as usage_tokens
+from ..usage.redact import TRUNCATION_MARKER
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +161,34 @@ class Provider(StrEnum):
 
 
 KEY_REQUIRED_PROVIDERS = frozenset({"openai", "anthropic", "google", "azure", "minimax"})
+
+#: Providers whose OpenAI-compatible body accepts ``stream_options.include_usage``.
+#: Only streamed bodies get the field; unknown gateways may reject it and the
+#: stream retries once without it (see :meth:`LlmClient._iter_sse`).
+STREAM_USAGE_PROVIDERS = frozenset(
+    {Provider.OPENAI.value, Provider.AZURE.value, Provider.OLLAMA.value, Provider.CUSTOM.value}
+)
+
+#: Upper bound of raw SSE bytes captured for the usage log detail view.
+RAW_SSE_CAPTURE_LIMIT = 256 * 1024
+
+#: 4xx statuses gateways use to reject an unknown request field. Only these
+#: trigger the "retry without ``stream_options``" fallback; auth (401/403) or
+#: rate-limit (429) errors must not re-send the request.
+STREAM_USAGE_RETRY_STATUSES = frozenset({400, 404, 422})
+
+
+def _without_stream_usage(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy of ``body`` with our injected ``stream_options.include_usage`` removed."""
+    copied = dict(body)
+    options = copied.get("stream_options")
+    if isinstance(options, dict):
+        remaining = {key: value for key, value in options.items() if key != "include_usage"}
+        if remaining:
+            copied["stream_options"] = remaining
+        else:
+            copied.pop("stream_options", None)
+    return copied
 
 
 class ProviderErrorKind(StrEnum):
@@ -520,10 +554,12 @@ class LlmClient:
             return text
 
         chunks: list[str] = []
-        async for delta in self.iter_text_stream(system, user, images, cancel=cancel):
-            chunks.append(delta)
-            if on_delta is not None:
-                on_delta(delta)
+        stream = self.iter_text_stream(system, user, images, cancel=cancel)
+        async with contextlib.aclosing(stream):
+            async for delta in stream:
+                chunks.append(delta)
+                if on_delta is not None:
+                    on_delta(delta)
         return "".join(chunks).strip()
 
     async def iter_text_stream(
@@ -583,9 +619,10 @@ class LlmClient:
             return
 
         produced = False
-        async for delta in stream:
-            produced = True
-            yield delta
+        async with contextlib.aclosing(stream):
+            async for delta in stream:
+                produced = True
+                yield delta
         if not produced:
             raise ProviderError(EMPTY_CONTENT_MESSAGE, kind=ProviderErrorKind.PROVIDER)
 
@@ -614,6 +651,8 @@ class LlmClient:
             for key, value in self.config.extra_request_body.items():
                 if key not in RESERVED_REQUEST_BODY_KEYS:
                     body[key] = value
+        if stream and self.config.provider in STREAM_USAGE_PROVIDERS:
+            body["stream_options"] = {"include_usage": True}
         adapt_openai_strict_completion_body(body, self.config)
         apply_openai_reasoning(body, self.config)
         return body
@@ -669,21 +708,110 @@ class LlmClient:
 
     # -- provider calls ----------------------------------------------------
 
+    def _record_usage(
+        self,
+        *,
+        body: Mapping[str, Any],
+        response_text: str | None,
+        started_at_ms: int,
+        t0: float,
+        status: str,
+        error: str | None,
+        stream: bool,
+        first_token_ms: int | None,
+        usage: tuple[int | None, int | None] | None,
+        completion_text: str | None,
+    ) -> None:
+        """Emit one agent usage event; never raises into the request path."""
+        try:
+            raw_model = body.get("model") if isinstance(body, Mapping) else None
+            model = raw_model if isinstance(raw_model, str) and raw_model else self.config.model
+            usage_input, usage_output = usage if usage is not None else (None, None)
+            record_event(
+                UsageEvent(
+                    source="agent",
+                    provider=self.config.provider,
+                    model=model,
+                    started_at_ms=started_at_ms,
+                    request_kind="chat",
+                    stream=stream,
+                    status=status,
+                    duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+                    first_token_ms=first_token_ms,
+                    request_body=body,
+                    response_body=response_text,
+                    usage_input=usage_input,
+                    usage_output=usage_output,
+                    completion_text=completion_text,
+                    error=error,
+                )
+            )
+        except Exception:  # noqa: BLE001 - usage logging must never break calls
+            logger.debug("[usage] failed to record agent event", exc_info=True)
+
     async def _post_json(
         self, url: str, headers: Mapping[str, str], body: dict[str, Any]
     ) -> str:
         """POST, then return the body text; HTTP errors become ProviderError."""
+        started_at_ms = int(time.time() * 1000)
+        t0 = time.monotonic()
+        status = "ok"
+        error_text: str | None = None
+        text: str | None = None
+        payload: Any = None
+        completion_text: str | None = None
         try:
-            response = await self._client.post(url, headers=headers, json=body)
-        except httpx.RequestError as err:
-            raise ProviderError(f"LLM request failed: {err}") from err
-        try:
-            text = response.text
-        except Exception as err:  # pragma: no cover - httpx decodes leniently
-            raise ProviderError(f"Failed to read LLM response: {err}") from err
-        if not _is_success(response.status_code):
-            raise _http_error(response.status_code, text)
-        return text
+            try:
+                response = await self._client.post(url, headers=headers, json=body)
+            except httpx.RequestError as err:
+                status = "error"
+                error_text = str(err)
+                raise ProviderError(f"LLM request failed: {err}") from err
+            try:
+                text = response.text
+            except Exception as err:  # pragma: no cover - httpx decodes leniently
+                status = "error"
+                error_text = str(err)
+                raise ProviderError(f"Failed to read LLM response: {err}") from err
+            if not _is_success(response.status_code):
+                status = "error"
+                error_text = f"HTTP {response.status_code}"
+                raise _http_error(response.status_code, text)
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                completion_text = usage_tokens.extract_assistant_text(payload)
+            return text
+        except ProviderError as err:
+            if status == "ok":
+                status = "error"
+            if error_text is None:
+                error_text = str(err)
+            raise
+        except Exception as err:
+            status = "error"
+            error_text = str(err)
+            raise
+        finally:
+            usage: tuple[int | None, int | None] | None = None
+            if payload is not None:
+                extracted = usage_tokens.extract_usage_from_payload(payload)
+                if extracted != (None, None):
+                    usage = extracted
+            self._record_usage(
+                body=body,
+                response_text=text,
+                started_at_ms=started_at_ms,
+                t0=t0,
+                status=status,
+                error=error_text,
+                stream=False,
+                first_token_ms=None,
+                usage=usage,
+                completion_text=completion_text,
+            )
 
     async def _generate_openai_like(
         self,
@@ -791,35 +919,120 @@ class LlmClient:
 
         The ``async with`` block guarantees that leaving early (error, cancel,
         consumer ``aclose()``) closes the upstream connection instead of
-        leaving it dangling.
+        leaving it dangling. A side-channel collector captures usage frames
+        and raw text for the usage log without touching the delta parsing.
         """
         logger.debug("LLM stream request: provider=%s", self.config.provider)
+        started_at_ms = int(time.time() * 1000)
+        t0 = time.monotonic()
+        status = "ok"
+        error_text: str | None = None
+        first_token_ms: int | None = None
+        collector = usage_tokens.SseUsageCollector()
+        raw_capture = bytearray()
+        capture_truncated = False
+        has_stream_usage_option = isinstance(body.get("stream_options"), dict) and (
+            body["stream_options"].get("include_usage") is True
+        )
+        attempt_body = body
+        attempts = 2 if has_stream_usage_option else 1
         try:
-            async with self._client.stream("POST", url, headers=headers, json=body) as response:
-                if not _is_success(response.status_code):
-                    raw = await response.aread()
-                    raise _http_error(response.status_code, raw.decode("utf-8", "replace"))
-
-                buffer = bytearray()
-                async for chunk in response.aiter_bytes():
-                    _raise_if_cancelled(cancel)
-                    buffer.extend(chunk)
-                    while True:
-                        newline = buffer.find(b"\n")
-                        if newline < 0:
-                            break
-                        line = bytes(buffer[:newline])
-                        del buffer[: newline + 1]
-                        delta = _parse_sse_line(line, parse_delta)
-                        if delta is not None:
-                            yield delta
-                # Rust flushes a trailing line that never got its newline.
-                if buffer.strip():
-                    delta = _parse_sse_line(bytes(buffer), parse_delta)
-                    if delta is not None:
-                        yield delta
-        except httpx.RequestError as err:
-            raise ProviderError(f"LLM stream failed: {err}") from err
+            for attempt in range(attempts):
+                retry_without_option = False
+                try:
+                    async with self._client.stream(
+                        "POST", url, headers=headers, json=attempt_body
+                    ) as response:
+                        if not _is_success(response.status_code):
+                            raw = await response.aread()
+                            if (
+                                attempt + 1 < attempts
+                                and response.status_code in STREAM_USAGE_RETRY_STATUSES
+                            ):
+                                attempt_body = _without_stream_usage(body)
+                                retry_without_option = True
+                            else:
+                                status = "error"
+                                error_text = f"HTTP {response.status_code}"
+                                raise _http_error(
+                                    response.status_code, raw.decode("utf-8", "replace")
+                                )
+                        else:
+                            buffer = bytearray()
+                            async for chunk in response.aiter_bytes():
+                                _raise_if_cancelled(cancel)
+                                if len(raw_capture) < RAW_SSE_CAPTURE_LIMIT:
+                                    room = RAW_SSE_CAPTURE_LIMIT - len(raw_capture)
+                                    raw_capture.extend(chunk[:room])
+                                    if len(chunk) > room:
+                                        capture_truncated = True
+                                else:
+                                    capture_truncated = True
+                                buffer.extend(chunk)
+                                while True:
+                                    newline = buffer.find(b"\n")
+                                    if newline < 0:
+                                        break
+                                    line = bytes(buffer[:newline])
+                                    del buffer[: newline + 1]
+                                    collector.feed(line)
+                                    delta = _parse_sse_line(line, parse_delta)
+                                    if delta is not None:
+                                        if first_token_ms is None:
+                                            first_token_ms = int(
+                                                (time.monotonic() - t0) * 1000
+                                            )
+                                        yield delta
+                            # Rust flushes a trailing line that never got its newline.
+                            if buffer.strip():
+                                line = bytes(buffer)
+                                collector.feed(line)
+                                delta = _parse_sse_line(line, parse_delta)
+                                if delta is not None:
+                                    if first_token_ms is None:
+                                        first_token_ms = int((time.monotonic() - t0) * 1000)
+                                    yield delta
+                except httpx.RequestError as err:
+                    status = "error"
+                    error_text = str(err)
+                    raise ProviderError(f"LLM stream failed: {err}") from err
+                if retry_without_option:
+                    collector = usage_tokens.SseUsageCollector()
+                    raw_capture.clear()
+                    capture_truncated = False
+                    first_token_ms = None
+                    continue
+                break
+        except ProviderError as err:
+            status = "cancelled" if err.kind == ProviderErrorKind.CANCELLED else "error"
+            error_text = str(err)
+            raise
+        except (asyncio.CancelledError, GeneratorExit):
+            status = "cancelled"
+            raise
+        except Exception as err:
+            status = "error"
+            error_text = str(err)
+            raise
+        finally:
+            response_text: str | None = None
+            if raw_capture:
+                response_text = raw_capture.decode("utf-8", "replace")
+                if capture_truncated:
+                    response_text += f"\n{TRUNCATION_MARKER}"
+            usage = collector.usage()
+            self._record_usage(
+                body=body,
+                response_text=response_text,
+                started_at_ms=started_at_ms,
+                t0=t0,
+                status=status,
+                error=error_text,
+                stream=True,
+                first_token_ms=first_token_ms,
+                usage=usage if usage != (None, None) else None,
+                completion_text=collector.text() or None,
+            )
 
 
 # ---------------------------------------------------------------------------

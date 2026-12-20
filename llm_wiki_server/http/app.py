@@ -22,9 +22,18 @@ from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import config
+from .. import usage as usage_store
 from ..errors import ApiError
 from ..events import EventBus
-from . import api, dialog, file_history, maintenance, security, source_import
+from . import (
+    api,
+    dialog,
+    file_history,
+    maintenance,
+    security,
+    source_import,
+)
+from . import usage as usage_api
 
 API_PREFIX = api.API_PREFIX
 
@@ -60,6 +69,18 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     app.state.events = bus or EventBus()
     app.state.api_status = "running"
     app.state.limiter = security.RateLimiter()
+
+    # Usage log storage lives next to `app-state.json`; initialize eagerly so
+    # hooks always have a recorder before the first LLM request arrives.
+    usage_store.configure_usage(settings)
+
+    @app.on_event("startup")
+    async def _start_usage_recorder() -> None:
+        await usage_store.start_usage()
+
+    @app.on_event("shutdown")
+    async def _stop_usage_recorder() -> None:
+        await usage_store.stop_usage()
 
     @app.middleware("http")
     async def pipeline(
@@ -121,6 +142,8 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     # concrete `/projects/{id}/sources/import-folder` copy route. Both must
     # beat api.py's `{rest:path}` wildcard (route order matters).
     app.include_router(source_import.router)
+    # Usage log endpoints (/api/v1/usage/*) must beat api.py's wildcard too.
+    app.include_router(usage_api.router)
     # `api.router` owns the whole `/api/v1/projects/{rest}` namespace: it ends
     # with a wildcard dispatcher that parses the action suffix and delegates to
     # `reviews` / `graph`. Registering those modules' routers here as well would

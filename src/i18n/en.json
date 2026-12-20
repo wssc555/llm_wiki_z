@@ -24,6 +24,7 @@
     "graph": "Graph",
     "lint": "Lint",
     "review": "Review",
+    "usageLog": "Usage Logs",
     "skills": "Skills",
     "settings": "Settings",
     "settingsShortcut": " (Cmd/Ctrl+,)",
@@ -1369,5 +1370,63 @@
     "minutesAgo": "{{count}} min ago",
     "hoursAgo": "{{count}} h ago",
     "daysAgo": "{{count}} d ago"
+  },
+  "usageLog": {
+    "title": "LLM Usage Logs",
+    "rpm": "RPM (last 60s)",
+    "tpm": "TPM (last 60s)",
+    "totalRequests": "Total Requests",
+    "totalTokens": "Total Tokens",
+    "dropped": "Dropped usage records",
+    "startDate": "Start date",
+    "endDate": "End date",
+    "source": "Source",
+    "allSources": "All sources",
+    "provider": "Provider",
+    "allProviders": "All providers",
+    "model": "Model",
+    "allModels": "All models",
+    "status": "Status",
+    "allStatuses": "All statuses",
+    "refresh": "Refresh",
+    "empty": "No usage records",
+    "loadFailed": "Failed to load usage logs",
+    "loading": "Loading...",
+    "estimatedHint": "~ indicates an estimated token count",
+    "prev": "Previous",
+    "next": "Next",
+    "pageInfo": "Page {{page}} / {{pages}}",
+    "columns": {
+      "time": "Time",
+      "source": "Source",
+      "provider": "Provider",
+      "model": "Model",
+      "status": "Status",
+      "duration": "Duration",
+      "firstToken": "First token",
+      "inputTokens": "Input tokens",
+      "outputTokens": "Output tokens"
+    },
+    "statuses": {
+      "ok": "OK",
+      "error": "Error",
+      "cancelled": "Cancelled"
+    },
+    "sources": {
+      "agent": "Agent",
+      "proxy": "Direct",
+      "embedding": "Embedding"
+    },
+    "detail": {
+      "title": "Request Details",
+      "request": "Request",
+      "responseRaw": "Response (raw)",
+      "responseFormatted": "Response (formatted)",
+      "copy": "Copy",
+      "copied": "Copied",
+      "noRequest": "No request body",
+      "noResponse": "No response body",
+      "error": "Error"
+    }
   }
 }

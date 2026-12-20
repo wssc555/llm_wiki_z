@@ -25,6 +25,11 @@
 
 ## Project Changes
 
+**2026.12.21**
+
+- **LLM usage log** — a new "Usage Log" view records every LLM call across the app (agent chat, direct API proxy, and embeddings) in an isolated SQLite database: timestamp, provider, model, status, wall-clock duration, time-to-first-token, and input / output token counts. Entries can be filtered by date range, source, provider, model and status, opened for request details (raw and formatted response, copyable), and the header shows rolling 60-second RPM / TPM. Token counts come from provider APIs when available, with a local estimate otherwise (marked `~`); secrets and inline data URIs are redacted, and records are kept for 30 days with automatic cleanup.
+- i18n updates (en / zh / it / ru) and extensive new unit tests for the above.
+
 **2026.12.20**
 
 - **Application config export / import** — Settings → General can export app configuration to a JSON file and import it back: LLM providers & presets, task model routing, project overrides, search / embedding, parsing (multimodal / MinerU / PDF engine), network / proxy / API and general settings. Exports are whitelisted full snapshots with schema versioning; imports confirm the affected groups key by key, handle partial failures, and warn that the file contains plaintext API keys.

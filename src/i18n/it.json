@@ -24,6 +24,7 @@
     "graph": "Grafo",
     "lint": "Lint",
     "review": "Revisione",
+    "usageLog": "Registro utilizzo",
     "skills": "Skill",
     "settings": "Impostazioni",
     "settingsShortcut": " (Cmd/Ctrl+,)",
@@ -1369,5 +1370,63 @@
     "minutesAgo": "{{count}} min fa",
     "hoursAgo": "{{count}} h fa",
     "daysAgo": "{{count}} g fa"
+  },
+  "usageLog": {
+    "title": "Registro utilizzo LLM",
+    "rpm": "RPM (ultimi 60s)",
+    "tpm": "TPM (ultimi 60s)",
+    "totalRequests": "Richieste totali",
+    "totalTokens": "Token totali",
+    "dropped": "Record di utilizzo scartati",
+    "startDate": "Data iniziale",
+    "endDate": "Data finale",
+    "source": "Origine",
+    "allSources": "Tutte le origini",
+    "provider": "Provider",
+    "allProviders": "Tutti i provider",
+    "model": "Modello",
+    "allModels": "Tutti i modelli",
+    "status": "Stato",
+    "allStatuses": "Tutti gli stati",
+    "refresh": "Aggiorna",
+    "empty": "Nessun record di utilizzo",
+    "loadFailed": "Caricamento del registro utilizzo non riuscito",
+    "loading": "Caricamento...",
+    "estimatedHint": "~ indica un conteggio token stimato",
+    "prev": "Precedente",
+    "next": "Successiva",
+    "pageInfo": "Pagina {{page}} / {{pages}}",
+    "columns": {
+      "time": "Ora",
+      "source": "Origine",
+      "provider": "Provider",
+      "model": "Modello",
+      "status": "Stato",
+      "duration": "Durata",
+      "firstToken": "Primo token",
+      "inputTokens": "Token di input",
+      "outputTokens": "Token di output"
+    },
+    "statuses": {
+      "ok": "OK",
+      "error": "Errore",
+      "cancelled": "Annullato"
+    },
+    "sources": {
+      "agent": "Agent",
+      "proxy": "Diretto",
+      "embedding": "Embedding"
+    },
+    "detail": {
+      "title": "Dettagli richiesta",
+      "request": "Richiesta",
+      "responseRaw": "Risposta (raw)",
+      "responseFormatted": "Risposta (formattata)",
+      "copy": "Copia",
+      "copied": "Copiato",
+      "noRequest": "Nessun corpo della richiesta",
+      "noResponse": "Nessun corpo della risposta",
+      "error": "Errore"
+    }
   }
 }
