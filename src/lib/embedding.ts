@@ -29,6 +29,31 @@ import { normalizePath } from "@/lib/path-utils"
 import { chunkMarkdown, type Chunk } from "@/lib/text-chunker"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { clampUserConcurrency } from "@/lib/concurrency-limits"
+import { isLocalEmbeddingModelReady } from "@/lib/embedding-models"
+
+export type EmbeddingRole = "query" | "document"
+
+/**
+ * Is embedding configured well enough to attempt a request?
+ * Cloud: model id present. Local: local model selected.
+ */
+export function isEmbeddingConfigUsable(cfg: EmbeddingConfig | null | undefined): boolean {
+  if (!cfg || !cfg.enabled) return false
+  if (cfg.mode === "local") return Boolean(cfg.local?.model)
+  return Boolean(cfg.model && cfg.model.trim())
+}
+
+/**
+ * Usable config AND (for local mode) the selected model weights are on disk.
+ * Falls back to keyword-only when the local model has not been downloaded.
+ */
+export async function isEmbeddingReady(cfg: EmbeddingConfig | null | undefined): Promise<boolean> {
+  if (!isEmbeddingConfigUsable(cfg) || !cfg) return false
+  if (cfg.mode === "local") {
+    return isLocalEmbeddingModelReady(cfg.local?.model ?? "")
+  }
+  return Boolean(cfg.endpoint && cfg.endpoint.trim())
+}
 
 // ── Error surfacing ──────────────────────────────────────────────────────
 
@@ -94,14 +119,18 @@ export async function fetchEmbedding(
   text: string,
   cfg: EmbeddingConfig,
   maxRetries = 3,
+  role: EmbeddingRole = "document",
 ): Promise<number[] | null> {
-  if (!cfg.endpoint) return null
+  // Local mode derives its endpoint from `local.model` server-side, so the
+  // cloud endpoint field may be empty.
+  if (cfg.mode !== "local" && !cfg.endpoint) return null
   const failureVersionAtStart = embeddingFailureVersion
   try {
     const embedding = await invoke<number[]>("embedding_fetch", {
       text,
       cfg,
       maxRetries,
+      role,
     })
     // Do not let a concurrent success erase an error that completed after
     // this request began. A later sequential success still clears it.
@@ -122,7 +151,11 @@ async function fetchBatchEmbeddings(
   if (texts.length === 0) return []
   const failureVersionAtStart = embeddingFailureVersion
   try {
-    const embeddings = await invoke<number[][]>("embedding_fetch_batch", { texts, cfg })
+    const embeddings = await invoke<number[][]>("embedding_fetch_batch", {
+      texts,
+      cfg,
+      role: "document" satisfies EmbeddingRole,
+    })
     if (embeddings.length !== texts.length) {
       throw new Error(`Embedding batch returned ${embeddings.length} vectors for ${texts.length} inputs`)
     }
@@ -278,6 +311,22 @@ async function vectorCountChunks(projectPath: string): Promise<number> {
   })
 }
 
+/**
+ * Server-side "配置已变更，向量库待重建" detection: chunk rows exist but
+ * were produced under a different embedding config. Derived from the stored
+ * config-fingerprint sidecar, so the stale state survives app restarts —
+ * unlike the in-memory flag in `@/lib/embedding-stale`.
+ */
+export async function getVectorIndexStale(projectPath: string): Promise<boolean> {
+  try {
+    return await invoke<boolean>("vector_index_stale", {
+      projectPath: normalizePath(projectPath),
+    })
+  } catch {
+    return false
+  }
+}
+
 async function vectorClearChunks(projectPath: string): Promise<void> {
   await invoke("vector_clear_chunks", {
     projectPath: normalizePath(projectPath),
@@ -308,6 +357,12 @@ export async function dropLegacyVectorTable(projectPath: string): Promise<void> 
 
 export async function clearChunkVectorTable(projectPath: string): Promise<void> {
   await vectorClearChunks(projectPath)
+}
+
+/** "清除所有数据": drop both the v2 chunk table and the legacy v1 table. */
+export async function clearAllEmbeddingData(projectPath: string): Promise<void> {
+  await vectorClearChunks(projectPath)
+  await dropLegacyVectorTable(projectPath)
 }
 
 async function optimizeChunkVectorTableBestEffort(projectPath: string): Promise<void> {
@@ -386,7 +441,7 @@ async function preparePageEmbeddingRows(
   cfg: EmbeddingConfig,
   schedule: AsyncLimiter = createAsyncLimiter(cfg.concurrency),
 ): Promise<PageEmbeddingPreparation> {
-  if (!cfg.enabled || !cfg.model) return { status: "empty" }
+  if (!isEmbeddingConfigUsable(cfg)) return { status: "empty" }
 
   const chunks = chunkMarkdown(content, {
     targetChars: cfg.maxChunkChars ?? 1000,
@@ -581,7 +636,7 @@ export async function embedAllPages(
   onProgress?: (done: number, total: number) => void,
   options?: { clearExisting?: boolean },
 ): Promise<number> {
-  if (!cfg.enabled || !cfg.model) return 0
+  if (!isEmbeddingConfigUsable(cfg)) return 0
   lastEmbeddingError = null
 
   const pp = normalizePath(projectPath)
@@ -788,9 +843,9 @@ export async function searchByEmbedding(
   cfg: EmbeddingConfig,
   topK: number = 10,
 ): Promise<PageSearchResult[]> {
-  if (!cfg.enabled || !cfg.model) return []
+  if (!isEmbeddingConfigUsable(cfg)) return []
 
-  const queryEmb = await fetchEmbedding(query, cfg)
+  const queryEmb = await fetchEmbedding(query, cfg, 3, "query")
   if (!queryEmb) return []
 
   const t0 = performance.now()

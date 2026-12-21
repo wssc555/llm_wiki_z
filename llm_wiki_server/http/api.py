@@ -830,11 +830,18 @@ async def search_project(request: Request, project_id: str) -> JSONResponse:
     except ImportError as err:
         raise not_ported("Hybrid search") from err
 
+    uploaded_embedding = body.get("queryEmbedding") or body.get("query_embedding")
+    if not uploaded_embedding:
+        # Server-side fallback (design §5.3): clients that do not embed the
+        # query themselves still get vector results while embedding is on.
+        uploaded_embedding = await _resolve_server_query_embedding(
+            settings_of(request), query
+        )
     request_payload = {
         "query": query,
         "topK": top_k,
         "includeContent": bool(body.get("includeContent") or body.get("include_content")),
-        "queryEmbedding": body.get("queryEmbedding") or body.get("query_embedding"),
+        "queryEmbedding": uploaded_embedding,
     }
     try:
         result = await search_cmd.search_project(
@@ -855,6 +862,34 @@ async def search_project(request: Request, project_id: str) -> JSONResponse:
             "results": payload.get("results", []),
         }
     )
+
+
+async def _resolve_server_query_embedding(
+    settings: config.Settings, query: str
+) -> list[float] | None:
+    """Embed ``query`` (role=query) from the app-state embedding config.
+
+    Any failure degrades to keyword + graph search; retrieval must stay usable
+    when the model is missing or the endpoint is unreachable.
+    """
+    state = config.load_app_state(settings) or {}
+    if not isinstance(state, dict):
+        return None
+    embedding_config = state.get("embeddingConfig")
+    if not embedding_config:
+        return None
+    try:
+        from ..commands import page_embedding
+
+        coerced = page_embedding.coerce_embedding_config(embedding_config)
+        if not coerced.enabled or not coerced.model.strip() or not coerced.endpoint.strip():
+            return None
+        return await page_embedding.fetch_embedding_with_retry(
+            query, coerced, 0, role="query"
+        )
+    except Exception as err:  # noqa: BLE001 - optional stage-2 retrieval
+        logger.warning("[Search] embedding disabled for this request: %s", err)
+        return None
 
 
 @router.get(f"{API_PREFIX}/projects/{{project_id}}/graph")
@@ -1413,6 +1448,259 @@ async def pdf_engine_cancel_download(request: Request, engine: str) -> JSONRespo
     except pdf_parse.PdfEngineError as err:
         raise ApiError(400, str(err)) from err
     return ok({"task": task})
+
+
+# ── Embedding models + embedding fetch ───────────────────────────────────
+#
+# Declared before the ``/projects/{rest:path}`` catch-all too. The download
+# endpoints mirror the PDF-engine ones; ``/embedding/fetch`` backs the front
+# end's ``embedding_fetch`` / ``embedding_fetch_batch`` commands, routing to
+# the local in-process model or the configured cloud endpoint per
+# ``embeddingConfig.mode``.
+
+
+@router.get(f"{API_PREFIX}/embedding/models/status")
+async def embedding_models_status(request: Request) -> JSONResponse:
+    """Status + specs of the three local embedding models."""
+    from ..commands import embedding_models
+
+    return ok(embedding_models.all_model_status())
+
+
+@router.post(f"{API_PREFIX}/embedding/models/{{model}}/download")
+async def embedding_model_download(request: Request, model: str) -> JSONResponse:
+    """Start a background model download for ``model``."""
+    from ..commands import embedding_models, local_embedding
+
+    body = await read_json(request)
+    source = body.get("source")
+    # D4: the default download source is the China mirror; the UI always
+    # passes an explicit value, this only covers bare API calls.
+    source = source if isinstance(source, str) else "cn-mirror"
+    try:
+        task = embedding_models.start_download(model, source)
+    except local_embedding.LocalEmbeddingError as err:
+        raise ApiError(400, str(err)) from err
+    return ok({"task": task})
+
+
+@router.get(f"{API_PREFIX}/embedding/models/{{model}}/progress")
+async def embedding_model_progress(request: Request, model: str) -> JSONResponse:
+    """Progress of the (last) model download for ``model``."""
+    from ..commands import embedding_models, local_embedding
+
+    try:
+        local_embedding.get_model_spec(model)
+    except local_embedding.LocalEmbeddingError as err:
+        raise ApiError(404, str(err)) from err
+    task = embedding_models.get_task(model)
+    return ok({"task": task.snapshot() if task else None})
+
+
+@router.post(f"{API_PREFIX}/embedding/models/{{model}}/cancel")
+async def embedding_model_cancel(request: Request, model: str) -> JSONResponse:
+    """Cancel a running embedding-model download."""
+    from ..commands import embedding_models, local_embedding
+
+    try:
+        task = embedding_models.cancel_download(model)
+    except local_embedding.LocalEmbeddingError as err:
+        raise ApiError(400, str(err)) from err
+    return ok({"task": task})
+
+
+@router.post(f"{API_PREFIX}/embedding/fetch")
+async def embedding_fetch(request: Request) -> JSONResponse:
+    """Single or batch embedding via the configured local/cloud mode."""
+    from ..commands import page_embedding
+
+    body = await read_json(request)
+    raw_cfg = body.get("cfg")
+    if raw_cfg is None:
+        state = config.load_app_state(settings_of(request)) or {}
+        raw_cfg = state.get("embeddingConfig") if isinstance(state, dict) else None
+    if not isinstance(raw_cfg, dict):
+        raise ApiError(400, "Embedding is not configured")
+
+    try:
+        coerced = page_embedding.coerce_embedding_config(raw_cfg)
+    except Exception as err:  # noqa: BLE001 - malformed config
+        raise ApiError(400, str(err)) from err
+
+    role = body.get("role")
+    role = role if role in ("query", "document") else "document"
+
+    try:
+        if "texts" in body:
+            raw_texts = body.get("texts")
+            if not isinstance(raw_texts, list) or any(
+                not isinstance(item, str) for item in raw_texts
+            ):
+                raise ApiError(400, "`texts` must be an array of strings")
+            if len(raw_texts) > 2048:
+                raise ApiError(400, "Too many inputs (max 2048)")
+            vectors = await page_embedding.fetch_embedding_batch(
+                raw_texts, coerced, role=role
+            )
+            return ok({"embeddings": vectors})
+
+        if "text" in body:
+            text = body.get("text")
+            if not isinstance(text, str):
+                raise ApiError(400, "`text` must be a string")
+            raw_retries = body.get("maxRetries", body.get("max_retries", 3))
+            try:
+                retries = max(0, min(5, int(raw_retries)))
+            except (TypeError, ValueError):
+                retries = 3
+            vector = await page_embedding.fetch_embedding_with_retry(
+                text, coerced, retries, role=role
+            )
+            return ok({"embedding": vector})
+    except ApiError:
+        raise
+    except page_embedding.PageEmbeddingError as err:
+        raise ApiError(502, err.message) from err
+    except page_embedding._EmbeddingOther as err:  # noqa: SLF001 - shared transport error
+        raise ApiError(502, str(err)) from err
+    raise ApiError(400, "Expected `text` or `texts`")
+
+
+# ── Vector store operations (WebUI parity for vector_* commands) ─────────
+
+
+def _vector_project(request: Request, project_id: str) -> str:
+    return _resolve_project(request, project_id)["path"]
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id}}/vector/count")
+async def vector_count(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    try:
+        count = await asyncio.to_thread(lance.count_chunks, project_path)
+    except Exception as err:  # noqa: BLE001
+        raise ApiError(500, str(err)) from err
+    return ok({"count": count})
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id}}/vector/index-stale")
+async def vector_index_stale(request: Request, project_id: str) -> JSONResponse:
+    """True when the chunk table was built under a different embedding config.
+
+    Backs the persistent "配置已变更，向量库待重建" warning (design §6.3):
+    derived from the stored config fingerprint sidecar, so it survives app
+    restarts instead of living only in frontend memory.
+    """
+    project_path = _vector_project(request, project_id)
+    from ..commands import page_embedding
+
+    state = config.load_app_state(settings_of(request)) or {}
+    raw_cfg = state.get("embeddingConfig") if isinstance(state, dict) else None
+    if not raw_cfg:
+        return ok({"stale": False})
+    try:
+        coerced = page_embedding.coerce_embedding_config(raw_cfg)
+        stale = await asyncio.to_thread(page_embedding.vector_index_stale, project_path, coerced)
+    except Exception as err:  # noqa: BLE001
+        raise ApiError(500, str(err)) from err
+    return ok({"stale": stale})
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id}}/vector/legacy-count")
+async def vector_legacy_count(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    try:
+        count = await asyncio.to_thread(lance.legacy_row_count, project_path)
+    except Exception as err:  # noqa: BLE001
+        raise ApiError(500, str(err)) from err
+    return ok({"count": count})
+
+
+@router.post(f"{API_PREFIX}/projects/{{project_id}}/vector/upsert-chunks")
+async def vector_upsert_chunks(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    body = await read_json(request)
+    page_id = body.get("pageId")
+    chunks = body.get("chunks")
+    if not isinstance(page_id, str) or not page_id.strip():
+        raise ApiError(400, "pageId is required")
+    if not isinstance(chunks, list):
+        raise ApiError(400, "chunks must be an array")
+    try:
+        written = await asyncio.to_thread(lance.upsert_chunks, project_path, page_id, chunks)
+    except (ValueError, RuntimeError) as err:
+        raise ApiError(400, str(err)) from err
+    except Exception as err:  # noqa: BLE001
+        raise ApiError(500, str(err)) from err
+    return ok({"written": written})
+
+
+@router.post(f"{API_PREFIX}/projects/{{project_id}}/vector/search")
+async def vector_search(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    body = await read_json(request)
+    embedding = body.get("queryEmbedding")
+    if not isinstance(embedding, list) or not embedding:
+        raise ApiError(400, "queryEmbedding is required")
+    top_k = body.get("topK", 10)
+    try:
+        top_k = max(1, min(200, int(top_k)))
+    except (TypeError, ValueError):
+        top_k = 10
+    try:
+        results = await asyncio.to_thread(
+            lance.search_chunks,
+            project_path,
+            [float(value) for value in embedding],
+            top_k,
+        )
+    except Exception as err:  # noqa: BLE001 - dimension mismatch etc.
+        raise ApiError(400, str(err)) from err
+    return ok({"results": results})
+
+
+@router.post(f"{API_PREFIX}/projects/{{project_id}}/vector/delete-page")
+async def vector_delete_page(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    body = await read_json(request)
+    page_id = body.get("pageId")
+    if not isinstance(page_id, str) or not page_id.strip():
+        raise ApiError(400, "pageId is required")
+    try:
+        await asyncio.to_thread(lance.delete_page, project_path, page_id)
+    except (ValueError, RuntimeError) as err:
+        raise ApiError(400, str(err)) from err
+    return ok({})
+
+
+@router.post(f"{API_PREFIX}/projects/{{project_id}}/vector/clear")
+async def vector_clear(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    try:
+        await asyncio.to_thread(lance.clear_chunks, project_path)
+    except Exception as err:  # noqa: BLE001
+        raise ApiError(500, str(err)) from err
+    return ok({})
+
+
+@router.post(f"{API_PREFIX}/projects/{{project_id}}/vector/optimize")
+async def vector_optimize(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    try:
+        await asyncio.to_thread(lance.optimize_chunks, project_path)
+    except Exception as err:  # noqa: BLE001 - maintenance is advisory
+        logger.warning("[vector] optimize failed: %s", err)
+    return ok({})
+
+
+@router.post(f"{API_PREFIX}/projects/{{project_id}}/vector/drop-legacy")
+async def vector_drop_legacy(request: Request, project_id: str) -> JSONResponse:
+    project_path = _vector_project(request, project_id)
+    try:
+        await asyncio.to_thread(lance.drop_legacy, project_path)
+    except Exception as err:  # noqa: BLE001
+        raise ApiError(500, str(err)) from err
+    return ok({})
 
 
 # This wildcard route re-splits the tail by known action suffixes so both id

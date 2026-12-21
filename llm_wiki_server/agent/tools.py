@@ -1051,7 +1051,8 @@ async def _resolve_query_embedding(
     try:
         # Rust passes ``max_retries = 0`` here: a query embedding either works
         # or this request degrades to keyword+graph, it never auto-halves.
-        vector = await fetch_embedding_with_retry(query, settings, 0)
+        # ``role="query"`` selects the model's asymmetric query encoding.
+        vector = await fetch_embedding_with_retry(query, settings, 0, role="query")
     except Exception as err:  # noqa: BLE001 - optional stage-2 retrieval
         _LOG.warning("[Search] embedding disabled for this request: %s", err)
         return None

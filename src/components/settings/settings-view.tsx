@@ -22,6 +22,7 @@ import { disableAutostart, enableAutostart } from "@/lib/transport"
 import i18n from "@/i18n"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
+import type { EmbeddingConfig } from "@/stores/wiki-store"
 import { useChatStore } from "@/stores/chat-store"
 import { useUpdateStore, hasAvailableUpdate } from "@/stores/update-store"
 import { useZoomStore } from "@/stores/zoom-store"
@@ -51,6 +52,9 @@ import { GeneralSection } from "./sections/general-section"
 import { ChangelogSection } from "./sections/changelog-section"
 import { MaintenanceSection } from "./sections/maintenance-section"
 import { AboutSection } from "./sections/about-section"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { embeddingConfigFromDraft, embeddingConfigsAffectVectors } from "@/lib/embedding-config"
+import { markEmbeddingStale, clearEmbeddingStale } from "@/lib/embedding-stale"
 
 type CategoryId =
   | "general"
@@ -140,10 +144,14 @@ function initialDraft(
     ingestReasoning: llm.ingestReasoning,
     localCliIsolation: llm.localCliIsolation === true,
     embeddingEnabled: embed.enabled,
+    embeddingMode: embed.mode ?? "cloud",
     embeddingEndpoint: embed.endpoint,
     embeddingApiKey: embed.apiKey,
     embeddingModel: embed.model,
     embeddingOutputDimensionality: embed.outputDimensionality,
+    embeddingLocalModel: embed.local?.model ?? "nomic-embed-text",
+    embeddingLocalDimension: embed.local?.dimension ?? 768,
+    embeddingModelSource: embed.local?.modelSource ?? "cn-mirror",
     embeddingMaxChunkChars: embed.maxChunkChars,
     embeddingOverlapChunkChars: embed.overlapChunkChars,
     embeddingConcurrency: clampUserConcurrency(embed.concurrency ?? 1),
@@ -372,6 +380,30 @@ export function SettingsView() {
     setSaveError(null)
   }, [active])
 
+  const [rebuildPrompt, setRebuildPrompt] = useState<{ open: boolean; config: EmbeddingConfig | null }>({
+    open: false,
+    config: null,
+  })
+
+  const handleRebuildNow = useCallback(async () => {
+    const targetProject = project
+    const config = rebuildPrompt.config
+    setRebuildPrompt({ open: false, config: null })
+    if (!targetProject || !config) return
+    try {
+      const { embedAllPages } = await import("@/lib/embedding")
+      await embedAllPages(targetProject.path, config, undefined, { clearExisting: true })
+      clearEmbeddingStale()
+    } catch (err) {
+      console.error("[settings] embedding rebuild failed:", err)
+    }
+  }, [project, rebuildPrompt.config])
+
+  const handleRebuildLater = useCallback(() => {
+    setRebuildPrompt({ open: false, config: null })
+    markEmbeddingStale(project?.path)
+  }, [project?.path])
+
   const handleSave = useCallback(async () => {
     setSaveError(null)
     const {
@@ -415,18 +447,7 @@ export function SettingsView() {
       ingestReasoning: draft.ingestReasoning,
       localCliIsolation: draft.localCliIsolation,
     }
-    const newEmbed = {
-      enabled: draft.embeddingEnabled,
-      endpoint: draft.embeddingEndpoint,
-      apiKey: draft.embeddingApiKey,
-      model: draft.embeddingModel,
-      outputDimensionality: draft.embeddingOutputDimensionality,
-      maxChunkChars: draft.embeddingMaxChunkChars,
-      overlapChunkChars: draft.embeddingOverlapChunkChars,
-      concurrency: clampUserConcurrency(draft.embeddingConcurrency || 1),
-      batchSize: Math.max(1, Math.min(64, Math.floor(draft.embeddingBatchSize || 1))),
-      extraHeaders: draft.embeddingExtraHeaders,
-    }
+    const newEmbed = embeddingConfigFromDraft(draft)
     const newMultimodal = {
       enabled: draft.multimodalEnabled,
       useMainLlm: draft.multimodalUseMainLlm,
@@ -616,6 +637,9 @@ export function SettingsView() {
 
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
+      if (draft.embeddingEnabled && embeddingConfigsAffectVectors(embeddingConfig, newEmbed)) {
+        setRebuildPrompt({ open: true, config: newEmbed })
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       console.error("[settings] failed to save settings:", err)
@@ -819,6 +843,28 @@ export function SettingsView() {
           </div>
         )}
       </div>
+
+      <Dialog
+        open={rebuildPrompt.open}
+        onOpenChange={(next) => {
+          if (!next) handleRebuildLater()
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("settings.sections.embedding.rebuildPromptTitle")}</DialogTitle>
+            <DialogDescription>{t("settings.sections.embedding.rebuildPromptBody")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={handleRebuildLater}>
+              {t("settings.sections.embedding.rebuildConfirmLater")}
+            </Button>
+            <Button onClick={() => void handleRebuildNow()}>
+              {t("settings.sections.embedding.rebuildConfirmImmediate")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

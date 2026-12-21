@@ -54,6 +54,8 @@ def _body_limit(method: str, path: str) -> int:
         return api.MAX_FILE_CONTENT_BYTES
     if method == "POST" and path.endswith("/import-archive"):
         return MAX_IMPORT_ARCHIVE_BODY_BYTES
+    if method == "POST" and path.endswith("/vector/upsert-chunks"):
+        return api.MAX_PAGE_WRITE_BODY_BYTES
     return api.MAX_BODY_BYTES
 
 

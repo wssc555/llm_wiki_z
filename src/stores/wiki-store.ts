@@ -131,11 +131,27 @@ interface SearchApiConfig {
   anyTxt?: AnyTxtConfig
 }
 
+export type EmbeddingMode = "local" | "cloud"
+export type LocalEmbeddingModelId = "nomic-embed-text" | "bge-m3" | "embeddinggemma-2"
+export type EmbeddingModelSource = "official" | "cn-mirror"
+
+export interface LocalEmbeddingConfig {
+  model: LocalEmbeddingModelId
+  /** Output dimension (native default; MRL models can be truncated). */
+  dimension: number
+  /** Download mirror used for model weights. */
+  modelSource: EmbeddingModelSource
+}
+
 interface EmbeddingConfig {
+  /** "local" runs sentence-transformers in-process; "cloud" uses endpoint/model below. */
+  mode?: EmbeddingMode
   enabled: boolean
   endpoint: string // e.g. "http://127.0.0.1:1234/v1/embeddings"
   apiKey: string
   model: string // e.g. "text-embedding-qwen3-embedding-0.6b"
+  /** Local-mode branch (ignored in cloud mode). */
+  local?: LocalEmbeddingConfig
   /** Optional Gemini native `output_dimensionality` value. Ignored by OpenAI-compatible endpoints. */
   outputDimensionality?: number
   /**

@@ -361,8 +361,10 @@ def clear_chunks(project_path: str | os.PathLike[str]) -> None:
     """Drop the whole v2 table (Settings → Embedding → re-index all pages)."""
     db = connect(project_path)
     if TABLE_V2 not in list_tables(db):
+        remove_config_fingerprint(project_path)
         return
     drop_table(db, TABLE_V2)
+    remove_config_fingerprint(project_path)
 
 
 def optimize_chunks(project_path: str | os.PathLike[str]) -> None:
@@ -482,6 +484,43 @@ def invalidate_page_revision(project_path: str | os.PathLike[str], page_id: str)
     """Remove the fingerprint sidecar; missing file is fine."""
     with contextlib.suppress(FileNotFoundError):
         revision_path(project_path, page_id).unlink()
+
+
+# ── embedding config fingerprint sidecar ─────────────────────────────────
+
+#: ``{project}/.llm-wiki/embedding-config-fingerprint`` — settings-only hash of
+#: the embedding config that produced the current chunk table. Written after
+#: each successful embed; ``vector_index_stale`` compares it against the live
+#: config so the "配置已变更，向量库待重建" warning survives app restarts.
+CONFIG_FINGERPRINT_FILENAME = "embedding-config-fingerprint"
+
+
+def config_fingerprint_path(project_path: str | os.PathLike[str]) -> Path:
+    return Path(project_path) / STATE_DIR / CONFIG_FINGERPRINT_FILENAME
+
+
+def load_config_fingerprint(project_path: str | os.PathLike[str]) -> str | None:
+    """Read the stored config fingerprint, or ``None`` when missing/empty."""
+    try:
+        value = config_fingerprint_path(project_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def save_config_fingerprint(project_path: str | os.PathLike[str], fingerprint: str) -> None:
+    """Atomically write the config fingerprint (temp file + ``os.replace``)."""
+    path = config_fingerprint_path(project_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".tmp-{os.getpid()}")
+    tmp.write_text(fingerprint, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def remove_config_fingerprint(project_path: str | os.PathLike[str]) -> None:
+    """Drop the config fingerprint sidecar; missing file is fine."""
+    with contextlib.suppress(FileNotFoundError):
+        config_fingerprint_path(project_path).unlink()
 
 
 # ── diagnostics used by scripts/verify_lance_compat.py ──────────────────

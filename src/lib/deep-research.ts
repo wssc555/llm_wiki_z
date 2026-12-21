@@ -690,7 +690,16 @@ async function executeResearch(
     // directly. This keeps freshly generated research available to hybrid
     // search without recreating the review-amplifying ingest loop.
     const embeddingConfig = useWikiStore.getState().embeddingConfig
-    if (embeddingConfig.enabled && embeddingConfig.model) {
+    let embeddingReady = false
+    if (embeddingConfig.enabled) {
+      try {
+        const { isEmbeddingReady } = await import("@/lib/embedding")
+        embeddingReady = await isEmbeddingReady(embeddingConfig)
+      } catch {
+        embeddingReady = false
+      }
+    }
+    if (embeddingReady) {
       try {
         const { embedPage, wikiPageIdFromPath } = await import("@/lib/embedding")
         await embedPage(

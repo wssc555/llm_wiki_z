@@ -27,6 +27,8 @@ dependencies = [
   "docling>=2",               # IBM layout/table model pipeline
   "marker-pdf>=1",            # Surya neural pipeline
   "paddleocr>=3",             # PP-StructureV3
+  "sentence-transformers>=5", # in-process local embedding models (lazy import)
+  "transformers>=5",          # EmbeddingGemma 2 is based on Gemma 4
 ]
 
 [dependency-groups]

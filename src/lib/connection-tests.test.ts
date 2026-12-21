@@ -170,3 +170,37 @@ describe("provider connection tests", () => {
     )
   })
 })
+
+describe("local embedding connection tests", () => {
+  it("does not require a cloud endpoint for local mode", async () => {
+    const localConfig: EmbeddingConfig = {
+      mode: "local",
+      enabled: true,
+      endpoint: "",
+      apiKey: "",
+      model: "",
+      local: { model: "nomic-embed-text", dimension: 768, modelSource: "cn-mirror" },
+    }
+    fetchEmbeddingMock.mockResolvedValueOnce([0.1, 0.2, 0.3, 0.4])
+
+    const result = await testEmbeddingConnection(localConfig)
+
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain("4 dimensions")
+  })
+
+  it("rejects a local config without a selected model", async () => {
+    const localConfig: EmbeddingConfig = {
+      mode: "local",
+      enabled: true,
+      endpoint: "",
+      apiKey: "",
+      model: "",
+    }
+
+    const result = await testEmbeddingConnection(localConfig)
+
+    expect(result.ok).toBe(false)
+    expect(fetchEmbeddingMock).not.toHaveBeenCalled()
+  })
+})

@@ -52,6 +52,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from . import model_sources
+
 logger = logging.getLogger(__name__)
 
 #: Progress callback — receives human readable status lines.
@@ -314,42 +316,15 @@ def _get_pipeline(cache_key: str, factory: Callable[[], Any]) -> Any:
 
 
 def _download_env(source: str) -> dict[str, str]:
-    """Environment overrides for a model download.
-
-    ``source`` is ``"official"`` or ``"cn-mirror"`` (see the design doc §5.2).
-    The returned mapping is applied to a *subprocess* environment only — the
-    global process environment is never mutated.
-    """
-    if source != "cn-mirror":
-        return {}
-    return {
-        "HF_ENDPOINT": "https://hf-mirror.com",
-        # The xet backend 404s behind some mirrors; the plain HTTP path works.
-        "HF_HUB_DISABLE_XET": "1",
-        "PADDLE_PDX_MODEL_SOURCE": "BOS",
-    }
+    """Environment overrides for a model download (shared with embedding models)."""
+    return model_sources.download_env(source)
 
 
 @contextmanager
 def _apply_download_env(source: str) -> Iterator[None]:
-    """Temporarily apply the download-mirror environment to this process.
-
-    Engines that download in-process (Marker via ``huggingface_hub``,
-    PaddleOCR via the pipeline constructor) read their mirror configuration
-    from the environment. The variables are restored on exit so the global
-    environment is never left pointing at a mirror.
-    """
-    overrides = _download_env(source)
-    previous = {key: os.environ.get(key) for key in overrides}
-    os.environ.update(overrides)
-    try:
+    """Temporarily apply the download-mirror environment to this process."""
+    with model_sources.apply_download_env(source):
         yield
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
 
 
 def _run_download_command(

@@ -10,11 +10,17 @@ export interface ProviderTestResult {
 export const LLM_PROVIDER_TEST_MAX_TOKENS = 512
 
 export async function testEmbeddingConnection(cfg: EmbeddingConfig): Promise<ProviderTestResult> {
-  if (!cfg.endpoint.trim()) {
-    return { ok: false, message: "Embedding endpoint is empty." }
-  }
-  if (!cfg.model.trim()) {
-    return { ok: false, message: "Embedding model is empty." }
+  if (cfg.mode === "local") {
+    if (!cfg.local?.model) {
+      return { ok: false, message: "Local embedding model is not selected." }
+    }
+  } else {
+    if (!cfg.endpoint.trim()) {
+      return { ok: false, message: "Embedding endpoint is empty." }
+    }
+    if (!cfg.model.trim()) {
+      return { ok: false, message: "Embedding model is empty." }
+    }
   }
 
   const started = performance.now()
@@ -33,6 +39,13 @@ export async function testEmbeddingConnection(cfg: EmbeddingConfig): Promise<Pro
 }
 
 export async function testEmbeddingFunction(cfg: EmbeddingConfig): Promise<ProviderTestResult> {
+  if (cfg.mode === "local") {
+    if (!cfg.local?.model) {
+      return { ok: false, message: "Local embedding model is not selected." }
+    }
+  } else if (!cfg.endpoint.trim() || !cfg.model.trim()) {
+    return { ok: false, message: "Embedding endpoint or model is empty." }
+  }
   const first = await fetchEmbedding("LLM Wiki functional embedding test: apple banana graph.", cfg, 0)
   const second = await fetchEmbedding("LLM Wiki functional embedding test: apple banana graph.", cfg, 0)
   if (!first || !second) {

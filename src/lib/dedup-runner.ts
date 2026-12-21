@@ -195,9 +195,16 @@ export async function runDuplicateDetection(
   const llm = buildDedupLlmCall(llmConfig, DEDUP_DETECTION_MAX_TOKENS)
   const embeddingConfig = await loadEmbeddingConfig()
 
-  const embeddingEndpoint =
-    typeof embeddingConfig?.endpoint === "string" ? embeddingConfig.endpoint.trim() : ""
-  if (embeddingConfig?.enabled && embeddingEndpoint) {
+  let embeddingReady = false
+  if (embeddingConfig?.enabled) {
+    try {
+      const { isEmbeddingReady } = await import("@/lib/embedding")
+      embeddingReady = await isEmbeddingReady(embeddingConfig)
+    } catch {
+      embeddingReady = false
+    }
+  }
+  if (embeddingReady) {
     try {
       return await detectDuplicateGroupsWithEmbeddingPrefilter(
         summaries,

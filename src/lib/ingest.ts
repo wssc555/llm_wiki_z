@@ -1705,7 +1705,20 @@ async function autoIngestImpl(
   // ── Step 6: Generate embeddings (if enabled) ───────────────
   const embCfg = useWikiStore.getState().embeddingConfig
   trace.end("cache")
-  if (embCfg.enabled && embCfg.model && writtenPaths.length > 0) {
+  let embeddingSkippedReason = ""
+  let embeddingReady = false
+  if (embCfg.enabled) {
+    try {
+      const { isEmbeddingReady } = await import("@/lib/embedding")
+      embeddingReady = await isEmbeddingReady(embCfg)
+    } catch {
+      embeddingReady = false
+    }
+    if (!embeddingReady && embCfg.mode === "local") {
+      embeddingSkippedReason = "Local embedding model is not downloaded; embeddings were skipped"
+    }
+  }
+  if (embeddingReady && writtenPaths.length > 0) {
     trace.begin("embed")
     try {
       const { embedPage, wikiPageIdFromPath } = await import("@/lib/embedding")
@@ -1735,7 +1748,9 @@ async function autoIngestImpl(
     : "No files generated"
   const detail = warningSummary
     ? `${baseDetail} — ${warningSummary} (saved to .llm-wiki/ingest-warnings.log)`
-    : baseDetail
+    : embeddingSkippedReason
+      ? `${baseDetail} — ${embeddingSkippedReason}`
+      : baseDetail
 
   activity.updateItem(activityId, {
     status: writtenPaths.length > 0 ? "done" : "error",
@@ -3770,7 +3785,8 @@ async function reembedSourceSummary(
   sourceSummarySlug: string,
 ): Promise<void> {
   const embCfg = useWikiStore.getState().embeddingConfig
-  if (!embCfg.enabled || !embCfg.model) return
+  const { isEmbeddingReady } = await import("@/lib/embedding")
+  if (!(await isEmbeddingReady(embCfg))) return
   const sourceSummaryFullPath = `${pp}/wiki/sources/${sourceSummarySlug}.md`
   try {
     const content = await readFile(sourceSummaryFullPath)

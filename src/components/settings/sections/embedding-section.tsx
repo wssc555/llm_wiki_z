@@ -1,22 +1,49 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { useWikiStore } from "@/stores/wiki-store"
-import type { EmbeddingConfig } from "@/stores/wiki-store"
 import {
-  dropLegacyVectorTable,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { useWikiStore } from "@/stores/wiki-store"
+import type { EmbeddingModelSource, LocalEmbeddingModelId } from "@/stores/wiki-store"
+import {
+  clearAllEmbeddingData,
   embedAllPages,
   getEmbeddingCount,
   getLastEmbeddingError,
   getEmbeddingReindexState,
+  getVectorIndexStale,
   legacyVectorRowCount,
   subscribeEmbeddingReindexState,
 } from "@/lib/embedding"
 import { testEmbeddingConnection, testEmbeddingFunction, type ProviderTestResult } from "@/lib/connection-tests"
 import type { SettingsDraft, DraftSetter } from "../settings-types"
 import { MAX_USER_CONCURRENCY, clampUserConcurrency } from "@/lib/concurrency-limits"
+import {
+  embeddingConfigFromDraft,
+  getLocalModelSpec,
+  LOCAL_EMBEDDING_MODEL_IDS,
+  LOCAL_EMBEDDING_MODEL_SPECS,
+} from "@/lib/embedding-config"
+import {
+  cancelEmbeddingModelDownload,
+  fetchEmbeddingModelStatus,
+  startEmbeddingModelDownload,
+  type EmbeddingModelStatus,
+  type LocalEmbeddingModelSpec,
+} from "@/lib/embedding-models"
+import {
+  clearEmbeddingStale,
+  getEmbeddingStaleState,
+  subscribeEmbeddingStale,
+} from "@/lib/embedding-stale"
 
 interface Props {
   draft: SettingsDraft
@@ -27,6 +54,8 @@ type TestState =
   | { kind: "idle" }
   | { kind: "running"; label: string }
   | { kind: "done"; result: ProviderTestResult }
+
+const POLL_INTERVAL_MS = 1_500
 
 function parsePositiveInteger(value: string): number | undefined {
   const trimmed = value.trim()
@@ -57,6 +86,12 @@ const EMBEDDING_MODEL_SUGGESTIONS = [
   "mxbai-embed-large",
 ]
 
+const LOCAL_MODEL_LABEL_KEYS: Record<LocalEmbeddingModelId, string> = {
+  "nomic-embed-text": "settings.sections.embedding.localModelNomic",
+  "bge-m3": "settings.sections.embedding.localModelBge",
+  "embeddinggemma-2": "settings.sections.embedding.localModelGemma",
+}
+
 function headersToText(headers: Record<string, string>): string {
   return Object.entries(headers)
     .map(([k, v]) => `${k}: ${v}`)
@@ -81,7 +116,6 @@ function parseHeadersText(text: string): Record<string, string> {
 export function EmbeddingSection({ draft, setDraft }: Props) {
   const { t } = useTranslation()
   const project = useWikiStore((s) => s.project)
-  const embeddingConfig = useWikiStore((s) => s.embeddingConfig)
 
   const [chunkCount, setChunkCount] = useState<number | null>(null)
   const [legacyCount, setLegacyCount] = useState<number>(0)
@@ -99,15 +133,64 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
   const [legacyDropped, setLegacyDropped] = useState(false)
   const [headersText, setHeadersText] = useState<string>(() => headersToText(draft.embeddingExtraHeaders ?? {}))
 
+  // ── Local model download status ──────────────────────────────────────
+  const [modelStatuses, setModelStatuses] = useState<EmbeddingModelStatus[]>([])
+  const [statusError, setStatusError] = useState("")
+  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const staleState = useSyncExternalStore(subscribeEmbeddingStale, getEmbeddingStaleState)
+  // Server-derived staleness (config fingerprint vs stored vector table) —
+  // covers the restart case the in-memory flag cannot (design §6.3).
+  const [serverStale, setServerStale] = useState(false)
+  const normalizedProjectPath = project ? project.path.replace(/\\/g, "/") : null
+  const showStaleWarning = (staleState.stale || serverStale)
+    && (!staleState.projectPath || !normalizedProjectPath || staleState.projectPath === normalizedProjectPath)
+
+  // ── Confirmation dialogs ─────────────────────────────────────────────
+  const [confirmReindexOpen, setConfirmReindexOpen] = useState(false)
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false)
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const next = await fetchEmbeddingModelStatus()
+      setModelStatuses(next)
+      setStatusError("")
+      return next
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err))
+      return []
+    }
+  }, [])
+
+  // Poll while any download is running so the badge/progress stays live.
+  useEffect(() => {
+    let cancelled = false
+    const tick = async () => {
+      if (cancelled) return
+      const next = await refreshStatus()
+      const running = next.some((item) => item.downloading)
+      if (!cancelled && running) {
+        pollTimer.current = setTimeout(tick, POLL_INTERVAL_MS)
+      }
+    }
+    void tick()
+    return () => {
+      cancelled = true
+      if (pollTimer.current) clearTimeout(pollTimer.current)
+    }
+  }, [refreshStatus])
+
   const refreshStats = useCallback(async () => {
     if (!project) return
     try {
-      const [chunks, legacy] = await Promise.all([
+      const [chunks, legacy, stale] = await Promise.all([
         getEmbeddingCount(project.path),
         legacyVectorRowCount(project.path),
+        getVectorIndexStale(project.path),
       ])
       setChunkCount(chunks)
       setLegacyCount(legacy)
+      setServerStale(stale)
     } catch {
       setChunkCount(null)
     }
@@ -118,40 +201,89 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
     void refreshStats()
   }, [refreshStats])
 
-  const handleReindex = useCallback(async () => {
+  const draftConfig = useMemo(() => embeddingConfigFromDraft(draft), [draft])
+
+  const handleReindexConfirmed = useCallback(async () => {
+    setConfirmReindexOpen(false)
     if (!project) return
+    clearEmbeddingStale()
     try {
       await embedAllPages(
         project.path,
-        embeddingConfig,
+        draftConfig,
         undefined,
         { clearExisting: true },
       )
       await refreshStats()
-    } catch (err) {
+      clearEmbeddingStale()
+    } catch {
       await refreshStats()
     }
-  }, [project, embeddingConfig, refreshStats])
+  }, [project, draftConfig, refreshStats])
+
+  const handleClearAllConfirmed = useCallback(async () => {
+    setConfirmClearOpen(false)
+    if (!project) return
+    try {
+      await clearAllEmbeddingData(project.path)
+      clearEmbeddingStale()
+    } catch (err) {
+      console.warn("[Embedding] clear all data failed:", err)
+    }
+    await refreshStats()
+    setLegacyCount(0)
+    setLegacyDropped(true)
+  }, [project, refreshStats])
 
   const handleDropLegacy = useCallback(async () => {
     if (!project) return
-    await dropLegacyVectorTable(project.path)
+    await clearAllEmbeddingData(project.path).catch(() => {})
     setLegacyCount(0)
     setLegacyDropped(true)
   }, [project])
 
-  const draftEmbeddingConfig: EmbeddingConfig = {
-    enabled: draft.embeddingEnabled,
-    endpoint: draft.embeddingEndpoint,
-    apiKey: draft.embeddingApiKey,
-    model: draft.embeddingModel,
-    outputDimensionality: draft.embeddingOutputDimensionality,
-    maxChunkChars: draft.embeddingMaxChunkChars,
-    overlapChunkChars: draft.embeddingOverlapChunkChars,
-    concurrency: draft.embeddingConcurrency,
-    batchSize: draft.embeddingBatchSize,
-    extraHeaders: draft.embeddingExtraHeaders,
-  }
+  const localModel = draft.embeddingLocalModel
+  const localSource = draft.embeddingModelSource
+  const currentStatus = useMemo(
+    () => modelStatuses.find((item) => item.id === localModel) ?? null,
+    [modelStatuses, localModel],
+  )
+  const localSpec: LocalEmbeddingModelSpec = currentStatus?.spec
+    ?? LOCAL_EMBEDDING_MODEL_SPECS[localModel]
+    ?? getLocalModelSpec(localModel)
+  const dimensionOptions = useMemo(() => {
+    const options = (localSpec as LocalEmbeddingModelSpec).dimensionOptions ?? [localSpec.nativeDim]
+    return [...options].sort((a, b) => a - b)
+  }, [localSpec])
+  const isDownloading = Boolean(currentStatus?.downloading)
+  const downloadTask = currentStatus?.download ?? null
+
+  const handleDownload = useCallback(async () => {
+    setStatusError("")
+    try {
+      await startEmbeddingModelDownload(localModel, localSource)
+      await refreshStatus()
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err))
+    }
+  }, [localModel, localSource, refreshStatus])
+
+  const handleCancelDownload = useCallback(async () => {
+    try {
+      await cancelEmbeddingModelDownload(localModel)
+      await refreshStatus()
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err))
+    }
+  }, [localModel, refreshStatus])
+
+  const handleSelectModel = useCallback((modelId: LocalEmbeddingModelId) => {
+    const spec = modelStatuses.find((item) => item.id === modelId)?.spec
+      ?? LOCAL_EMBEDDING_MODEL_SPECS[modelId]
+    setDraft("embeddingLocalModel", modelId)
+    setDraft("embeddingLocalDimension", spec.nativeDim)
+    setTestState({ kind: "idle" })
+  }, [modelStatuses, setDraft])
 
   async function runEmbeddingTest(kind: "connection" | "function") {
     setTestState({
@@ -161,14 +293,151 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
         : t("settings.sections.embedding.testingFunction"),
     })
     const result = kind === "connection"
-      ? await testEmbeddingConnection(draftEmbeddingConfig)
-      : await testEmbeddingFunction(draftEmbeddingConfig)
+      ? await testEmbeddingConnection(draftConfig)
+      : await testEmbeddingFunction(draftConfig)
     setTestState({ kind: "done", result })
     setLastError(getLastEmbeddingError())
   }
 
   const showLegacyMigration =
     legacyCount > 0 && (chunkCount === null || chunkCount === 0)
+  const isLocal = draft.embeddingMode === "local"
+  const actionsDisabled =
+    !project || !draft.embeddingEnabled || reindex.kind === "running"
+
+  const renderProviderTests = () => (
+    <div className="space-y-3 rounded-md border p-3">
+      <div>
+        <div className="text-sm font-medium">
+          {t("settings.sections.embedding.providerTests")}
+        </div>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {isLocal
+            ? t("settings.sections.embedding.providerTestsHintLocal")
+            : t("settings.sections.embedding.providerTestsHint")}
+        </p>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void runEmbeddingTest("connection")}
+          disabled={testState.kind === "running"}
+        >
+          {t("settings.sections.embedding.testConnection")}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void runEmbeddingTest("function")}
+          disabled={testState.kind === "running"}
+        >
+          {t("settings.sections.embedding.testFunction")}
+        </Button>
+      </div>
+      {testState.kind === "running" && (
+        <p className="text-xs text-muted-foreground">{testState.label}</p>
+      )}
+      {testState.kind === "done" && (
+        <div
+          className={`rounded-md border px-3 py-2 text-xs ${
+            testState.result.ok
+              ? "border-emerald-500/40 bg-emerald-500/5 text-emerald-700 dark:text-emerald-400"
+              : "border-destructive/40 bg-destructive/5 text-destructive"
+          }`}
+        >
+          {testState.result.message}
+        </div>
+      )}
+    </div>
+  )
+
+  const renderChunkingPanel = () => (
+    <div className="space-y-3 rounded-md border p-3">
+      <div className="text-sm font-medium">
+        {t("settings.sections.embedding.chunking")}
+      </div>
+
+      <div className="space-y-2">
+        <Label>{t("settings.sections.embedding.maxChunkChars")}</Label>
+        <Input
+          type="number"
+          min={200}
+          step={100}
+          value={draft.embeddingMaxChunkChars ?? ""}
+          onChange={(e) => {
+            const v = e.target.value.trim()
+            setDraft(
+              "embeddingMaxChunkChars",
+              v === "" ? undefined : Number(v),
+            )
+          }}
+          placeholder="1000"
+        />
+        <p className="text-xs text-muted-foreground">
+          {t("settings.sections.embedding.maxChunkCharsHint")}
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <Label>{t("settings.sections.embedding.overlapChunkChars")}</Label>
+        <Input
+          type="number"
+          min={0}
+          step={50}
+          value={draft.embeddingOverlapChunkChars ?? ""}
+          onChange={(e) => {
+            const v = e.target.value.trim()
+            setDraft(
+              "embeddingOverlapChunkChars",
+              v === "" ? undefined : Number(v),
+            )
+          }}
+          placeholder="200"
+        />
+        <p className="text-xs text-muted-foreground">
+          {t("settings.sections.embedding.overlapChunkCharsHint")}
+        </p>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-2">
+          <Label>{t("settings.sections.embedding.concurrency")}</Label>
+          <Input
+            type="number"
+            min={1}
+            max={MAX_USER_CONCURRENCY}
+            step={1}
+            value={draft.embeddingConcurrency}
+            onChange={(e) => setDraft(
+              "embeddingConcurrency",
+              clampUserConcurrency(Number(e.target.value) || 1),
+            )}
+          />
+          <p className="text-xs text-muted-foreground">
+            {t("settings.sections.embedding.concurrencyHint")}
+          </p>
+        </div>
+        <div className="space-y-2">
+          <Label>{t("settings.sections.embedding.batchSize")}</Label>
+          <Input
+            type="number"
+            min={1}
+            max={64}
+            step={1}
+            value={draft.embeddingBatchSize}
+            onChange={(e) => setDraft(
+              "embeddingBatchSize",
+              Math.max(1, Math.min(64, Number(e.target.value) || 1)),
+            )}
+          />
+          <p className="text-xs text-muted-foreground">
+            {t("settings.sections.embedding.batchSizeHint")}
+          </p>
+        </div>
+      </div>
+    </div>
+  )
 
   return (
     <div className="space-y-6">
@@ -201,7 +470,222 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
         </button>
       </div>
 
-      {draft.embeddingEnabled && (
+      {/* ── Mode: local vs cloud ─────────────────────────────────────── */}
+      <div className="space-y-2">
+        <Label>{t("settings.sections.embedding.modeLabel")}</Label>
+        <div className="space-y-1 pl-1">
+          <label className="flex items-start gap-2">
+            <input
+              type="radio"
+              name="embedding-mode"
+              checked={isLocal}
+              onChange={() => {
+                setDraft("embeddingMode", "local")
+                setTestState({ kind: "idle" })
+              }}
+              className="mt-1 h-4 w-4"
+            />
+            <span>
+              <span className="block text-sm">{t("settings.sections.embedding.modeLocal")}</span>
+              <span className="block text-xs text-muted-foreground">
+                {t("settings.sections.embedding.modeLocalHint")}
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2">
+            <input
+              type="radio"
+              name="embedding-mode"
+              checked={!isLocal}
+              onChange={() => {
+                setDraft("embeddingMode", "cloud")
+                setTestState({ kind: "idle" })
+              }}
+              className="mt-1 h-4 w-4"
+            />
+            <span>
+              <span className="block text-sm">{t("settings.sections.embedding.modeCloud")}</span>
+              <span className="block text-xs text-muted-foreground">
+                {t("settings.sections.embedding.modeCloudHint")}
+              </span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      {/* ── Local branch ─────────────────────────────────────────────── */}
+      {isLocal && (
+        <div className="space-y-4">
+          {draft.embeddingEnabled && currentStatus && !currentStatus.modelsReady && !isDownloading && (
+            <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+              {t("settings.sections.embedding.modelNotReadyHint")}
+            </p>
+          )}
+
+          <div className="space-y-2">
+            <Label>{t("settings.sections.embedding.localModelsLabel")}</Label>
+            <div className="space-y-2">
+              {LOCAL_EMBEDDING_MODEL_IDS.map((modelId) => {
+                const status = modelStatuses.find((entry) => entry.id === modelId)
+                const spec = status?.spec ?? LOCAL_EMBEDDING_MODEL_SPECS[modelId]
+                const selected = localModel === modelId
+                return (
+                  <label
+                    key={modelId}
+                    className={`flex cursor-pointer items-start gap-2 rounded-md border p-2 transition-colors ${
+                      selected ? "border-primary/60 bg-accent/40" : "border-transparent hover:bg-accent/20"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="embedding-local-model"
+                      checked={selected}
+                      onChange={() => handleSelectModel(modelId)}
+                      className="mt-1 h-4 w-4"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                        {t(LOCAL_MODEL_LABEL_KEYS[modelId], { defaultValue: spec.label })}
+                        <span className="text-xs font-normal text-muted-foreground">
+                          {spec.nativeDim}d · ~{spec.approxSizeMb}MB
+                        </span>
+                        {status?.modelsReady || status?.installed ? (
+                          <span className="rounded-full bg-green-500/15 px-2 py-0.5 text-[11px] text-green-600 dark:text-green-400">
+                            {t("settings.sections.embedding.modelReady")}
+                          </span>
+                        ) : status?.downloading ? (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-600 dark:text-amber-400">
+                            {t("settings.sections.embedding.modelDownloading")}
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-600 dark:text-amber-400">
+                            {t("settings.sections.embedding.modelMissing")}
+                          </span>
+                        )}
+                      </span>
+                      <span className="mt-0.5 block text-xs text-muted-foreground">
+                        {t(`settings.sections.embedding.localModelHint_${modelId}`, {
+                          defaultValue: spec.description,
+                        })}
+                      </span>
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+          </div>
+
+          {statusError && (
+            <p className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
+              {statusError}
+            </p>
+          )}
+
+          <div className="space-y-2 rounded-md border p-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm">
+                {t("settings.sections.embedding.modelStatusLabel")}:{" "}
+                {isDownloading ? (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    {t("settings.sections.embedding.modelDownloading")}
+                  </span>
+                ) : currentStatus?.modelsReady ? (
+                  <span className="text-green-600 dark:text-green-400">
+                    {t("settings.sections.embedding.modelReady")}
+                  </span>
+                ) : (
+                  <span className="text-muted-foreground">
+                    {t("settings.sections.embedding.modelMissing")}
+                  </span>
+                )}
+              </span>
+              {isDownloading ? (
+                <Button variant="outline" size="sm" onClick={() => void handleCancelDownload()}>
+                  {t("settings.sections.embedding.modelCancel")}
+                </Button>
+              ) : (
+                <Button variant="outline" size="sm" onClick={() => void handleDownload()}>
+                  {t("settings.sections.embedding.modelDownload")}
+                </Button>
+              )}
+            </div>
+            {isDownloading && (
+              <div className="space-y-1">
+                <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-primary transition-[width]"
+                    style={{ width: `${Math.max(2, downloadTask?.percent ?? 0)}%` }}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {downloadTask?.percent ?? 0}% {downloadTask?.message ? `· ${downloadTask.message}` : ""}
+                </p>
+              </div>
+            )}
+            {!isDownloading && downloadTask?.state === "failed" && downloadTask.error && (
+              <p className="text-xs text-red-600 dark:text-red-400">{downloadTask.error}</p>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <Label>{t("settings.sections.embedding.downloadSource")}</Label>
+            <div className="space-y-1 pl-1">
+              {(["cn-mirror", "official"] as EmbeddingModelSource[]).map((source) => (
+                <label key={source} className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="embedding-model-source"
+                    checked={localSource === source}
+                    onChange={() => setDraft("embeddingModelSource", source)}
+                    className="h-4 w-4"
+                  />
+                  <span className="text-sm">
+                    {source === "cn-mirror"
+                      ? t("settings.sections.embedding.downloadSourceCnMirror")
+                      : t("settings.sections.embedding.downloadSourceOfficial")}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {t("settings.sections.embedding.downloadSourceHint")}
+            </p>
+          </div>
+
+          <div className="space-y-3 rounded-md border p-3">
+            <div className="space-y-2">
+              <Label>{t("settings.sections.embedding.dimension")}</Label>
+              <select
+                className="w-full rounded-md border bg-background px-3 py-2 text-sm"
+                value={draft.embeddingLocalDimension}
+                onChange={(e) => setDraft("embeddingLocalDimension", Number(e.target.value))}
+              >
+                {dimensionOptions.map((dim) => (
+                  <option key={dim} value={dim}>
+                    {dim}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.sections.embedding.dimensionHint")}
+              </p>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {t("settings.sections.embedding.modelSpecs", {
+                maxTokens: String(localSpec.maxChunkTokens),
+                size: String(localSpec.approxSizeMb),
+                license: localSpec.license,
+              })}
+            </p>
+          </div>
+
+          {renderChunkingPanel()}
+          {renderProviderTests()}
+        </div>
+      )}
+
+      {/* ── Cloud branch (existing form, unchanged) ──────────────────── */}
+      {!isLocal && draft.embeddingEnabled && (
         <>
           <div className="space-y-2">
             <Label>{t("settings.sections.embedding.endpoint")}</Label>
@@ -278,211 +762,147 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
             </p>
           </div>
 
-          <div className="space-y-3 rounded-md border p-3">
-            <div className="text-sm font-medium">
-              {t("settings.sections.embedding.chunking")}
-            </div>
-
-            <div className="space-y-2">
-              <Label>{t("settings.sections.embedding.maxChunkChars")}</Label>
-              <Input
-                type="number"
-                min={200}
-                step={100}
-                value={draft.embeddingMaxChunkChars ?? ""}
-                onChange={(e) => {
-                  const v = e.target.value.trim()
-                  setDraft(
-                    "embeddingMaxChunkChars",
-                    v === "" ? undefined : Number(v),
-                  )
-                }}
-                placeholder="1000"
-              />
-              <p className="text-xs text-muted-foreground">
-                {t("settings.sections.embedding.maxChunkCharsHint")}
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <Label>{t("settings.sections.embedding.overlapChunkChars")}</Label>
-              <Input
-                type="number"
-                min={0}
-                step={50}
-                value={draft.embeddingOverlapChunkChars ?? ""}
-                onChange={(e) => {
-                  const v = e.target.value.trim()
-                  setDraft(
-                    "embeddingOverlapChunkChars",
-                    v === "" ? undefined : Number(v),
-                  )
-                }}
-                placeholder="200"
-              />
-              <p className="text-xs text-muted-foreground">
-                {t("settings.sections.embedding.overlapChunkCharsHint")}
-              </p>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label>{t("settings.sections.embedding.concurrency")}</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={MAX_USER_CONCURRENCY}
-                  step={1}
-                  value={draft.embeddingConcurrency}
-                  onChange={(e) => setDraft(
-                    "embeddingConcurrency",
-                    clampUserConcurrency(Number(e.target.value) || 1),
-                  )}
-                />
-                <p className="text-xs text-muted-foreground">
-                  {t("settings.sections.embedding.concurrencyHint")}
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label>{t("settings.sections.embedding.batchSize")}</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={64}
-                  step={1}
-                  value={draft.embeddingBatchSize}
-                  onChange={(e) => setDraft(
-                    "embeddingBatchSize",
-                    Math.max(1, Math.min(64, Number(e.target.value) || 1)),
-                  )}
-                />
-                <p className="text-xs text-muted-foreground">
-                  {t("settings.sections.embedding.batchSizeHint")}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-3 rounded-md border p-3">
-            <div>
-              <div className="text-sm font-medium">
-                {t("settings.sections.embedding.providerTests")}
-              </div>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {t("settings.sections.embedding.providerTestsHint")}
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void runEmbeddingTest("connection")}
-                disabled={testState.kind === "running"}
-              >
-                {t("settings.sections.embedding.testConnection")}
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void runEmbeddingTest("function")}
-                disabled={testState.kind === "running"}
-              >
-                {t("settings.sections.embedding.testFunction")}
-              </Button>
-            </div>
-            {testState.kind === "running" && (
-              <p className="text-xs text-muted-foreground">{testState.label}</p>
-            )}
-            {testState.kind === "done" && (
-              <div
-                className={`rounded-md border px-3 py-2 text-xs ${
-                  testState.result.ok
-                    ? "border-emerald-500/40 bg-emerald-500/5 text-emerald-700 dark:text-emerald-400"
-                    : "border-destructive/40 bg-destructive/5 text-destructive"
-                }`}
-              >
-                {testState.result.message}
-              </div>
-            )}
-          </div>
-
-          {showLegacyMigration && (
-            <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
-              <div className="text-sm font-medium text-destructive">
-                {t("settings.sections.embedding.legacyPromptTitle")}
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {t("settings.sections.embedding.legacyPromptBody", { count: legacyCount })}
-              </p>
-            </div>
-          )}
-
-          <div className="space-y-3 rounded-md border p-3">
-            <div className="text-sm font-medium">
-              {t("settings.sections.embedding.statsHeading")}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {t("settings.sections.embedding.chunkCount", { count: chunkCount ?? 0 })}
-            </p>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleReindex}
-                disabled={reindex.kind === "running" || !project}
-              >
-                {reindex.kind === "running"
-                  ? t("settings.sections.embedding.reindexing", {
-                      done: reindex.done,
-                      total: reindex.total,
-                    })
-                  : t("settings.sections.embedding.reindexAll")}
-              </Button>
-
-              {legacyCount > 0 && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleDropLegacy}
-                  disabled={!project}
-                >
-                  {t("settings.sections.embedding.dropLegacy")}
-                </Button>
-              )}
-            </div>
-
-            {reindex.kind === "done" && (
-              <p className="text-xs text-muted-foreground">
-                {t("settings.sections.embedding.reindexDone", { count: reindex.count })}
-              </p>
-            )}
-
-            {reindex.kind === "error" && (
-              <p className="text-xs text-destructive">
-                {t("settings.sections.embedding.reindexError", { message: reindex.message })}
-              </p>
-            )}
-
-            {legacyDropped && (
-              <p className="text-xs text-muted-foreground">
-                {t("settings.sections.embedding.dropLegacyDone")}
-              </p>
-            )}
-
-            {lastError && (
-              <div className="space-y-1">
-                <div className="text-xs font-medium">
-                  {t("settings.sections.embedding.lastErrorHeading")}
-                </div>
-                <pre className="max-h-32 overflow-auto rounded bg-muted/50 p-2 text-[11px] leading-snug text-muted-foreground">
-                  {lastError}
-                </pre>
-              </div>
-            )}
-          </div>
+          {renderChunkingPanel()}
+          {renderProviderTests()}
         </>
       )}
+
+      {/* ── Stale-index warning + operations ─────────────────────────── */}
+      {showStaleWarning && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+          <span className="text-xs text-amber-800 dark:text-amber-200">
+            {t("settings.sections.embedding.staleWarning")}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={actionsDisabled}
+            onClick={() => setConfirmReindexOpen(true)}
+          >
+            {t("settings.sections.embedding.staleRebuild")}
+          </Button>
+        </div>
+      )}
+
+      {showLegacyMigration && (
+        <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+          <div className="text-sm font-medium text-destructive">
+            {t("settings.sections.embedding.legacyPromptTitle")}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {t("settings.sections.embedding.legacyPromptBody", { count: legacyCount })}
+          </p>
+        </div>
+      )}
+
+      <div className="space-y-3 rounded-md border p-3">
+        <div className="text-sm font-medium">
+          {t("settings.sections.embedding.statsHeading")}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {t("settings.sections.embedding.chunkCount", { count: chunkCount ?? 0 })}
+        </p>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setConfirmReindexOpen(true)}
+            disabled={actionsDisabled}
+          >
+            {reindex.kind === "running"
+              ? t("settings.sections.embedding.reindexing", {
+                  done: reindex.done,
+                  total: reindex.total,
+                })
+              : t("settings.sections.embedding.reindexAll")}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setConfirmClearOpen(true)}
+            disabled={actionsDisabled}
+          >
+            {t("settings.sections.embedding.clearAllData")}
+          </Button>
+
+          {legacyCount > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleDropLegacy()}
+              disabled={!project}
+            >
+              {t("settings.sections.embedding.dropLegacy")}
+            </Button>
+          )}
+        </div>
+
+        {reindex.kind === "done" && (
+          <p className="text-xs text-muted-foreground">
+            {t("settings.sections.embedding.reindexDone", { count: reindex.count })}
+          </p>
+        )}
+
+        {reindex.kind === "error" && (
+          <p className="text-xs text-destructive">
+            {t("settings.sections.embedding.reindexError", { message: reindex.message })}
+          </p>
+        )}
+
+        {legacyDropped && (
+          <p className="text-xs text-muted-foreground">
+            {t("settings.sections.embedding.dropLegacyDone")}
+          </p>
+        )}
+
+        {lastError && (
+          <div className="space-y-1">
+            <div className="text-xs font-medium">
+              {t("settings.sections.embedding.lastErrorHeading")}
+            </div>
+            <pre className="max-h-32 overflow-auto rounded bg-muted/50 p-2 text-[11px] leading-snug text-muted-foreground">
+              {lastError}
+            </pre>
+          </div>
+        )}
+      </div>
+
+      {/* ── Rebuild confirmation ─────────────────────────────────────── */}
+      <Dialog open={confirmReindexOpen} onOpenChange={setConfirmReindexOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("settings.sections.embedding.rebuildConfirmTitle")}</DialogTitle>
+            <DialogDescription>{t("settings.sections.embedding.rebuildConfirmBody")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmReindexOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button onClick={() => void handleReindexConfirmed()}>
+              {t("settings.sections.embedding.rebuildConfirmImmediate")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Clear-all-data confirmation ──────────────────────────────── */}
+      <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("settings.sections.embedding.clearAllConfirmTitle")}</DialogTitle>
+            <DialogDescription>{t("settings.sections.embedding.clearAllConfirmBody")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmClearOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="destructive" onClick={() => void handleClearAllConfirmed()}>
+              {t("settings.sections.embedding.clearAllData")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

@@ -290,6 +290,89 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
         {},
       )
 
+    // ── Embedding models + embedding fetch ───────────────────────────────
+    case "embedding_models_status":
+      return requestJson<T>("/embedding/models/status")
+    case "embedding_model_download":
+      return postJson<T>(
+        `/embedding/models/${encodeURIComponent(String(params.model))}/download`,
+        { source: String(params.source ?? "cn-mirror") },
+      )
+    case "embedding_model_progress":
+      return requestJson<T>(
+        `/embedding/models/${encodeURIComponent(String(params.model))}/progress`,
+      )
+    case "embedding_model_cancel":
+      return postJson<T>(
+        `/embedding/models/${encodeURIComponent(String(params.model))}/cancel`,
+        {},
+      )
+    case "embedding_fetch": {
+      const body = await postJson<{ embedding?: T }>("/embedding/fetch", {
+        text: String(params.text ?? ""),
+        cfg: params.cfg,
+        maxRetries: params.maxRetries,
+        role: params.role ?? "document",
+      })
+      return body.embedding as T
+    }
+    case "embedding_fetch_batch": {
+      const body = await postJson<{ embeddings?: T }>("/embedding/fetch", {
+        texts: Array.isArray(params.texts) ? params.texts.map(String) : [],
+        cfg: params.cfg,
+        role: params.role ?? "document",
+      })
+      return body.embeddings as T
+    }
+
+    // ── Vector store (WebUI parity for vector_* commands) ────────────────
+    case "vector_upsert_chunks": {
+      const body = await postJson<{ written?: number }>(
+        `/projects/${projectSegment(params)}/vector/upsert-chunks`,
+        { pageId: params.pageId, chunks: params.chunks },
+      )
+      return (body.written ?? 0) as T
+    }
+    case "vector_search_chunks": {
+      const body = await postJson<{ results?: T }>(
+        `/projects/${projectSegment(params)}/vector/search`,
+        { queryEmbedding: params.queryEmbedding, topK: params.topK },
+      )
+      return (body.results ?? []) as T
+    }
+    case "vector_delete_page":
+      await postJson(`/projects/${projectSegment(params)}/vector/delete-page`, {
+        pageId: params.pageId,
+      })
+      return undefined as T
+    case "vector_count_chunks": {
+      const body = await requestJson<{ count?: number }>(
+        `/projects/${projectSegment(params)}/vector/count`,
+      )
+      return (body.count ?? 0) as T
+    }
+    case "vector_index_stale": {
+      const body = await requestJson<{ stale?: boolean }>(
+        `/projects/${projectSegment(params)}/vector/index-stale`,
+      )
+      return (body.stale === true) as T
+    }
+    case "vector_legacy_row_count": {
+      const body = await requestJson<{ count?: number }>(
+        `/projects/${projectSegment(params)}/vector/legacy-count`,
+      )
+      return (body.count ?? 0) as T
+    }
+    case "vector_clear_chunks":
+      await postJson(`/projects/${projectSegment(params)}/vector/clear`, {})
+      return undefined as T
+    case "vector_optimize_chunks":
+      await postJson(`/projects/${projectSegment(params)}/vector/optimize`, {})
+      return undefined as T
+    case "vector_drop_legacy":
+      await postJson(`/projects/${projectSegment(params)}/vector/drop-legacy`, {})
+      return undefined as T
+
     // ── Agent chat ────────────────────────────────────────────────────────
     // The server accepts `{"request": {...}, "llmConfig": {...}}` so a
     // per-turn model override (changed but not yet saved) still applies.

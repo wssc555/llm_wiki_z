@@ -2,6 +2,7 @@ import { load } from "@/lib/transport"
 import type { WikiProject } from "@/types/wiki"
 import type { ApiConfig, CustomLlmPreset, GeneralConfig, LlmConfig, SearchApiConfig, EmbeddingConfig, MineruConfig, MultimodalConfig, OutputLanguage, PdfEngineConfig, ProjectLlmOverride, ProviderConfigs, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, TaskModelRoutingConfig } from "@/stores/wiki-store"
 import { migratePdfEngineState, normalizePdfEngineConfig } from "@/lib/pdf-engine-config"
+import { migrateEmbeddingConfig, normalizeEmbeddingConfig } from "@/lib/embedding-config"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { normalizePath } from "@/lib/path-utils"
 import { clampUserConcurrency } from "@/lib/concurrency-limits"
@@ -211,12 +212,15 @@ const EMBEDDING_KEY = "embeddingConfig"
 
 export async function saveEmbeddingConfig(config: EmbeddingConfig): Promise<void> {
   const store = await getStore()
-  await store.set(EMBEDDING_KEY, config)
+  await store.set(EMBEDDING_KEY, normalizeEmbeddingConfig(config))
 }
 
-export async function loadEmbeddingConfig(): Promise<EmbeddingConfig | null> {
+export async function loadEmbeddingConfig(): Promise<EmbeddingConfig> {
   const store = await getStore()
-  return (await store.get<EmbeddingConfig>(EMBEDDING_KEY)) ?? null
+  const raw = await store.get<EmbeddingConfig>(EMBEDDING_KEY)
+  // Missing key → fresh-install local preset; present key → keep cloud
+  // values untouched and only fill a missing `mode` with "cloud".
+  return migrateEmbeddingConfig(raw)
 }
 
 const MULTIMODAL_KEY = "multimodalConfig"

@@ -1,5 +1,5 @@
 import type { CustomApiMode } from "./llm-presets"
-import type { AzureModelFamily, CloseBehavior, MineruEffort, MineruLocalBackend, MineruModelVersion, MineruParseMethod, PdfEngineId, PdfModelSource, PdfmuxQuality, ReasoningConfig, SourceWatchConfig } from "@/stores/wiki-store"
+import type { AzureModelFamily, CloseBehavior, EmbeddingMode, EmbeddingModelSource, LocalEmbeddingModelId, MineruEffort, MineruLocalBackend, MineruModelVersion, MineruParseMethod, PdfEngineId, PdfModelSource, PdfmuxQuality, ReasoningConfig, SourceWatchConfig } from "@/stores/wiki-store"
 
 /**
  * Shape of the draft state each section reads from and writes into.
@@ -24,11 +24,19 @@ export interface SettingsDraft {
 
   // Embedding
   embeddingEnabled: boolean
+  /** Local in-process model vs cloud HTTP endpoint. */
+  embeddingMode: EmbeddingMode
   embeddingEndpoint: string
   embeddingApiKey: string
   embeddingModel: string
   /** Optional Gemini native output_dimensionality. Empty = provider default. */
   embeddingOutputDimensionality: number | undefined
+  /** Local-mode model id. */
+  embeddingLocalModel: LocalEmbeddingModelId
+  /** Local-mode output dimension (native default; MRL models can truncate). */
+  embeddingLocalDimension: number
+  /** Download mirror for local model weights. */
+  embeddingModelSource: EmbeddingModelSource
   /** Target characters per chunk. Empty = use chunker default (1000). */
   embeddingMaxChunkChars: number | undefined
   /** Overlap characters between adjacent chunks. Empty = default (200). */

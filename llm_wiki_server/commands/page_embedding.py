@@ -195,7 +195,14 @@ class _EmbeddingOversize(Exception):
 
 @dataclass(frozen=True)
 class EmbeddingSettings:
-    """Normalized view of ``SearchEmbeddingConfig``."""
+    """Normalized view of ``SearchEmbeddingConfig``.
+
+    ``mode`` is ``"cloud"`` (default, backward compatible) or ``"local"``.
+    For the local branch ``coerce_embedding_config`` maps the nested
+    ``local`` object onto the existing fields: ``model = local.model``,
+    ``output_dimensionality = local.dimension`` and
+    ``endpoint = "local://<model_id>"`` so the fingerprint keeps working.
+    """
 
     enabled: bool
     endpoint: str
@@ -205,6 +212,13 @@ class EmbeddingSettings:
     extra_headers: dict[str, str] | None
     max_chunk_chars: int | None
     overlap_chunk_chars: int | None
+    mode: str = "cloud"
+    local_model: str = ""
+    local_dimension: int | None = None
+
+    @property
+    def is_local(self) -> bool:
+        return self.mode == "local"
 
 
 def _cfg_get(config: Any, camel: str, snake: str, default: Any = None) -> Any:
@@ -226,18 +240,53 @@ def coerce_embedding_config(config: Any) -> EmbeddingSettings:
     if raw_headers is not None:
         extra_headers = {str(name): str(value) for name, value in dict(raw_headers).items()}
 
+    raw_mode = _cfg_get(config, "mode", "mode", None)
+    mode = "local" if isinstance(raw_mode, str) and raw_mode.strip().lower() == "local" else "cloud"
+
     raw_dim = _cfg_get(config, "outputDimensionality", "output_dimensionality")
     raw_max = _cfg_get(config, "maxChunkChars", "max_chunk_chars")
     raw_overlap = _cfg_get(config, "overlapChunkChars", "overlap_chunk_chars")
+    enabled = bool(_cfg_get(config, "enabled", "enabled", False))
+    endpoint = str(_cfg_get(config, "endpoint", "endpoint", "") or "")
+    api_key = str(_cfg_get(config, "apiKey", "api_key", "") or "")
+    model = str(_cfg_get(config, "model", "model", "") or "")
+
+    local_model = ""
+    local_dimension: int | None = None
+    if mode == "local":
+        from . import local_embedding
+
+        raw_local = _cfg_get(config, "local", "local", None)
+        raw_local_model = _cfg_get(raw_local, "model", "model", "") if raw_local else ""
+        raw_local_model = raw_local_model or _cfg_get(config, "localModel", "local_model", "")
+        local_model = str(raw_local_model or "").strip() or local_embedding.DEFAULT_MODEL_ID
+        if local_model not in local_embedding.MODEL_REGISTRY:
+            local_model = local_embedding.DEFAULT_MODEL_ID
+        raw_local_dim = (
+            _cfg_get(raw_local, "dimension", "dimension", None) if raw_local else None
+        )
+        if raw_local_dim is None:
+            raw_local_dim = _cfg_get(config, "localDimension", "local_dimension")
+        local_dimension = local_embedding.normalize_dimension(local_model, raw_local_dim)
+        # Map the local fields onto the shared settings surface (design §6.2).
+        model = local_model
+        endpoint = f"local://{local_model}"
+        api_key = ""
+        extra_headers = None
+        raw_dim = local_dimension
+
     return EmbeddingSettings(
-        enabled=bool(_cfg_get(config, "enabled", "enabled", False)),
-        endpoint=str(_cfg_get(config, "endpoint", "endpoint", "") or ""),
-        api_key=str(_cfg_get(config, "apiKey", "api_key", "") or ""),
-        model=str(_cfg_get(config, "model", "model", "") or ""),
+        enabled=enabled,
+        endpoint=endpoint,
+        api_key=api_key,
+        model=model,
         output_dimensionality=None if raw_dim is None else float(raw_dim),
         extra_headers=extra_headers,
         max_chunk_chars=None if raw_max is None else int(raw_max),
         overlap_chunk_chars=None if raw_overlap is None else int(raw_overlap),
+        mode=mode,
+        local_model=local_model,
+        local_dimension=local_dimension,
     )
 
 
@@ -349,6 +398,7 @@ async def embed_wiki_page(
     except Exception as err:
         raise PageEmbeddingError(PageEmbeddingErrorKind.STORAGE, str(err)) from err
     await asyncio.to_thread(_save_revision_best_effort, project_path, page_id, fingerprint)
+    await asyncio.to_thread(_save_config_fingerprint_best_effort, project_path, settings)
     await remove_legacy_vector_id_if_safe(project_path, page_id)
 
     return _result(
@@ -410,7 +460,7 @@ async def prepare_embedding_rows(
             batch = list(chunks[offset : offset + EMBEDDING_BATCH_SIZE])
             texts = [enrich_chunk(title, chunk) for chunk in batch]
             try:
-                embeddings = await fetch_embedding_batch(texts, settings)
+                embeddings = await fetch_embedding_batch(texts, settings, role="document")
             except _EmbeddingOther as err:
                 raise PageEmbeddingError(PageEmbeddingErrorKind.PROVIDER, str(err)) from err
             if len(embeddings) != len(batch):
@@ -425,7 +475,7 @@ async def prepare_embedding_rows(
             embedding_text = enrich_chunk(title, chunk)
             try:
                 embedding = await fetch_embedding_with_retry(
-                    embedding_text, settings, EMBEDDING_MAX_RETRIES
+                    embedding_text, settings, EMBEDDING_MAX_RETRIES, role="document"
                 )
             except _EmbeddingOther as err:
                 raise PageEmbeddingError(PageEmbeddingErrorKind.PROVIDER, str(err)) from err
@@ -443,10 +493,16 @@ def _chunk_row(index: int, chunk: MarkdownChunk, embedding: Sequence[float]) -> 
     }
 
 
-def embedding_fingerprint(revision: str, settings: EmbeddingSettings) -> str:
-    """``embedding_fingerprint``: compact sorted-key JSON, sha256 hex, ``sha256:``."""
-    signature = {
-        "revision": revision,
+def _fingerprint_signature(revision: str | None, settings: EmbeddingSettings) -> dict[str, Any]:
+    """Sorted-key JSON source for the fingerprint hashes.
+
+    ``revision`` is the per-page content hash (``None`` for the settings-only
+    config fingerprint, which omits the key entirely). Cloud signatures stay
+    byte-identical to the legacy format so upgrading never invalidates an
+    existing cloud index; local mode adds the ``mode`` marker on top of the
+    mapped model/endpoint/dimension fields.
+    """
+    signature: dict[str, Any] = {
         "endpoint": settings.endpoint.strip(),
         "model": settings.model.strip(),
         "outputDimensionality": settings.output_dimensionality,
@@ -460,8 +516,52 @@ def embedding_fingerprint(revision: str, settings: EmbeddingSettings) -> str:
             else settings.overlap_chunk_chars
         ),
     }
+    if revision is not None:
+        signature["revision"] = revision
+    if settings.mode == "local":
+        signature["mode"] = "local"
+    return signature
+
+
+def _hash_signature(signature: dict[str, Any], prefix: str) -> str:
     serialized = json.dumps(signature, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
-    return "sha256:" + hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return prefix + hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def embedding_fingerprint(revision: str, settings: EmbeddingSettings) -> str:
+    """``embedding_fingerprint``: compact sorted-key JSON, sha256 hex, ``sha256:``."""
+    return _hash_signature(_fingerprint_signature(revision, settings), "sha256:")
+
+
+def embedding_config_fingerprint(settings: EmbeddingSettings) -> str:
+    """Settings-only fingerprint (no page revision) for the whole chunk table.
+
+    Stored in ``.llm-wiki/embedding-config-fingerprint`` after every
+    successful embed; :func:`vector_index_stale` compares it against the live
+    config so the "配置已变更，向量库待重建" warning survives app restarts
+    (design §6.3). ``cfg-sha256:`` prefix distinguishes it from per-page
+    ``sha256:`` fingerprints.
+    """
+    return _hash_signature(_fingerprint_signature(None, settings), "cfg-sha256:")
+
+
+def vector_index_stale(project_path: str, settings: EmbeddingSettings) -> bool:
+    """``True`` when chunk data exists but was built under a different config.
+
+    * no v2 table / zero rows → ``False`` (nothing to rebuild);
+    * missing sidecar → ``False`` (data written before this marker existed —
+      never warn right after an upgrade);
+    * stored config fingerprint ≠ current config → ``True``.
+    """
+    db = lance.connect(project_path)
+    if lance.TABLE_V2 not in lance.list_tables(db):
+        return False
+    if lance.table_row_count(db.open_table(lance.TABLE_V2)) == 0:
+        return False
+    stored = lance.load_config_fingerprint(project_path)
+    if stored is None:
+        return False
+    return stored != embedding_config_fingerprint(settings)
 
 
 # ── page ids, revisions, legacy cleanup ──────────────────────────────────
@@ -503,6 +603,19 @@ def _save_revision_best_effort(project_path: str, page_id: str, fingerprint: str
             _LOG.warning(
                 "failed to invalidate revision metadata for %s: %s", page_id, invalidate_err
             )
+
+
+def _save_config_fingerprint_best_effort(project_path: str, settings: EmbeddingSettings) -> None:
+    """Record the settings-only config fingerprint after a successful embed.
+
+    Deliberately NOT written on the ``unchanged`` early-return path: when the
+    config changed but no page was re-embedded yet, the stale sidecar must
+    keep reporting the mismatch ("配置已变更，向量库待重建").
+    """
+    try:
+        lance.save_config_fingerprint(project_path, embedding_config_fingerprint(settings))
+    except Exception as err:  # noqa: BLE001 - metadata is an optimization only
+        _LOG.warning("failed to save the embedding config fingerprint: %s", err)
 
 
 async def remove_legacy_vector_id_if_safe(project_path: str, page_id: str) -> None:
@@ -923,15 +1036,117 @@ def _record_embedding_usage(
 
 def supports_embedding_batch(settings: EmbeddingSettings) -> bool:
     """``supports_embedding_batch``: everything except Gemini native / Doubao vision."""
+    if settings.is_local:
+        return True
     return not is_google_embedding_config(settings) and not is_doubao_multimodal_embedding_config(
         settings
     )
 
 
-async def fetch_embedding_batch(
-    texts: Sequence[str], settings: EmbeddingSettings
+def _local_dimension(settings: EmbeddingSettings) -> int | None:
+    if settings.local_dimension is not None:
+        return settings.local_dimension
+    if settings.output_dimensionality is not None:
+        return int(settings.output_dimensionality)
+    return None
+
+
+def _record_local_embedding_usage(
+    settings: EmbeddingSettings,
+    *,
+    batch_size: int,
+    role: str,
+    started_at_ms: int,
+    t0: float,
+    status: str,
+    error: str | None,
+) -> None:
+    try:
+        record_event(
+            UsageEvent(
+                source="embedding",
+                provider="local",
+                model=settings.model,
+                started_at_ms=started_at_ms,
+                request_kind="embedding",
+                stream=False,
+                status=status,
+                duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+                first_token_ms=None,
+                request_body={"model": settings.model, "role": role, "inputs": batch_size},
+                response_body=None,
+                error=error,
+            )
+        )
+    except Exception:  # noqa: BLE001 - usage logging must never break embedding
+        _LOG.debug("[usage] failed to record local embedding event", exc_info=True)
+
+
+async def _embed_local_texts(
+    texts: Sequence[str], settings: EmbeddingSettings, role: str
 ) -> list[list[float]]:
-    """OpenAI-compatible ``/embeddings`` batch call (1–64 inputs, 8 s)."""
+    """Run local inference off the event loop and map failures to _EmbeddingOther."""
+    from . import local_embedding
+
+    started_at_ms = int(time.time() * 1000)
+    t0 = time.monotonic()
+    normalized_role = "query" if role == "query" else "document"
+    try:
+        vectors = await asyncio.to_thread(
+            local_embedding.embed_local,
+            list(texts),
+            normalized_role,
+            settings.model,
+            _local_dimension(settings),
+        )
+    except asyncio.CancelledError:
+        _record_local_embedding_usage(
+            settings,
+            batch_size=len(texts),
+            role=normalized_role,
+            started_at_ms=started_at_ms,
+            t0=t0,
+            status="cancelled",
+            error=None,
+        )
+        raise
+    except Exception as err:  # noqa: BLE001 - surface a user-facing provider error
+        _record_local_embedding_usage(
+            settings,
+            batch_size=len(texts),
+            role=normalized_role,
+            started_at_ms=started_at_ms,
+            t0=t0,
+            status="error",
+            error=str(err),
+        )
+        raise _EmbeddingOther(str(err)) from err
+    _record_local_embedding_usage(
+        settings,
+        batch_size=len(texts),
+        role=normalized_role,
+        started_at_ms=started_at_ms,
+        t0=t0,
+        status="ok",
+        error=None,
+    )
+    return vectors
+
+
+async def fetch_embedding_batch(
+    texts: Sequence[str],
+    settings: EmbeddingSettings,
+    role: str = "document",
+) -> list[list[float]]:
+    """Embed ``texts``: local in-process inference or cloud batch call.
+
+    ``role`` distinguishes query-side and document-side encoding — the three
+    local models encode the two asymmetrically (prefixes or ``prompt_name``).
+    """
+    if settings.is_local:
+        if not texts:
+            raise _EmbeddingOther("Embedding batch must contain at least one input")
+        return await _embed_local_texts(texts, settings, role)
     if not texts or len(texts) > EMBEDDING_BATCH_SIZE:
         raise _EmbeddingOther("Embedding batch must contain between 1 and 64 inputs")
     if is_google_embedding_config(settings) or is_doubao_multimodal_embedding_config(settings):
@@ -1028,9 +1243,17 @@ def parse_embedding_batch_values(data: Any, expected: int) -> list[list[float]]:
 
 
 async def fetch_embedding_with_retry(
-    text: str, settings: EmbeddingSettings, max_retries: int
+    text: str,
+    settings: EmbeddingSettings,
+    max_retries: int,
+    role: str = "document",
 ) -> list[float]:
     """``fetch_embedding_with_retry``: auto-halve on oversize input, then give up."""
+    if settings.is_local:
+        vectors = await _embed_local_texts([text], settings, role)
+        if not vectors:
+            raise _EmbeddingOther("Embedding provider returned no vectors")
+        return vectors[0]
     current = text
     attempts = 0
     while True:
@@ -1403,6 +1626,7 @@ __all__ = [
     "chunk_markdown",
     "coerce_embedding_config",
     "embed_wiki_page",
+    "embedding_config_fingerprint",
     "embedding_fingerprint",
     "enrich_chunk",
     "extract_title",
@@ -1414,5 +1638,6 @@ __all__ = [
     "split_preserving_atomic_blocks",
     "split_with_overlap",
     "strip_frontmatter",
+    "vector_index_stale",
     "vector_page_id",
 ]
