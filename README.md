@@ -25,6 +25,12 @@
 
 ## Project Changes
 
+**2026.12.22**
+
+- **Browser-side server folder picker** — headless / cloud installs without tkinter no longer dead-end when a native folder dialog is requested: `openDialog` now falls back to a browser-side picker that navigates the server filesystem through a new `GET /api/v1/dialog/directories` endpoint (resolved path, parent for "up" navigation, sorted subdirectories; Windows drive roots reachable via a virtual `/drives` view). The picker also accepts a manually typed path; the native OS picker still wins whenever tkinter is available.
+- **Project import from the welcome screen** — the welcome screen gains an "Import Project" button that takes a `.llmwiki.zip` archive exported from Settings → Maintenance, asks for a destination folder, uploads it, and opens the imported project. The shared browser file-picker helper was extracted into `src/lib/pick-local-file.ts`.
+- i18n updates (en / zh / it / ru) and new HTTP contract tests for the directory-listing endpoint.
+
 **2026.12.21**
 
 - **Remote-access deployment** — `start.sh` now binds to `0.0.0.0:19828` by default (override with `LLM_WIKI_BIND_HOST=127.0.0.1`) so the WebUI can be reached from another machine. First-run password setup and the bootstrap payload are no longer loopback-only; the clip bridge on port 19827 follows the WebUI host, accepts password-gate session tokens, and reflects same-host CORS origins. Set `LLM_WIKI_IMPORT_ROOTS` (an `os.pathsep`-separated list of absolute directories) to restrict external folder-import endpoints when exposing the service.

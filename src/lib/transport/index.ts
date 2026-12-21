@@ -24,9 +24,14 @@ export {
   isAutostartEnabled,
   downloadProjectArchive,
   uploadProjectArchive,
+  listServerDirectories,
 } from "./http"
 
 export type { UnlistenFn, Theme, StoreLike } from "./http"
+export type {
+  ServerDirectoryEntry,
+  ServerDirectoryListing,
+} from "./http"
 export { webBootstrap, WebUiUnsupportedError } from "./runtime"
 
 /** Transport is always HTTP now; kept for diagnostics and call-site clarity. */

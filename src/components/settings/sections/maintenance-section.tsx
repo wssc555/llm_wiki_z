@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { useWikiStore } from "@/stores/wiki-store"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
+import { pickLocalFile } from "@/lib/pick-local-file"
 import { runDuplicateDetection } from "@/lib/dedup-runner"
 import { addNotDuplicate } from "@/lib/dedup-storage"
 import {
@@ -229,21 +230,10 @@ export function MaintenanceSection() {
   }, [project, t])
 
   /** Browser <input type=file> wrapped in a Promise (no OS open dialog for files). */
-  const pickLocalFile = useCallback((accept: string) => {
-    return new Promise<File | null>((resolve) => {
-      const input = document.createElement("input")
-      input.type = "file"
-      input.accept = accept
-      input.onchange = () => {
-        resolve(input.files?.[0] ?? null)
-      }
-      // Window without a change event = user cancelled.
-      window.addEventListener("focus", () => resolve(null), { once: true })
-      input.click()
-    })
-  }, [])
-
-  const pickArchiveFile = useCallback(() => pickLocalFile(".zip,application/zip"), [pickLocalFile])
+  const pickArchiveFile = useCallback(
+    () => pickLocalFile(".zip,application/zip"),
+    [],
+  )
 
   const handleImportProject = useCallback(async () => {
     const archive = await pickArchiveFile()

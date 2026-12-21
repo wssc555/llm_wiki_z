@@ -42,7 +42,20 @@
   "welcome": {
     "newProject": "Nuovo progetto",
     "openProject": "Apri progetto",
+    "importProject": "Importa progetto",
+    "importDestinationTitle": "Scegli la destinazione di importazione",
+    "importFailed": "Importazione del progetto non riuscita",
     "recentProjects": "Progetti recenti"
+  },
+  "folderPicker": {
+    "title": "Scegli una cartella sul server",
+    "pathPlaceholder": "Digita un percorso del server, es. /home/user/projects",
+    "go": "Vai",
+    "up": "Livello superiore",
+    "loading": "Caricamento…",
+    "empty": "Nessuna sottocartella qui.",
+    "select": "Seleziona questa cartella",
+    "cancel": "Annulla"
   },
   "sidebar": {
     "knowledge": "Conoscenza",

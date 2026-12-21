@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { FolderOpen, Plus, Clock, X, Languages } from "lucide-react"
+import { FolderOpen, Plus, Clock, X, Languages, Upload, Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Select,
@@ -19,16 +19,30 @@ import { useTranslation } from "react-i18next"
 interface WelcomeScreenProps {
   onCreateProject: () => void
   onOpenProject: () => void
+  /** Import a `.llmwiki.zip` archive (Settings → Maintenance export format). */
+  onImportProject: () => Promise<void>
   onSelectProject: (project: WikiProject) => void
 }
 
 export function WelcomeScreen({
   onCreateProject,
   onOpenProject,
+  onImportProject,
   onSelectProject,
 }: WelcomeScreenProps) {
   const { t, i18n } = useTranslation()
   const [recentProjects, setRecentProjects] = useState<WikiProject[]>([])
+  const [importing, setImporting] = useState(false)
+
+  async function handleImportProject() {
+    if (importing) return
+    setImporting(true)
+    try {
+      await onImportProject()
+    } finally {
+      setImporting(false)
+    }
+  }
 
   useEffect(() => {
     getRecentProjects().then(setRecentProjects).catch(() => {})
@@ -84,7 +98,7 @@ export function WelcomeScreen({
           </p>
         </div>
 
-        <div className="flex gap-3">
+        <div className="flex flex-wrap justify-center gap-3">
           <Button onClick={onCreateProject}>
             <Plus className="mr-2 h-4 w-4" />
             {t("welcome.newProject")}
@@ -92,6 +106,18 @@ export function WelcomeScreen({
           <Button variant="outline" onClick={onOpenProject}>
             <FolderOpen className="mr-2 h-4 w-4" />
             {t("welcome.openProject")}
+          </Button>
+          <Button
+            variant="outline"
+            onClick={() => void handleImportProject()}
+            disabled={importing}
+          >
+            {importing ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <Upload className="mr-2 h-4 w-4" />
+            )}
+            {t("welcome.importProject")}
           </Button>
         </div>
 

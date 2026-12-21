@@ -8,6 +8,7 @@
 
 import { apiBase, apiPath, apiToken, apiUrl, authHeaders, clipBase, WebUiUnsupportedError } from "./runtime"
 import { notifyAuthRecheck, notifyUnauthorized } from "@/stores/auth-store"
+import { requestServerFolderPicker } from "@/lib/server-folder-picker"
 
 type Args = Record<string, unknown> | undefined
 
@@ -697,6 +698,10 @@ interface WebMessageOptions {
  * (`POST /dialog/directory` — usually the same desktop as this tab), so the
  * native OS picker opens on click. File picking has no server counterpart yet
  * and stays degraded.
+ *
+ * When the native picker is unavailable (cloud/headless installs without
+ * tkinter) the browser-side server filesystem picker takes over, so the
+ * same call still yields a folder instead of dead-ending in an alert.
  */
 export async function openDialog(
   options?: WebOpenDialogOptions,
@@ -714,13 +719,49 @@ export async function openDialog(
     return result.path
   } catch (err) {
     console.warn("[transport] server-side folder picker failed:", err)
-    // Surface the failure instead of silently returning null — a silent
-    // no-op reads as "the button is broken" (see create-project dialog).
+    // Surface a usable picker instead of the failure: the fallback dialog
+    // browses the server filesystem and also allows typing a path directly.
+    const fallback = await requestServerFolderPicker({
+      title: opts.title,
+      initialDir: opts.defaultPath ?? "",
+    })
+    // undefined = no fallback UI mounted — keep the legacy alert so the
+    // failure stays visible rather than reading as "the button is broken"
+    // (see create-project dialog).
+    if (fallback !== undefined) return fallback
     if (typeof window !== "undefined") {
       window.alert(err instanceof Error ? err.message : String(err))
     }
     return null
   }
+}
+
+// ── Server filesystem listing (fallback folder picker) ────────────────────
+
+export interface ServerDirectoryEntry {
+  name: string
+  path: string
+}
+
+export interface ServerDirectoryListing {
+  /** The directory this listing describes. */
+  path: string
+  /** Directory the "up" navigation shows; `null` at the top. */
+  parent: string | null
+  directories: ServerDirectoryEntry[]
+}
+
+/**
+ * List the subdirectories of one server path. Empty `path` → the server
+ * user's home directory. Drives on Windows are reachable via the virtual
+ * `/drives` path (the listing's `parent` reports it automatically).
+ */
+export async function listServerDirectories(
+  path: string,
+): Promise<ServerDirectoryListing> {
+  return requestJson<ServerDirectoryListing>(
+    apiPath("/dialog/directories", { path: path ?? "" }),
+  )
 }
 
 export async function saveDialog(_options?: WebSaveDialogOptions): Promise<null> {

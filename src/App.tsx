@@ -4,6 +4,9 @@ import { invoke } from "@/lib/transport"
 import { disableAutostart, enableAutostart, isAutostartEnabled } from "@/lib/transport"
 import { resetEventSource } from "@/lib/transport"
 import i18n from "@/i18n"
+import { useTranslation } from "react-i18next"
+import { uploadProjectArchive } from "@/lib/transport"
+import { pickLocalFile } from "@/lib/pick-local-file"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useLintStore } from "@/stores/lint-store"
@@ -19,6 +22,7 @@ import { useGlobalShortcut } from "@/hooks/use-global-shortcut"
 import { AppLayout } from "@/components/layout/app-layout"
 import { WelcomeScreen } from "@/components/project/welcome-screen"
 import { CreateProjectDialog } from "@/components/project/create-project-dialog"
+import { ServerFolderPickerDialog } from "@/components/project/server-folder-picker-dialog"
 import { LoginGate } from "@/components/auth/login-gate"
 import { authStatus, clearSessionToken, type AuthStatus } from "@/lib/auth"
 import { authHeaders, clipBase } from "@/lib/transport/runtime"
@@ -31,6 +35,7 @@ function applyDocumentZoom(level: number) {
 }
 
 function App() {
+  const { t } = useTranslation()
   const appDialog = useAppDialog()
   const project = useWikiStore((s) => s.project)
   const setProject = useWikiStore((s) => s.setProject)
@@ -703,6 +708,32 @@ function App() {
     }
   }
 
+  /** Import a `.llmwiki.zip` exported from Settings → Maintenance and open it. */
+  async function handleImportProject() {
+    const archive = await pickLocalFile(".zip,application/zip")
+    if (!archive) return
+    const destination = await open({
+      directory: true,
+      multiple: false,
+      title: t("welcome.importDestinationTitle"),
+    })
+    if (!destination || typeof destination !== "string") return
+    const name =
+      archive.name
+        .replace(/\.llmwiki\.zip$/i, "")
+        .replace(/\.zip$/i, "")
+        .trim() || "imported-project"
+    try {
+      const path = await uploadProjectArchive(archive, name, destination)
+      const proj = await openProject(path)
+      await handleProjectOpened(proj)
+    } catch (err) {
+      await appDialog.alert({
+        message: `${t("welcome.importFailed")}: ${err}`,
+      })
+    }
+  }
+
   async function handleSwitchProject() {
     import("@/lib/project-file-sync").then(({ stopAllProjectFileSync }) => {
       stopAllProjectFileSync()
@@ -752,6 +783,7 @@ function App() {
         <WelcomeScreen
           onCreateProject={() => setShowCreateDialog(true)}
           onOpenProject={handleOpenProject}
+          onImportProject={() => handleImportProject()}
           onSelectProject={handleSelectRecent}
         />
         <CreateProjectDialog
@@ -759,6 +791,7 @@ function App() {
           onOpenChange={setShowCreateDialog}
           onCreated={handleProjectOpened}
         />
+        <ServerFolderPickerDialog />
       </>
     )
   }
@@ -771,6 +804,7 @@ function App() {
         onOpenChange={setShowCreateDialog}
         onCreated={handleProjectOpened}
       />
+      <ServerFolderPickerDialog />
     </>
   )
 }

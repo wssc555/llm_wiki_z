@@ -42,7 +42,20 @@
   "welcome": {
     "newProject": "新建项目",
     "openProject": "打开项目",
+    "importProject": "导入项目",
+    "importDestinationTitle": "选择导入位置",
+    "importFailed": "导入项目失败",
     "recentProjects": "最近项目"
+  },
+  "folderPicker": {
+    "title": "选择服务器上的文件夹",
+    "pathPlaceholder": "输入服务器路径，如 /home/user/projects",
+    "go": "转到",
+    "up": "上一级",
+    "loading": "加载中…",
+    "empty": "这里没有子文件夹。",
+    "select": "选择此文件夹",
+    "cancel": "取消"
   },
   "sidebar": {
     "knowledge": "知识库",

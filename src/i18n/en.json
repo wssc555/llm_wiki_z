@@ -42,7 +42,20 @@
   "welcome": {
     "newProject": "New Project",
     "openProject": "Open Project",
+    "importProject": "Import Project",
+    "importDestinationTitle": "Choose import destination",
+    "importFailed": "Failed to import project",
     "recentProjects": "Recent Projects"
+  },
+  "folderPicker": {
+    "title": "Choose a folder on the server",
+    "pathPlaceholder": "Type a server path, e.g. /home/user/projects",
+    "go": "Go",
+    "up": "Up one level",
+    "loading": "Loading…",
+    "empty": "No subfolders here.",
+    "select": "Select this folder",
+    "cancel": "Cancel"
   },
   "sidebar": {
     "knowledge": "Knowledge",

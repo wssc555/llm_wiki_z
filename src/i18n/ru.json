@@ -42,7 +42,20 @@
   "welcome": {
     "newProject": "Новый проект",
     "openProject": "Открыть проект",
+    "importProject": "Импортировать проект",
+    "importDestinationTitle": "Выберите папку для импорта",
+    "importFailed": "Не удалось импортировать проект",
     "recentProjects": "Недавние проекты"
+  },
+  "folderPicker": {
+    "title": "Выбор папки на сервере",
+    "pathPlaceholder": "Введите путь на сервере, напр. /home/user/projects",
+    "go": "Перейти",
+    "up": "На уровень выше",
+    "loading": "Загрузка…",
+    "empty": "Вложенных папок нет.",
+    "select": "Выбрать эту папку",
+    "cancel": "Отмена"
   },
   "sidebar": {
     "knowledge": "Знания",

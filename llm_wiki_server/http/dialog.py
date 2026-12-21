@@ -13,15 +13,24 @@ failing silently).
 ``POST /api/v1/dialog/open-folder`` ``{"path": ...}`` reveals a folder in the
 OS file manager on the server machine — the browser cannot do this itself
 (the desktop command ``open_project_folder`` was shell-only).
+
+``GET /api/v1/dialog/directories?path=...`` lists subdirectories of a server
+path so the browser can offer its own folder picker when tkinter is missing
+(cloud servers / headless installs). ``path`` empty → the user's home
+directory; ``/drives`` (Windows only) → the drive list. Each response carries
+the resolved ``path``, the ``parent`` to navigate up to (``null`` at the top)
+and the ``directories`` below it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import string
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter
@@ -42,6 +51,10 @@ _PICKER_UNAVAILABLE = (
     "(tkinter not found). Type the path manually or use the desktop app."
 )
 
+#: Virtual path whose listing shows the Windows drives (the "up" target for
+#: drive roots, where a real parent does not exist).
+DRIVES_PATH = "/drives"
+
 
 class DirectoryDialogRequest(BaseModel):
     title: str = ""
@@ -50,6 +63,17 @@ class DirectoryDialogRequest(BaseModel):
 
 class DirectoryDialogResponse(BaseModel):
     path: str | None
+
+
+class DirectoryEntry(BaseModel):
+    name: str
+    path: str
+
+
+class DirectoryListing(BaseModel):
+    path: str
+    parent: str | None
+    directories: list[DirectoryEntry]
 
 
 def _ask_directory_blocking(title: str, initial_dir: str) -> str | None:
@@ -93,6 +117,72 @@ async def pick_directory(body: DirectoryDialogRequest) -> DirectoryDialogRespons
 
 class OpenFolderRequest(BaseModel):
     path: str
+
+
+# ── Browser-side fallback picker (tkinter-less installs) ───────────────────
+
+def _list_drives() -> list[DirectoryEntry]:
+    drives: list[DirectoryEntry] = []
+    if hasattr(os, "listdrives"):  # Python 3.12+
+        for drive in os.listdrives():
+            drives.append(DirectoryEntry(name=drive, path=drive))
+        return drives
+    for letter in string.ascii_uppercase:
+        drive = f"{letter}:\\"
+        if os.path.exists(drive):
+            drives.append(DirectoryEntry(name=drive, path=drive))
+    return drives
+
+
+def _parent_of(base: Path) -> str | None:
+    """Path whose listing the "up" button shows; ``None`` at the very top.
+
+    Windows drive roots have no real parent — their up target is the virtual
+    ``/drives`` view instead.
+    """
+    if sys.platform == "win32":
+        if base.parent == base:  # drive root, e.g. C:\
+            return DRIVES_PATH
+        return str(base.parent)
+    if base.parent == base:  # POSIX filesystem root
+        return None
+    return str(base.parent)
+
+
+def _list_directories_blocking(path: str) -> DirectoryListing:
+    if path == DRIVES_PATH:
+        if sys.platform != "win32":
+            raise ApiError(400, "Drive listing is only available on Windows")
+        return DirectoryListing(
+            path=DRIVES_PATH, parent=None, directories=_list_drives()
+        )
+    base = Path.home() if path == "" else Path(path)
+    if not base.is_absolute():
+        raise ApiError(400, "Directory path must be absolute")
+    if not base.is_dir():
+        raise ApiError(404, f"Not a directory: {path}")
+    directories: list[DirectoryEntry] = []
+    for child in sorted(base.iterdir(), key=lambda c: c.name.lower()):
+        try:
+            if child.is_dir():
+                directories.append(DirectoryEntry(name=child.name, path=str(child)))
+        except OSError:
+            continue  # unreadable entries (recycle bins, ACL-locked dirs) — skip
+    return DirectoryListing(
+        path=str(base), parent=_parent_of(base), directories=directories
+    )
+
+
+@router.get(f"{API_PREFIX}/dialog/directories")
+async def list_directories(path: str = "") -> DirectoryListing:
+    try:
+        return await asyncio.to_thread(_list_directories_blocking, path)
+    except ApiError:
+        raise
+    except PermissionError as err:
+        raise ApiError(403, f"Permission denied: {err}") from err
+    except OSError as err:
+        raise ApiError(500, f"Directory listing failed: {err}") from err
 
 
 def _reveal_folder_blocking(path: str) -> None:
