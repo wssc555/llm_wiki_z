@@ -2,7 +2,8 @@
 # LLM Wiki headless service.
 #
 # ./start.sh        Foreground: serves the WebUI and HTTP/SSE API on
-#                   127.0.0.1:19828, then opens the default browser.
+#                   0.0.0.0:19828 by default, then opens the default browser.
+#                   Set LLM_WIKI_BIND_HOST=127.0.0.1 for loopback-only.
 #                   Ctrl+C stops it.
 # ./start.sh --bg   Background via nohup: output goes to wiki.log,
 #                   PID is written to wiki.pid. Stop with ./stop.sh.
@@ -14,6 +15,10 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")"
+
+# Remote-access default: listen on all interfaces. Explicit env still wins,
+# so `LLM_WIKI_BIND_HOST=127.0.0.1 ./start.sh` restores loopback-only mode.
+export LLM_WIKI_BIND_HOST="${LLM_WIKI_BIND_HOST:-0.0.0.0}"
 
 LOG_FILE="wiki.log"
 PID_FILE="wiki.pid"
