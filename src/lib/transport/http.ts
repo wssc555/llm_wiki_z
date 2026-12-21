@@ -6,7 +6,7 @@
  * of failing silently, so gaps are visible rather than mysterious.
  */
 
-import { apiBase, apiPath, apiToken, apiUrl, authHeaders, WebUiUnsupportedError } from "./runtime"
+import { apiBase, apiPath, apiToken, apiUrl, authHeaders, clipBase, WebUiUnsupportedError } from "./runtime"
 import { notifyAuthRecheck, notifyUnauthorized } from "@/stores/auth-store"
 
 type Args = Record<string, unknown> | undefined
@@ -427,14 +427,14 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
       await postJson(`/projects/${projectSegment(args)}/file-sync/stop`, {})
       return undefined as T
 
-    // ── Clip bridge (127.0.0.1:19827, inside the headless process) ────────
+    // ── Clip bridge (same host as the WebUI, port 19827) ──────────────────
     // The desktop command reads an in-process daemon atomic; the browser can
     // only probe the bridge itself. /status answers {"ok":true,version} when
     // our server owns the port — anything else means the port is occupied by
     // something else, and a dead port surfaces as a network error.
     case "clip_server_status": {
       try {
-        const res = await fetch("http://127.0.0.1:19827/status", {
+        const res = await fetch(`${clipBase()}/status`, {
           headers: authHeaders(),
         })
         if (!res.ok) return "port_conflict" as T

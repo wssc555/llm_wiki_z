@@ -13,8 +13,9 @@ The Web Clipper extension talks to this separate HTTP server on port 19827:
 Behaviour that must not drift:
 
 * loopback callers are trusted (pre-LAN desktop/extension behaviour); any LAN
-  caller must present the API token — exposing clip/project endpoints without
-  authentication would leak project paths and permit writes;
+  caller must present the API token or a password-gate session token — exposing
+  clip/project endpoints without authentication would leak project paths and
+  permit writes;
 * every JSON response is one compact line; paths are normalised to forward
   slashes on ingress so comparisons against frontend-normalised paths succeed
   on Windows;
@@ -33,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .. import config, projects
+from .. import auth, config, projects
 from ..http import security
 
 PORT = 19827
@@ -127,6 +128,22 @@ def _make_handler(settings: config.Settings) -> type[BaseHTTPRequestHandler]:
 
         # -- plumbing --------------------------------------------------------
 
+        def _same_site_origin(self, origin: str) -> bool:
+            """Reflect the WebUI origin when it shares this server's hostname.
+
+            The clip bridge lives on a different port, so a remote browser's
+            request is cross-origin even though it talks to the same machine.
+            """
+            from urllib.parse import urlparse
+
+            try:
+                hostname = urlparse(origin).hostname
+            except ValueError:
+                return False
+            host = self.headers.get("Host", "")
+            host_name = host.rsplit(":", 1)[0].strip("[]") if ":" in host else host.strip()
+            return bool(hostname) and hostname == host_name
+
         def _cors(self) -> dict[str, str]:
             headers = {
                 "Access-Control-Allow-Methods": ALLOW_METHODS,
@@ -134,7 +151,9 @@ def _make_handler(settings: config.Settings) -> type[BaseHTTPRequestHandler]:
                 "Content-Type": "application/json",
             }
             origin = self.headers.get("Origin")
-            if origin and security.is_allowed_browser_origin(origin):
+            if origin and (
+                security.is_allowed_browser_origin(origin) or self._same_site_origin(origin)
+            ):
                 headers["Access-Control-Allow-Origin"] = origin
                 headers["Vary"] = "Origin"
                 headers["Access-Control-Allow-Private-Network"] = "true"
@@ -173,23 +192,32 @@ def _make_handler(settings: config.Settings) -> type[BaseHTTPRequestHandler]:
         def _authorized(self) -> bool:
             if self._loopback():
                 return True
-            tokens: list[str] = []
+            candidates: list[str] = []
             configured = config.api_token(settings)
             if configured:
-                tokens.append(configured)
-            if settings.web_token:
-                tokens.append(settings.web_token)
-            if not tokens:
-                return False
+                candidates.append(configured)
+            # Per-run token is only a credential before the password gate exists.
+            if settings.web_token and not config.auth_configured(settings):
+                candidates.append(settings.web_token)
+
+            presented: list[str] = []
             header_token = self.headers.get("X-LLM-Wiki-Token") or ""
-            if header_token and any(
-                security.constant_time_eq(header_token, token) for token in tokens
-            ):
-                return True
+            if header_token:
+                presented.append(header_token)
             authorization = self.headers.get("Authorization") or ""
             if authorization.startswith("Bearer "):
                 bearer = authorization[len("Bearer ") :]
-                if any(security.constant_time_eq(bearer, token) for token in tokens):
+                if bearer:
+                    presented.append(bearer)
+            if not presented:
+                return False
+            for token in presented:
+                if any(
+                    security.constant_time_eq(token, candidate) for candidate in candidates
+                ):
+                    return True
+                # Password-gate session token (7-day signed HMAC).
+                if auth.verify_session_for_settings(settings, token) is not None:
                     return True
             return False
 

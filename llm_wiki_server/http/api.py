@@ -1903,7 +1903,6 @@ async def serve_webui(request: Request, full_path: str) -> Response:
         resolved,
         relative,
         settings=settings,
-        loopback_peer=security.client_is_loopback(request),
         cors=security.static_cors_headers(security.request_origin(request)),
         head_only=request.method == "HEAD",
     )

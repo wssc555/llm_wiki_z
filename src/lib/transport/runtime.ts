@@ -65,6 +65,15 @@ export function authHeaders(): Record<string, string> {
   return token ? { "X-LLM-Wiki-Token": token } : {}
 }
 
+/** Clip bridge origin: same host as the WebUI, fixed port 19827. */
+export function clipBase(): string {
+  const hostname =
+    typeof window === "undefined" || !window.location.hostname
+      ? "127.0.0.1"
+      : window.location.hostname
+  return `http://${hostname}:19827`
+}
+
 /**
  * Build an API path + query WITHOUT the base, for callers that go through
  * `request()`/`postJson()` (those prepend `apiBase()` themselves — passing an

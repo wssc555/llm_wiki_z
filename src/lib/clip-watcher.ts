@@ -2,6 +2,7 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { enqueueIngest } from "./ingest-queue"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
+import { authHeaders, clipBase } from "@/lib/transport/runtime"
 
 const POLL_INTERVAL = 3000 // Check every 3 seconds
 let intervalId: ReturnType<typeof setInterval> | null = null
@@ -15,7 +16,10 @@ export function startClipWatcher() {
 
   intervalId = setInterval(async () => {
     try {
-      const res = await fetch("http://127.0.0.1:19827/clips/pending", { method: "GET" })
+      const res = await fetch(`${clipBase()}/clips/pending`, {
+        method: "GET",
+        headers: authHeaders(),
+      })
       const data = await res.json()
 
       if (!data.ok || !data.clips || data.clips.length === 0) return

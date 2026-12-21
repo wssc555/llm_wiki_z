@@ -21,6 +21,7 @@ import { WelcomeScreen } from "@/components/project/welcome-screen"
 import { CreateProjectDialog } from "@/components/project/create-project-dialog"
 import { LoginGate } from "@/components/auth/login-gate"
 import { authStatus, clearSessionToken, type AuthStatus } from "@/lib/auth"
+import { authHeaders, clipBase } from "@/lib/transport/runtime"
 import type { WikiProject } from "@/types/wiki"
 import { useAppDialog } from "@/stores/app-dialog-store"
 import { useAuthStore } from "@/stores/auth-store"
@@ -631,18 +632,18 @@ function App() {
         }
       }).catch((err) => console.error("Failed to configure project file sync:", err))
       // Notify local clip server of the current project + all recent projects
-      fetch("http://127.0.0.1:19827/project", {
+      fetch(`${clipBase()}/project`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ path: proj.path }),
       }).catch(() => {})
 
       // Send all recent projects to clip server for extension project picker
       getRecentProjects().then((recents) => {
         const projects = recents.map((p) => ({ name: p.name, path: p.path }))
-        fetch("http://127.0.0.1:19827/projects", {
+        fetch(`${clipBase()}/projects`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...authHeaders() },
           body: JSON.stringify({ projects }),
         }).catch(() => {})
       }).catch(() => {})

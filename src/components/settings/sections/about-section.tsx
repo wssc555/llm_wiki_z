@@ -104,10 +104,12 @@ export function AboutSection() {
     }
     return apiStatus
   })()
+  const displayHost =
+    typeof window === "undefined" ? "127.0.0.1" : window.location.hostname || "127.0.0.1"
   const rows: Array<{ label: string; value: string; mono?: boolean }> = [
     { label: t("settings.sections.about.version"), value: `v${__APP_VERSION__}`, mono: true },
-    { label: t("settings.sections.about.clipServer"), value: `${clipStatus}  @  127.0.0.1:19827`, mono: true },
-    { label: t("settings.sections.about.apiServer"), value: `${apiStatusDisplay}  @  127.0.0.1:${API_SERVER_PORT}`, mono: true },
+    { label: t("settings.sections.about.clipServer"), value: `${clipStatus}  @  ${displayHost}:19827`, mono: true },
+    { label: t("settings.sections.about.apiServer"), value: `${apiStatusDisplay}  @  ${displayHost}:${API_SERVER_PORT}`, mono: true },
   ]
 
   // About panel = user-initiated navigation. They came here on

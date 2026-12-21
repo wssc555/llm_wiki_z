@@ -37,12 +37,13 @@ grants full project read/write (including arbitrary file writes inside
 projects), so the marginal exposure is limited to metadata outside project
 roots, and the feature cannot work without it. Mitigations that stay in
 place: token auth middleware on every ``/api/v1`` route (no anonymous
-access), the server binds on localhost by default (127.0.0.1; an override
-via ``LLM_WIKI_BIND_HOST`` is possible — see ``main.py``), responses carry
-names/sizes only — never file content — and the copy endpoint validates both
-roots plus every relative path, so content always flows through the guarded
-copy path. If this server is ever exposed beyond localhost, this endpoint
-MUST be gated to an import-root allowlist (or removed) first.
+access), responses carry names/sizes only — never file content — and the copy
+endpoint validates both roots plus every relative path, so content always
+flows through the guarded copy path. When exposing the server beyond
+localhost, set ``LLM_WIKI_IMPORT_ROOTS`` to an ``os.pathsep``-separated list
+of absolute directories; both endpoints then reject any path outside those
+roots. Without that env var the legacy unrestricted behaviour is preserved
+for local single-user installs.
 
 Both routes are registered before ``api.router`` so the concrete paths win
 over the ``{rest:path}`` project wildcard (route order matters — see
@@ -74,6 +75,32 @@ _DEFAULT_TREE_DEPTH = 30
 _MAX_TREE_ENTRIES = 100_000
 #: Cap on per-request file copies.
 _MAX_IMPORT_FILES = 20_000
+
+#: Optional allowlist for deployments exposed beyond localhost.
+IMPORT_ROOTS_ENV = "LLM_WIKI_IMPORT_ROOTS"
+
+
+def _configured_import_roots() -> list[Path]:
+    raw = os.environ.get(IMPORT_ROOTS_ENV, "")
+    roots: list[Path] = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            roots.append(Path(part).resolve(strict=True))
+        except (OSError, RuntimeError):
+            # A stale root must not silently widen the allowlist — skip it.
+            continue
+    return roots
+
+
+def _assert_import_root(path: Path) -> None:
+    roots = _configured_import_roots()
+    if not roots:
+        return
+    if not any(path == root or path.is_relative_to(root) for root in roots):
+        raise ApiError(403, f"Path is outside {IMPORT_ROOTS_ENV}: {path}")
 
 
 def _resolve_project(request: Request, project_id: str) -> dict:
@@ -188,6 +215,7 @@ def _validate_directory(raw_path: str) -> tuple[Path, Path]:
         raise ApiError(404, f"Path not found: {err}") from err
     if not resolved.is_dir():
         raise ApiError(400, f"Path is not a directory: {raw_path}")
+    _assert_import_root(resolved)
     return resolved, Path(raw_path)
 
 
@@ -258,6 +286,7 @@ def _validate_import_roots(
         raise ApiError(404, f"Source folder not found: {err}") from err
     if not source_root.is_dir():
         raise ApiError(400, f"sourceFolder is not a directory: {source_raw}")
+    _assert_import_root(source_root)
 
     project_root = Path(project_path_raw).resolve()
     if (

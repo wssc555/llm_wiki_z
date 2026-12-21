@@ -304,14 +304,16 @@ def test_login_lockout_http_flow_with_fake_clock(tmp_path: Path) -> None:
     assert ok.status_code == 200
 
 
-def test_setup_is_loopback_only(tmp_path: Path) -> None:
+def test_setup_is_allowed_from_remote(tmp_path: Path) -> None:
     app, _ = _app(tmp_path)
     remote = _client(app, REMOTE)
     response = _setup(remote)
-    assert response.status_code == 403
-    assert response.json()["ok"] is False
-    assert not (tmp_path / "data" / "auth.json").exists()
-    # Status remains reachable from the LAN (the gate needs it).
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert (tmp_path / "data" / "auth.json").exists()
+    # First-run only: a second setup cannot overwrite the existing password.
+    again = _setup(remote)
+    assert again.status_code == 409
     assert remote.get("/api/v1/auth/status").status_code == 200
 
 
@@ -384,6 +386,9 @@ def test_bootstrap_payload_hides_token_once_password_is_configured(
     assert after["authRequired"] is True
     assert after["token"] == ""
 
-    # LAN peers never receive a bootstrap payload at all.
+    # Remote peers receive the same payload, but never the per-run token once
+    # a password exists — they must authenticate with the session token.
     remote = _client(app, REMOTE)
-    assert "window.__LLM_WIKI_BOOTSTRAP__" not in remote.get("/").text
+    remote_bootstrap = _bootstrap_from_html(remote.get("/").text)
+    assert remote_bootstrap["authRequired"] is True
+    assert remote_bootstrap["token"] == ""

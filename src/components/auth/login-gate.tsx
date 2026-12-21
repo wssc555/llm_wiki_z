@@ -22,7 +22,7 @@ interface LoginGateProps {
 
 /**
  * Full-screen password gate with two views:
- * - `configured === false`: first-run "set a password" form (loopback only);
+ * - `configured === false`: first-run "set a password" form (any peer; first run only);
  * - `configured === true`: "unlock" form with remaining-attempt hints and a
  *   lockout countdown driven by the server's `retryAfter`.
  */

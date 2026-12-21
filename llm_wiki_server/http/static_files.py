@@ -2,9 +2,10 @@
 
 Same rules as Rust: no directory listing, SPA fallback only for extension-less
 paths, ``assets/*`` immutable for a year, everything else revalidated, a strict
-CSP, and the per-run bootstrap token injected into ``index.html`` **only for
-loopback peers** (a LAN browser must not receive filesystem-capable credentials
-just by loading the page).
+CSP, and the per-run bootstrap payload injected into ``index.html`` for every
+peer. The per-run ``web_token`` is only included while no password is
+configured; once the login gate exists the page must authenticate with its
+session token.
 """
 
 from __future__ import annotations
@@ -135,7 +136,6 @@ def build_file_response(
     relative: str,
     *,
     settings: config.Settings,
-    loopback_peer: bool,
     cors: dict[str, str],
     head_only: bool = False,
 ) -> Response:
@@ -145,7 +145,7 @@ def build_file_response(
         raise ApiError(500, f"Failed to read asset: {err}") from err
 
     is_html = resolved.name.lower() == "index.html"
-    if is_html and loopback_peer:
+    if is_html:
         body = inject_bootstrap(
             body,
             settings,

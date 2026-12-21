@@ -2,9 +2,9 @@
 
 All four routes are exempt from the token middleware (see ``app.py``), otherwise
 the browser could never reach the setup/login screens. The endpoints protect
-themselves: setup is loopback-only, login runs the per-IP lockout state machine
-and scrypt verifies in a worker thread (sync ``def`` routes — scrypt is
-CPU-bound and must not block the event loop).
+themselves: setup is open to any peer (first-run only), login runs the per-IP
+lockout state machine and scrypt verifies in a worker thread (sync ``def``
+routes — scrypt is CPU-bound and must not block the event loop).
 
 Token returned by ``setup``/``login`` is a stateless signed session token
 (7-day expiry, see :mod:`llm_wiki_server.auth`); callers send it like any other
@@ -62,10 +62,9 @@ async def auth_status(request: Request) -> dict:
 
 @router.post(f"{API_PREFIX}/auth/setup")
 def auth_setup(body: PasswordBody, request: Request) -> dict:
-    """First-run password setup. Loopback only: a LAN peer must not be able to
-    seize an unconfigured install while ``allowLanAccess`` is on."""
-    if not security.client_is_loopback(request):
-        raise ApiError(403, "Password setup is only allowed from the local machine")
+    """First-run password setup. Reachable from any peer so a headless VPS can
+    be configured from a remote browser; ``auth.setup_password`` still rejects
+    a second setup, so an existing password cannot be overwritten."""
     settings = request.app.state.settings
     if config.auth_state_path(settings) is None:
         raise ApiError(

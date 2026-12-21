@@ -22,7 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 from llm_wiki_server import config, projects
 from llm_wiki_server.events import EventBus
-from llm_wiki_server.http import create_app
+from llm_wiki_server.http import create_app, source_import
 
 
 def _client(monkeypatch: pytest.MonkeyPatch, project_path: Path):
@@ -130,6 +130,41 @@ def test_tree_requires_token(monkeypatch: pytest.MonkeyPatch) -> None:
     client, settings = _client(monkeypatch, project_path)
     r = client.get("/api/v1/import-source/tree", params={"path": str(project_path)})
     assert r.status_code == 401
+
+
+def test_import_roots_allowlist_blocks_other_directories(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_path = Path(tempfile.mkdtemp(prefix="llmwiki-proj-"))
+    client, settings = _client(monkeypatch, project_path)
+    allowed = _external_folder()
+    denied = _external_folder()
+    monkeypatch.setenv(source_import.IMPORT_ROOTS_ENV, str(allowed))
+
+    ok = client.get(
+        "/api/v1/import-source/tree",
+        params={"path": str(allowed)},
+        headers=_auth(settings),
+    )
+    assert ok.status_code == 200
+
+    blocked = client.get(
+        "/api/v1/import-source/tree",
+        params={"path": str(denied)},
+        headers=_auth(settings),
+    )
+    assert blocked.status_code == 403
+
+    copy = client.post(
+        "/api/v1/projects/proj-1/sources/import-folder",
+        json={
+            "sourceFolder": str(denied),
+            "folderName": "nope",
+            "files": ["keep.md"],
+        },
+        headers=_auth(settings),
+    )
+    assert copy.status_code == 403
 
 
 # ── batch copy ───────────────────────────────────────────────────────────
