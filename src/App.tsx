@@ -1,7 +1,8 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { open } from "@/lib/transport"
 import { invoke } from "@/lib/transport"
 import { disableAutostart, enableAutostart, isAutostartEnabled } from "@/lib/transport"
+import { resetEventSource } from "@/lib/transport"
 import i18n from "@/i18n"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
@@ -18,8 +19,11 @@ import { useGlobalShortcut } from "@/hooks/use-global-shortcut"
 import { AppLayout } from "@/components/layout/app-layout"
 import { WelcomeScreen } from "@/components/project/welcome-screen"
 import { CreateProjectDialog } from "@/components/project/create-project-dialog"
+import { LoginGate } from "@/components/auth/login-gate"
+import { authStatus, clearSessionToken, type AuthStatus } from "@/lib/auth"
 import type { WikiProject } from "@/types/wiki"
 import { useAppDialog } from "@/stores/app-dialog-store"
+import { useAuthStore } from "@/stores/auth-store"
 
 function applyDocumentZoom(level: number) {
   document.documentElement.style.fontSize = `${BASE_FONT_SIZE_PX * level}px`
@@ -35,6 +39,72 @@ function App() {
   const zoomLevel = useZoomStore((s) => s.level)
   const [showCreateDialog, setShowCreateDialog] = useState(false)
   const [loading, setLoading] = useState(true)
+  const authEpoch = useAuthStore((s) => s.epoch)
+  const [gateStatus, setGateStatus] = useState<AuthStatus | null>(null)
+  const [authReady, setAuthReady] = useState(false)
+  const initStartedRef = useRef(false)
+
+  // Password gate: the server's `authenticated` verdict is authoritative; the
+  // local expiry check only cleans up stale storage. Re-runs whenever the
+  // transport sees a 401 (or the SSE stream errors) and bumps `authEpoch`.
+  useEffect(() => {
+    let alive = true
+    let retries = 0
+    function probe() {
+      authStatus()
+        .then((status) => {
+          if (!alive) return
+          if (!status.configured || !status.authenticated) {
+            // Reset flow (auth.json deleted): drop the stale session token so
+            // it cannot shadow the freshly injected bootstrap token. A
+            // configured-but-unauthenticated verdict means the server
+            // rejected the presented token — clear it too, and reset the SSE
+            // source whose URL still carries the dead token (a fresh one is
+            // created after re-login).
+            clearSessionToken()
+            resetEventSource()
+            setGateStatus(status)
+            setAuthReady(false)
+            setLoading(false)
+            return
+          }
+          setGateStatus(null)
+          setAuthReady(true)
+        })
+        .catch(() => {
+          if (!alive) return
+          // Transport failure (e.g. the server is restarting): retry briefly
+          // before failing closed with the lock screen.
+          if (retries < 2) {
+            retries += 1
+            window.setTimeout(probe, 2000)
+            return
+          }
+          console.warn("[auth] failed to check login status")
+          setGateStatus({
+            configured: true,
+            authenticated: false,
+            locked: false,
+            retryAfter: 0,
+          })
+          setAuthReady(false)
+          setLoading(false)
+        })
+    }
+    probe()
+    return () => {
+      alive = false
+    }
+  }, [authEpoch])
+
+  function handleAuthenticated() {
+    setGateStatus(null)
+    // First-run setup gates the app before init() has run; show the loading
+    // screen again until startup hydration completes. A re-login after a 401
+    // keeps the already-hydrated stores, so no reload flash is needed.
+    if (!initStartedRef.current) setLoading(true)
+    setAuthReady(true)
+  }
 
   function isCurrentProject(proj: WikiProject): boolean {
     const current = useWikiStore.getState().project
@@ -302,8 +372,11 @@ function App() {
     }
   }, [])
 
-  // Auto-open last project on startup
+  // Auto-open last project on startup — only after the password gate has
+  // confirmed the session, and only once (re-login must not re-hydrate).
   useEffect(() => {
+    if (!authReady || initStartedRef.current) return
+    initStartedRef.current = true
     async function init() {
       try {
         const savedZoom = await loadZoomLevel()
@@ -440,7 +513,7 @@ function App() {
       }
     }
     init()
-  }, [])
+  }, [authReady])
 
   async function handleProjectOpened(proj: WikiProject) {
     // Flush the OUTGOING project's review/lint/chat state to disk and suspend
@@ -658,6 +731,10 @@ function App() {
     setProject(null)
     setFileTree([])
     setSelectedFile(null)
+  }
+
+  if (gateStatus) {
+    return <LoginGate status={gateStatus} onAuthenticated={handleAuthenticated} />
   }
 
   if (loading) {

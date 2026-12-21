@@ -13,15 +13,20 @@ from typing import Any
 
 
 class ApiError(Exception):
-    """HTTP error that serialises to ``{"ok": false, "error": message}``."""
+    """HTTP error that serialises to ``{"ok": false, "error": message}``.
 
-    def __init__(self, status: int, message: str) -> None:
+    ``extra`` carries optional machine-readable fields (e.g. ``retryAfter`` /
+    ``remaining`` for the login gate) merged into the same JSON envelope.
+    """
+
+    def __init__(self, status: int, message: str, extra: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.extra = extra or {}
 
     def body(self) -> dict[str, Any]:
-        return {"ok": False, "error": self.message}
+        return {"ok": False, "error": self.message, **self.extra}
 
 
 def bad_request(message: str) -> ApiError:

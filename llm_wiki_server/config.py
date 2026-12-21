@@ -27,6 +27,8 @@ STATIC_DIR_ENV = "LLM_WIKI_STATIC_DIR"
 API_TOKEN_ENV = "LLM_WIKI_API_TOKEN"
 APP_STATE_FILE = "app-state.json"
 APP_STATE_CACHE_TTL = 5.0
+AUTH_STATE_FILE = "auth.json"
+AUTH_STATE_CACHE_TTL = 5.0
 
 #: Default HTTP port of the headless service (the clip bridge uses 19827).
 DEFAULT_PORT = 19828
@@ -51,11 +53,81 @@ class Settings:
     def app_state_path(self) -> Path | None:
         return None if self.data_dir is None else self.data_dir / APP_STATE_FILE
 
+    def auth_state_path(self) -> Path | None:
+        """``auth.json`` sits next to ``app-state.json`` (never in a temp dir)."""
+        return None if self.data_dir is None else self.data_dir / AUTH_STATE_FILE
+
 
 _cache_lock = threading.Lock()
 _cached_state: dict[str, Any] | None = None
 _cached_at = 0.0
 _cached_present = False
+
+#: Password-gate state cache keyed by resolved ``auth.json`` path (tests and
+#: multiple settings instances must not share one entry).
+_auth_cache_lock = threading.Lock()
+_auth_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+
+
+def invalidate_auth_cache() -> None:
+    """Drop cached ``auth.json`` contents (called right after setup writes)."""
+    with _auth_cache_lock:
+        _auth_cache.clear()
+
+
+def auth_state_path(settings: Settings | None = None) -> Path | None:
+    if settings is not None:
+        return settings.auth_state_path()
+    data_dir = default_app_data_dir()
+    return None if data_dir is None else data_dir / AUTH_STATE_FILE
+
+
+def _valid_auth_state(value: Any) -> dict[str, Any] | None:
+    """A parseable, structurally valid ``auth.json`` — corruption means unset."""
+    if not isinstance(value, dict):
+        return None
+    if value.get("version") != 1:
+        return None
+    for field in ("salt", "hash", "sessionKey"):
+        raw = value.get(field)
+        if not isinstance(raw, str) or not raw:
+            return None
+        try:
+            if not bytes.fromhex(raw):
+                return None
+        except ValueError:
+            return None
+    return value
+
+
+def load_auth_state(settings: Settings | None = None) -> dict[str, Any] | None:
+    """Read ``auth.json`` with the same short TTL cache as ``app-state.json``."""
+    path = auth_state_path(settings)
+    if path is None:
+        return None
+    key = str(path)
+    now = time.monotonic()
+    with _auth_cache_lock:
+        cached = _auth_cache.get(key)
+        if cached is not None and now - cached[0] < AUTH_STATE_CACHE_TTL:
+            return cached[1]
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        state = None
+    else:
+        try:
+            state = _valid_auth_state(json.loads(raw))
+        except json.JSONDecodeError:
+            state = None
+    with _auth_cache_lock:
+        _auth_cache[key] = (now, state)
+    return state
+
+
+def auth_configured(settings: Settings | None = None) -> bool:
+    """Whether a usable password gate exists (``auth.json`` present and valid)."""
+    return load_auth_state(settings) is not None
 
 
 def default_app_data_dir() -> Path | None:
@@ -186,7 +258,9 @@ def api_allow_lan_access(settings: Settings | None = None) -> bool:
 
 
 def api_auth_required(settings: Settings | None = None) -> bool:
-    return not api_allow_unauthenticated(settings)
+    # The login gate always wins: "allow unauthenticated reads" must not open
+    # every read endpoint to LAN peers once a password is configured.
+    return not api_allow_unauthenticated(settings) or auth_configured(settings)
 
 
 def api_enabled(settings: Settings | None = None) -> bool:

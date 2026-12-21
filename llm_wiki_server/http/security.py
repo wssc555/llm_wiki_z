@@ -4,8 +4,9 @@ Behaviour that the frontend depends on and therefore must not drift:
 
 * the API token is accepted as ``?token=`` (``EventSource`` cannot set headers),
   ``x-llm-wiki-token:`` or ``Authorization: Bearer …``;
-* comparison is constant time, over *both* the configured token and the per-run
-  WebUI token;
+* comparison is constant time, over the configured token, stateless session
+  tokens (when the password gate is configured) and the per-run WebUI token
+  (only while no password is configured);
 * ``apiConfig.allowUnauthenticated`` only relaxes read endpoints — agent chat,
   ``/fs/*``, ``/files/raw``, ``/events`` and ``/proxy`` always require a token;
 * CORS reflects only the narrow local origin allowlist (extensions, localhost,
@@ -22,7 +23,7 @@ from urllib.parse import unquote
 
 from starlette.requests import Request
 
-from .. import config
+from .. import auth, config
 
 RATE_LIMIT_WINDOW: Final = 1.0
 RATE_LIMIT_MAX_REQUESTS: Final = 120
@@ -149,28 +150,41 @@ def _candidate_tokens(settings: config.Settings) -> list[str]:
     configured = config.api_token(settings)
     if configured:
         tokens.append(configured)
-    if settings.web_token:
+    # The per-run WebUI token is only a credential until a password exists;
+    # afterwards the bootstrap injection is stopped and this candidate must
+    # disappear so the local page cannot bypass the login gate.
+    if settings.web_token and not config.auth_configured(settings):
         tokens.append(settings.web_token)
     return tokens
 
 
-def is_token_authorized(settings: config.Settings, request: Request) -> bool:
-    tokens = _candidate_tokens(settings)
-    if not tokens:
-        return False
-
+def request_tokens(request: Request) -> list[str]:
+    """Every credential the request carries, in the three accepted forms."""
+    tokens: list[str] = []
     query_token = raw_query_param(request, "token")
-    if query_token and any(constant_time_eq(query_token, token) for token in tokens):
-        return True
-
+    if query_token:
+        tokens.append(query_token)
     header_token = request.headers.get("x-llm-wiki-token")
-    if header_token and any(constant_time_eq(header_token, token) for token in tokens):
-        return True
-
+    if header_token:
+        tokens.append(header_token)
     authorization = request.headers.get("authorization", "")
     if authorization.startswith("Bearer "):
         bearer = authorization[len("Bearer ") :]
-        if any(constant_time_eq(bearer, token) for token in tokens):
+        if bearer:
+            tokens.append(bearer)
+    return tokens
+
+
+def is_token_authorized(settings: config.Settings, request: Request) -> bool:
+    candidates = _candidate_tokens(settings)
+    presented = request_tokens(request)
+    if not presented:
+        return False
+    for token in presented:
+        if candidates and any(constant_time_eq(token, candidate) for candidate in candidates):
+            return True
+        # Not a configured API token: try it as a signed session token.
+        if auth.verify_session_for_settings(settings, token) is not None:
             return True
     return False
 
@@ -223,12 +237,17 @@ class RateLimiter:
         return True
 
 
-def client_is_loopback(request: Request) -> bool:
-    """Whether the peer is local — the only peer that may receive the token."""
+def client_host(request: Request) -> str:
+    """Peer host as reported by the transport (never X-Forwarded-For)."""
     client = request.client
     if client is None:
-        return False
-    host = client.host or ""
+        return ""
+    return client.host or ""
+
+
+def client_is_loopback(request: Request) -> bool:
+    """Whether the peer is local — the only peer that may receive the token."""
+    host = client_host(request)
     return (
         host == "127.0.0.1"
         or host == "::1"

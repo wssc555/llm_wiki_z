@@ -23,10 +23,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import config
 from .. import usage as usage_store
+from ..auth import LoginLockout
 from ..errors import ApiError
 from ..events import EventBus
 from . import (
     api,
+    auth as auth_routes,
     dialog,
     file_history,
     maintenance,
@@ -71,6 +73,7 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     app.state.events = bus or EventBus()
     app.state.api_status = "running"
     app.state.limiter = security.RateLimiter()
+    app.state.auth_lockout = LoginLockout()
 
     # Usage log storage lives next to `app-state.json`; initialize eagerly so
     # hooks always have a recorder before the first LLM request arrives.
@@ -99,6 +102,10 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
 
         is_api = path.startswith(API_PREFIX)
         is_health = path in ("/health", f"{API_PREFIX}/health")
+        # `/api/v1/auth/*` are the login-gate endpoints: reachable without a
+        # token (and even with the kill switch on) or the browser could never
+        # set up / unlock the gate. Their own guard is the lockout state machine.
+        is_auth_endpoint = path.startswith(f"{API_PREFIX}/auth/")
 
         if is_api or is_health:
             declared = request.headers.get("content-length")
@@ -109,7 +116,7 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
             ):
                 return _error(413, "Request body is too large", origin)
 
-            if not is_health:
+            if not is_health and not is_auth_endpoint:
                 if not config.api_enabled(settings):
                     return _error(
                         503, "API server is disabled in Settings → API Server", origin
@@ -146,6 +153,9 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     app.include_router(source_import.router)
     # Usage log endpoints (/api/v1/usage/*) must beat api.py's wildcard too.
     app.include_router(usage_api.router)
+    # Login-gate endpoints (/api/v1/auth/*) likewise — registered before
+    # `api.router` so the `{rest:path}` catch-all cannot swallow them.
+    app.include_router(auth_routes.router)
     # `api.router` owns the whole `/api/v1/projects/{rest}` namespace: it ends
     # with a wildcard dispatcher that parses the action suffix and delegates to
     # `reviews` / `graph`. Registering those modules' routers here as well would
@@ -154,7 +164,7 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
 
     @app.exception_handler(ApiError)
     async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
-        return _error(exc.status, exc.message, request.headers.get("origin"))
+        return _error(exc.status, exc.message, request.headers.get("origin"), exc.extra)
 
     # Starlette answers router-level mismatches (e.g. GET /api/v1/proxy, which
     # is POST-only) with ``{"detail": ...}``. The Rust server always speaks the
@@ -178,9 +188,14 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     return app
 
 
-def _error(status: int, message: str, origin: str | None) -> JSONResponse:
+def _error(
+    status: int, message: str, origin: str | None, extra: dict | None = None
+) -> JSONResponse:
+    body: dict = {"ok": False, "error": message}
+    if extra:
+        body.update(extra)
     return JSONResponse(
-        {"ok": False, "error": message},
+        body,
         status_code=status,
         headers=security.api_cors_headers(origin),
     )

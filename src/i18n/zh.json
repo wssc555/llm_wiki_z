@@ -1466,5 +1466,29 @@
       "noResponse": "无响应内容",
       "error": "错误信息"
     }
+  },
+  "auth": {
+    "setupTitle": "设置访问密码",
+    "setupSubtitle": "首次使用需要设置访问密码，用于保护本机与局域网访问。",
+    "loginTitle": "输入访问密码",
+    "loginSubtitle": "此服务已启用密码保护，请输入密码继续。",
+    "passwordLabel": "密码",
+    "confirmLabel": "确认密码",
+    "passwordPlaceholder": "至少 {{count}} 个字符",
+    "confirmPlaceholder": "再次输入密码",
+    "setupButton": "设置密码并进入",
+    "loginButton": "解锁",
+    "submitting": "验证中……",
+    "passwordTooShort": "密码至少需要 {{count}} 个字符",
+    "passwordMismatch": "两次输入的密码不一致",
+    "incorrect": "密码错误",
+    "incorrectWithRemaining": "密码错误，还可尝试 {{count}} 次",
+    "locked": "尝试次数过多，请在 {{seconds}} 秒后重试",
+    "setupLoopbackOnly": "只能在运行服务的本机设备上设置密码",
+    "stateChanged": "登录状态已变化，请刷新页面后重试",
+    "networkError": "无法连接到服务器，请检查服务是否正在运行",
+    "genericError": "操作失败，请重试",
+    "forgotHint": "忘记密码？删除数据目录中的 auth.json 后重启服务即可重新设置。",
+    "privacyNote": "密码仅以加盐哈希保存在本机，不会上传。"
   }
 }

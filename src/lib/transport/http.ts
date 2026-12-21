@@ -7,6 +7,7 @@
  */
 
 import { apiBase, apiPath, apiToken, apiUrl, authHeaders, WebUiUnsupportedError } from "./runtime"
+import { notifyAuthRecheck, notifyUnauthorized } from "@/stores/auth-store"
 
 type Args = Record<string, unknown> | undefined
 
@@ -17,6 +18,12 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
     ...init,
     headers: { ...authHeaders(), ...(init.headers ?? {}) },
   })
+  // Session expired / auth.json reset: drop the stale token and let the gate
+  // re-check. Auth endpoints manage their own 401 (wrong password) and must
+  // not trigger a global invalidation loop.
+  if (response.status === 401 && !path.startsWith("/auth/")) {
+    notifyUnauthorized()
+  }
   if (!response.ok) {
     const message = await readErrorMessage(response)
     throw new Error(message)
@@ -520,10 +527,16 @@ function ensureEventSource(): void {
   if (eventSource || typeof EventSource === "undefined") return
   const token = apiToken()
   const url = `${apiBase()}/events${token ? `?token=${encodeURIComponent(token)}` : ""}`
-  eventSource = new EventSource(url)
-  eventSource.onerror = () => {
-    // EventSource reconnects on its own; log once per failure for diagnosis.
-    console.warn("[transport] event stream disconnected; retrying")
+  const source = new EventSource(url)
+  eventSource = source
+  source.onerror = () => {
+    // The error may be a transient network blip or a server restart, not an
+    // auth failure — the browser auto-reconnects on its own and a still-valid
+    // 7-day session must survive that. Only ask the App to re-probe
+    // /auth/status: when the server definitively rejects the token it clears
+    // it, closes this source via resetEventSource() and shows the gate.
+    console.warn("[transport] event stream disconnected; re-checking authentication")
+    notifyAuthRecheck()
   }
   for (const name of attachedNames) attachEventName(name)
 }
@@ -540,6 +553,19 @@ function attachEventName(name: string): void {
   })
 }
 
+/**
+ * Close and drop the current EventSource (if any). Called when the server
+ * definitively rejects the session: the source's URL still carries the old
+ * token, so after a re-login a fresh source must be created (the next
+ * listen() call recreates it via ensureEventSource()).
+ */
+export function resetEventSource(): void {
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
+  }
+}
+
 export async function listen<T>(
   event: string,
   handler: (event: { payload: T }) => void,
@@ -550,9 +576,11 @@ export async function listen<T>(
   listeners.set(event, handlers)
   if (!attachedNames.has(event)) {
     attachedNames.add(event)
-    ensureEventSource()
-    attachEventName(event)
+    // If a source is already open attach now; otherwise `ensureEventSource()`
+    // below creates one with the current token and attaches every known name.
+    if (eventSource) attachEventName(event)
   }
+  ensureEventSource()
   return () => {
     handlers.delete(wrapped)
   }

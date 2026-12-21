@@ -6,11 +6,17 @@
  * token. There is no desktop shell, so no runtime branching is needed.
  */
 
+import { getSessionToken } from "../auth-session"
+
 export interface WebUiBootstrap {
   /** API namespace, e.g. `/api/v1`. */
   apiBase: string
-  /** Per-run token; also accepted as `?token=` for EventSource. */
+  /** Per-run token; also accepted as `?token=` for EventSource. Empty when
+   *  the login gate is active (the page then uses the localStorage session). */
   token: string
+  /** True once a password is configured: credentials come from the signed
+   *  session token in localStorage, never from the bootstrap payload. */
+  authRequired?: boolean
   version: string
   headless?: boolean
 }
@@ -29,7 +35,29 @@ export function apiBase(): string {
 }
 
 export function apiToken(): string | null {
-  return webBootstrap()?.token ?? null
+  const bootstrap = webBootstrap()
+  // Not "localStorage first": after deleting auth.json the server starts
+  // injecting a fresh bootstrap token while a stale session token may still
+  // sit in localStorage — the injected token must win in that state.
+  if (bootstrap && !bootstrap.authRequired && bootstrap.token) {
+    return bootstrap.token
+  }
+  // Login gate active (or LAN page without any bootstrap payload): only the
+  // signed session token is accepted by the server.
+  return getSessionToken()
+}
+
+/**
+ * After a first-run setup succeeds in the same page load, the bootstrap
+ * payload was rendered while no password existed (`authRequired: false` with
+ * a now-invalid web_token). Flip the live object so `apiToken()` switches to
+ * the freshly stored session token until the next reload.
+ */
+export function activateSessionAuth(): void {
+  const bootstrap = webBootstrap()
+  if (!bootstrap) return
+  bootstrap.authRequired = true
+  bootstrap.token = ""
 }
 
 export function authHeaders(): Record<string, string> {

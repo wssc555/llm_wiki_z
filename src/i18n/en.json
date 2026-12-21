@@ -1466,5 +1466,29 @@
       "noResponse": "No response body",
       "error": "Error"
     }
+  },
+  "auth": {
+    "setupTitle": "Set an access password",
+    "setupSubtitle": "Create a password to protect this LLM Wiki — it is required for local and LAN access.",
+    "loginTitle": "Enter access password",
+    "loginSubtitle": "This server is password protected. Enter your password to continue.",
+    "passwordLabel": "Password",
+    "confirmLabel": "Confirm password",
+    "passwordPlaceholder": "At least {{count}} characters",
+    "confirmPlaceholder": "Enter the password again",
+    "setupButton": "Set password & continue",
+    "loginButton": "Unlock",
+    "submitting": "Checking…",
+    "passwordTooShort": "Password must be at least {{count}} characters",
+    "passwordMismatch": "Passwords do not match",
+    "incorrect": "Incorrect password",
+    "incorrectWithRemaining": "Incorrect password — {{count}} attempts remaining",
+    "locked": "Too many failed attempts. Try again in {{seconds}}s.",
+    "setupLoopbackOnly": "The password can only be set on the machine running the server",
+    "stateChanged": "Authentication state changed. Refresh the page and try again.",
+    "networkError": "Cannot reach the server. Check that it is running.",
+    "genericError": "Something went wrong. Please try again.",
+    "forgotHint": "Forgot the password? Delete auth.json from the data directory and restart the server.",
+    "privacyNote": "The password is stored locally as a salted hash and never leaves this machine."
   }
 }

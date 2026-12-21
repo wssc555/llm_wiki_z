@@ -67,8 +67,16 @@ def safe_join(root: Path, relative: str) -> Path | None:
     return candidate
 
 
-def inject_bootstrap(html: bytes, settings: config.Settings) -> bytes:
-    """Insert ``window.__LLM_WIKI_BOOTSTRAP__`` before ``</head>`` once."""
+def inject_bootstrap(
+    html: bytes, settings: config.Settings, *, include_token: bool = True
+) -> bytes:
+    """Insert ``window.__LLM_WIKI_BOOTSTRAP__`` before ``</head>`` once.
+
+    ``include_token=False`` drops the per-run ``web_token`` from the payload —
+    the login gate is active, so the local page must authenticate with its
+    session token (or show the setup/login screen). ``authRequired`` tells the
+    frontend which token source to read.
+    """
     from .. import __version__
 
     if BOOTSTRAP_MARKER.encode() in html:
@@ -77,10 +85,12 @@ def inject_bootstrap(html: bytes, settings: config.Settings) -> bytes:
         text = html.decode("utf-8")
     except UnicodeDecodeError:
         return html
+    auth_required = config.auth_configured(settings)
     payload = json.dumps(
         {
             "apiBase": "/api/v1",
-            "token": settings.web_token,
+            "token": settings.web_token if include_token else "",
+            "authRequired": auth_required,
             "version": __version__,
             "headless": True,
         },
@@ -136,7 +146,11 @@ def build_file_response(
 
     is_html = resolved.name.lower() == "index.html"
     if is_html and loopback_peer:
-        body = inject_bootstrap(body, settings)
+        body = inject_bootstrap(
+            body,
+            settings,
+            include_token=not config.auth_configured(settings),
+        )
 
     headers = {
         "Content-Type": content_type_for(resolved),

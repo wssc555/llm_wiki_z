@@ -10,6 +10,7 @@ export {
   invoke,
   requestJson,
   listen,
+  resetEventSource,
   convertFileSrc,
   openDialog as open,
   saveDialog as save,

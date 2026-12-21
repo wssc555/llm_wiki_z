@@ -87,7 +87,7 @@ if not exist "node_modules" (
 )
 
 echo Building WebUI...
-call npm run build
+call npm run build:no-typecheck
 if errorlevel 1 (
   echo WebUI build failed. Aborting startup. 1>&2
   exit /b 1

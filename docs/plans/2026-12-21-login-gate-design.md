@@ -158,7 +158,7 @@ login(password, ip):
 
 在请求层（`src/lib/transport/http.ts` 的 `request()`）统一拦截：收到 401 且非 auth 端点 → 清 localStorage 会话 token → 触发门禁重新渲染（用一个极简的 zustand store 或 window 事件，避免循环依赖）。
 
-EventSource 不经 `request()`：`/events` 的 `onerror` 需同样触发门禁重查（清 token 回登录页），否则会话过期后 SSE 进入静默重连循环。
+EventSource 不经 `request()`：`/events` 的 `onerror` **只触发门禁重查（bump epoch），不清 token、不主动关闭连接**。SSE 报错可能只是瞬断或服务重启，此时无状态会话 token 仍然有效，浏览器会自动重连；清掉有效 token 会破坏"记住 7 天"。（修订：初版设计写的"清 token 回登录页"会把瞬断误判为登出，实现按本条执行。）是否真正失效以重查 `/auth/status` 的服务端判定为准：判定 `authenticated=false` 时清 token、调用 transport 层 `resetEventSource()` 关闭携带旧 token 的 SSE 源并回登录页；重新登录后组件重挂载，由 `listen()` → `ensureEventSource()` 用新 token 重建 SSE。
 
 ## 7. 错误处理
 
@@ -185,6 +185,7 @@ EventSource 不经 `request()`：`/events` 的 `onerror` 需同样触发门禁�
 - `getSessionToken` / `setSessionToken` / `clearSessionToken` 读写与过期判断。
 - `apiToken()` 在无 bootstrap token 时回退 localStorage；有会话 token 时优先。
 - 401 后 token 被清除。
+- SSE 瞬断只 bump 重查计数，不清有效会话（`notifyAuthRecheck`）。
 
 ## 9. 明确不做（YAGNI）
 

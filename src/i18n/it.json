@@ -1466,5 +1466,29 @@
       "noResponse": "Nessun corpo della risposta",
       "error": "Errore"
     }
+  },
+  "auth": {
+    "setupTitle": "Imposta una password di accesso",
+    "setupSubtitle": "Crea una password per proteggere LLM Wiki: è richiesta per l'accesso locale e dalla rete.",
+    "loginTitle": "Inserisci la password di accesso",
+    "loginSubtitle": "Questo server è protetto da password. Inserisci la password per continuare.",
+    "passwordLabel": "Password",
+    "confirmLabel": "Conferma password",
+    "passwordPlaceholder": "Almeno {{count}} caratteri",
+    "confirmPlaceholder": "Inserisci di nuovo la password",
+    "setupButton": "Imposta password ed entra",
+    "loginButton": "Sblocca",
+    "submitting": "Verifica…",
+    "passwordTooShort": "La password deve avere almeno {{count}} caratteri",
+    "passwordMismatch": "Le password non coincidono",
+    "incorrect": "Password errata",
+    "incorrectWithRemaining": "Password errata — tentativi rimasti: {{count}}",
+    "locked": "Troppi tentativi falliti. Riprova tra {{seconds}} s.",
+    "setupLoopbackOnly": "La password può essere impostata solo sul dispositivo che esegue il server",
+    "stateChanged": "Lo stato di autenticazione è cambiato. Aggiorna la pagina e riprova.",
+    "networkError": "Impossibile raggiungere il server. Verifica che sia in esecuzione.",
+    "genericError": "Qualcosa è andato storto. Riprova.",
+    "forgotHint": "Password dimenticata? Elimina auth.json dalla cartella dati e riavvia il server.",
+    "privacyNote": "La password è salvata localmente come hash con sale e non lascia mai il dispositivo."
   }
 }

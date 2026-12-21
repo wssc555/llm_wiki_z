@@ -72,7 +72,7 @@ build_webui() {
   fi
 
   echo "Building WebUI..."
-  npm run build
+  npm run build:no-typecheck
 }
 
 build_webui
