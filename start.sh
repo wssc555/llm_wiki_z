@@ -8,10 +8,9 @@
 # ./start.sh --bg   Background via nohup: output goes to wiki.log,
 #                   PID is written to wiki.pid. Stop with ./stop.sh.
 #
-# WebUI build policy: skipped automatically when dist/index.html is newer
-# than every source (build once, reuse afterwards). Set
-# LLM_WIKI_FORCE_BUILD=1 to rebuild anyway, LLM_WIKI_SKIP_BUILD=1 to never
-# build, LLM_WIKI_USE_PREBUILT=1 to prefer an already-packaged server binary.
+# WebUI build policy: rebuilt on every start (no typecheck). Set
+# LLM_WIKI_SKIP_BUILD=1 to reuse an existing dist/ build,
+# LLM_WIKI_USE_PREBUILT=1 to prefer an already-packaged server binary.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")"
@@ -35,14 +34,6 @@ if [ "${1:-}" = "--bg" ] && [ "${LLM_WIKI_BG_CHILD:-0}" != "1" ]; then
   exit 0
 fi
 
-needs_build() {
-  [ -f dist/index.html ] || return 0
-  [ "${LLM_WIKI_FORCE_BUILD:-0}" = "1" ] && return 0
-  # Rebuild only when some source is newer than the last build output.
-  [ -z "$(find src index.html package.json vite.config.ts tsconfig.app.json \
-        -newer dist/index.html -print -quit 2>/dev/null)" ]
-}
-
 build_webui() {
   if [ "${LLM_WIKI_SKIP_BUILD:-0}" = "1" ]; then
     if [ ! -f dist/index.html ]; then
@@ -50,11 +41,6 @@ build_webui() {
       exit 1
     fi
     echo "LLM_WIKI_SKIP_BUILD=1, skipping WebUI build."
-    return
-  fi
-
-  if ! needs_build; then
-    echo "dist/ is up to date, skipping WebUI build."
     return
   fi
 
