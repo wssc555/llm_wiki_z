@@ -72,6 +72,46 @@ def test_export_import_round_trip_preserves_hidden_state(tmp_path: Path) -> None
     assert not (imported_path / "wiki/entities/a.md").is_symlink()
 
 
+def test_export_to_disk_uses_timestamp_and_never_overwrites(tmp_path: Path) -> None:
+    source = tmp_path / "proj"
+    _make_project(source)
+    export_dir = tmp_path / "export"
+
+    first = pm.export_project_to_disk(str(source), export_dir, "demo")
+    second = pm.export_project_to_disk(str(source), export_dir, "demo")
+
+    assert export_dir.is_dir()
+    first_path = Path(first["path"])
+    second_path = Path(second["path"])
+    assert first_path.parent == export_dir
+    assert second_path.parent == export_dir
+    assert first_path != second_path  # same-second collision gets a -2 suffix
+    assert first["directory"] == str(export_dir)
+    assert first_path.is_file() and second_path.is_file()
+    assert first["filename"].endswith(".llmwiki.zip")
+    with zipfile.ZipFile(first_path) as archive:
+        names = archive.namelist()
+    assert "wiki/index.md" in names
+    assert "wiki/.llm-wiki/ingest-cache.json" in names  # hidden state preserved
+
+
+def test_export_to_disk_sanitizes_name(tmp_path: Path) -> None:
+    source = tmp_path / "proj"
+    _make_project(source)
+    result = pm.export_project_to_disk(str(source), tmp_path / "export", 'a/b:c*?"<>|')
+    filename = result["filename"]
+    assert Path(result["path"]).is_file()
+    assert filename.startswith("a_b_c")
+    assert not set('/\\:<>"|?*') & set(filename)  # no Windows-illegal characters
+
+
+def test_export_to_disk_missing_project_raises(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        pm.export_project_to_disk(str(tmp_path / "missing"), tmp_path / "export", "demo")
+    # No half-written archive is left behind for a missing project.
+    assert list((tmp_path / "export").glob("*.zip")) == []
+
+
 def test_export_skips_symlinks(tmp_path: Path) -> None:
     source = tmp_path / "proj"
     (source / "wiki").mkdir(parents=True)

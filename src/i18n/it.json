@@ -1029,6 +1029,7 @@
           "rebuilt": "Indice ricostruito con {{pages}} pagine in {{groups}} gruppi.",
           "exported": "Progetto esportato in {{path}}",
           "exportDownloaded": "Download di {{name}} avviato",
+          "openExportFolder": "Apri cartella di esportazione",
           "imported": "{{name}} importato. Cambia progetto per aprirlo."
         },
         "appConfig": {

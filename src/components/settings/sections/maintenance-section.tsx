@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useAppDialog } from "@/stores/app-dialog-store"
 import { invoke } from "@/lib/transport"
-import { downloadProjectArchive, open, uploadProjectArchive } from "@/lib/transport"
+import { exportProjectArchive, open, uploadProjectArchive } from "@/lib/transport"
 import {
   Wrench,
   Loader2,
@@ -14,6 +14,7 @@ import {
   Clock,
   Archive,
   Download,
+  FolderOpen,
   ListRestart,
   Settings2,
   Upload,
@@ -85,6 +86,7 @@ export function MaintenanceSection() {
   const [groups, setGroups] = useState<GroupUiEntry[]>([])
   const [scanCompleted, setScanCompleted] = useState(false)
   const [projectToolStatus, setProjectToolStatus] = useState<string | null>(null)
+  const [exportDirectory, setExportDirectory] = useState<string | null>(null)
   const [projectToolBusy, setProjectToolBusy] = useState(false)
   const [historyStats, setHistoryStats] = useState<FileHistoryStats | null>(null)
   const [historySettings, setHistorySettingsState] = useState<FileHistorySettings | null>(null)
@@ -220,14 +222,20 @@ export function MaintenanceSection() {
   const handleExportProject = useCallback(async () => {
     if (!project) return
     setProjectToolBusy(true)
+    setExportDirectory(null)
     try {
-      const fileName = `${project.name}.llmwiki.zip`
-      // The server streams the zip and the browser's download UI owns the
-      // destination — no OS save dialog exists in the WebUI runtime.
-      await downloadProjectArchive(project.id, fileName)
-      setProjectToolStatus(t("settings.sections.maintenance.projectData.exportDownloaded", { name: fileName }))
+      const result = await exportProjectArchive(project.id)
+      setExportDirectory(result.directory)
+      setProjectToolStatus(t("settings.sections.maintenance.projectData.exported", { path: result.path }))
     } catch (error) { setProjectToolStatus(String(error)) } finally { setProjectToolBusy(false) }
   }, [project, t])
+
+  const handleOpenExportFolder = useCallback(async () => {
+    if (!exportDirectory) return
+    try {
+      await invoke("open_project_folder", { path: exportDirectory })
+    } catch (error) { setProjectToolStatus(String(error)) }
+  }, [exportDirectory])
 
   /** Browser <input type=file> wrapped in a Promise (no OS open dialog for files). */
   const pickArchiveFile = useCallback(
@@ -526,6 +534,11 @@ export function MaintenanceSection() {
           <Button variant="outline" onClick={() => void handleImportProject()} disabled={projectToolBusy}>{t("settings.sections.maintenance.projectData.import")}</Button>
         </div>
         {projectToolStatus && <p className="text-xs text-muted-foreground">{projectToolStatus}</p>}
+        {exportDirectory && (
+          <Button variant="outline" size="sm" onClick={() => void handleOpenExportFolder()}>
+            <FolderOpen className="h-4 w-4" />{t("settings.sections.maintenance.projectData.openExportFolder")}
+          </Button>
+        )}
       </div>
 
       <div className="space-y-3 rounded-lg border border-border/60 bg-muted/20 p-4">

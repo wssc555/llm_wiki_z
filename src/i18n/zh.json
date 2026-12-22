@@ -1029,6 +1029,7 @@
           "rebuilt": "已使用 {{pages}} 个页面、{{groups}} 个分组重建索引。",
           "exported": "项目已导出到 {{path}}",
           "exportDownloaded": "已开始下载 {{name}}",
+          "openExportFolder": "打开导出目录",
           "imported": "已导入 {{name}}，请切换项目后打开。"
         },
         "appConfig": {

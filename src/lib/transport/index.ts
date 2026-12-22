@@ -22,12 +22,12 @@ export {
   enableAutostart,
   disableAutostart,
   isAutostartEnabled,
-  downloadProjectArchive,
+  exportProjectArchive,
   uploadProjectArchive,
   listServerDirectories,
 } from "./http"
 
-export type { UnlistenFn, Theme, StoreLike } from "./http"
+export type { UnlistenFn, Theme, StoreLike, ProjectExportResult } from "./http"
 export type {
   ServerDirectoryEntry,
   ServerDirectoryListing,

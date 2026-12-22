@@ -454,31 +454,25 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
 // ── Project archive (Settings → Maintenance export/import) ────────────────
 
 /**
- * Download the project archive as a browser file. Replaces the desktop
- * "save dialog + server-side write" flow: the server streams the zip and the
- * browser's own download UI handles the destination, so the button always
- * produces visible feedback.
+ * Ask the server to write the project archive into its own `export/`
+ * directory and return the resulting paths. The WebUI cannot be handed a
+ * server-side save dialog, so the server picks a timestamped filename and
+ * the caller can reveal the location with `openProjectFolder(directory)`.
  */
-export async function downloadProjectArchive(
+export interface ProjectExportResult {
+  ok: boolean
+  filename: string
+  path: string
+  directory: string
+}
+
+export async function exportProjectArchive(
   projectId: string,
-  fileName: string,
-): Promise<void> {
-  const response = await request(
+): Promise<ProjectExportResult> {
+  return requestJson<ProjectExportResult>(
     `/projects/${encodeURIComponent(projectId)}/export-archive`,
+    { method: "POST" },
   )
-  const blob = await response.blob()
-  const url = URL.createObjectURL(blob)
-  try {
-    const anchor = document.createElement("a")
-    anchor.href = url
-    anchor.download = fileName
-    document.body.appendChild(anchor)
-    anchor.click()
-    anchor.remove()
-  } finally {
-    // Revoke on the next tick — Chrome truncates downloads revoked too early.
-    setTimeout(() => URL.revokeObjectURL(url), 10_000)
-  }
 }
 
 /**

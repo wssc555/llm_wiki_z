@@ -8,6 +8,8 @@ keeping the same on-disk contract so archives stay interchangeable:
   ``wiki/index.md`` atomically (``.tmp`` + ``os.replace``).
 - ``export_project_archive`` zips the whole project directory, skipping
   symlinks, into a caller-provided binary stream.
+- ``export_project_to_disk`` writes that zip into an ``export/`` directory
+  under a timestamped, collision-free name (never overwrites a prior backup).
 - ``import_project_archive`` extracts an uploaded archive into
   ``<destination>/<name>`` after validating it: entry count, expanded size,
   no symlinks, no unsafe paths, and the ``wiki/index.md`` marker that makes
@@ -16,10 +18,12 @@ keeping the same on-disk contract so archives stay interchangeable:
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024  # expanded content cap (Rust parity)
@@ -141,6 +145,53 @@ def export_project_archive(project_path: str, stream: io.BufferedWriter) -> None
                     continue
                 rel = file_path.relative_to(root).as_posix()
                 archive.write(file_path, arcname=rel)
+
+
+def export_project_to_disk(
+    project_path: str, export_dir: Path, project_name: str
+) -> dict[str, str]:
+    """Write the project zip into ``export_dir`` and return its paths.
+
+    The file is named ``<safe name>.<YYYYmmdd-HHMMSS>.llmwiki.zip``. On a
+    same-second collision an ``-2``/``-3``... suffix is appended; ``"xb"``
+    exclusive creation guarantees an existing backup is never overwritten.
+    A failed write removes the partial file. No platform-specific path
+    separators are used — everything goes through ``pathlib``.
+    """
+    directory = Path(export_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    safe = "".join(
+        ch if ch.isalnum() or ch in "-_ ." else "_" for ch in project_name
+    ).strip() or "project"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stem = f"{safe}.{stamp}"
+
+    for sequence in range(1, 10_000):
+        suffix = "" if sequence == 1 else f"-{sequence}"
+        candidate = directory / f"{stem}{suffix}.llmwiki.zip"
+        try:
+            handle = os.open(
+                candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+            )
+        except FileExistsError:
+            continue
+        try:
+            # The `with` closes the handle before this except runs — on
+            # Windows an open file cannot be unlinked.
+            with os.fdopen(handle, "wb") as stream:
+                export_project_archive(project_path, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except Exception:
+            with contextlib.suppress(OSError):
+                candidate.unlink(missing_ok=True)
+            raise
+        return {
+            "filename": candidate.name,
+            "path": str(candidate),
+            "directory": str(directory),
+        }
+    raise OSError(f"Could not pick a free export filename in {directory}")
 
 
 def _validate_archive(archive: zipfile.ZipFile) -> bool:

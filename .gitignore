@@ -4,6 +4,8 @@ node_modules/
 # Build outputs
 dist/
 dist-ssr/
+# Exported project archives (server-side exports land here)
+export/
 # RC artifacts pulled from CI for local Windows / Intel Mac verification.
 # These are pre-release binaries downloaded via `gh run download`, never
 # meant for the repo.

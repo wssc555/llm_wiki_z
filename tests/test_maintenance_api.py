@@ -3,7 +3,7 @@
 Covers the endpoints added to replace desktop-only invoke commands:
 
 * ``POST /projects/{id}/rebuild-index`` (replaces ``rebuild_wiki_index``)
-* ``GET  /projects/{id}/export-archive`` (browser download instead of save dialog)
+* ``POST /projects/{id}/export-archive`` (writes zip into the app-root export dir)
 * ``POST /projects/import-archive``      (body upload instead of file dialog)
 * ``GET  /skills``                        (replaces ``agent_list_skills``)
 * ``POST /dialog/open-folder``            (replaces ``open_project_folder``)
@@ -24,6 +24,7 @@ from llm_wiki_server import config, projects
 from llm_wiki_server.commands.project_maintenance import export_project_archive
 from llm_wiki_server.events import EventBus
 from llm_wiki_server.http import create_app
+from llm_wiki_server.http import maintenance as maintenance_routes
 
 
 def _client(monkeypatch: pytest.MonkeyPatch, project_path: Path):
@@ -90,26 +91,40 @@ def test_rebuild_index_contract(monkeypatch: pytest.MonkeyPatch) -> None:
 # ── export-archive ───────────────────────────────────────────────────────
 
 
-def test_export_archive_streams_zip(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_export_archive_writes_zip_to_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     project_path = Path(tempfile.mkdtemp(prefix="llmwiki-proj-"))
     _make_project(project_path)
     client, settings = _client(monkeypatch, project_path)
+    export_dir = Path(tempfile.mkdtemp(prefix="llmwiki-export-"))
+    monkeypatch.setattr(maintenance_routes, "EXPORT_DIR", export_dir)
 
-    r = client.get(
+    r = client.post(
         "/api/v1/projects/proj-1/export-archive", headers=_auth(settings)
     )
     assert r.status_code == 200
-    assert r.headers["content-type"].startswith("application/zip")
-    assert "filename*=UTF-8''" in r.headers["content-disposition"]
-    with zipfile.ZipFile(io.BytesIO(r.content)) as archive:
+    body = r.json()
+    assert body["ok"] is True
+    assert body["filename"].startswith("demo.")
+    assert body["filename"].endswith(".llmwiki.zip")
+    written = Path(body["path"])
+    assert written.is_file()
+    assert written.parent == export_dir
+    assert body["directory"] == str(export_dir)
+    with zipfile.ZipFile(written) as archive:
         assert "wiki/index.md" in archive.namelist()
+
+    # GET is no longer allowed (write operation is POST-only).
+    r = client.get(
+        "/api/v1/projects/proj-1/export-archive", headers=_auth(settings)
+    )
+    assert r.status_code in (404, 405)
 
 
 def test_export_archive_requires_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     project_path = Path(tempfile.mkdtemp(prefix="llmwiki-proj-"))
     _make_project(project_path)
     client, _settings = _client(monkeypatch, project_path)
-    assert client.get("/api/v1/projects/proj-1/export-archive").status_code == 401
+    assert client.post("/api/v1/projects/proj-1/export-archive").status_code == 401
 
 
 # ── import-archive ───────────────────────────────────────────────────────

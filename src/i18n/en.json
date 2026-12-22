@@ -1029,6 +1029,7 @@
           "rebuilt": "Rebuilt index with {{pages}} pages in {{groups}} groups.",
           "exported": "Project exported to {{path}}",
           "exportDownloaded": "Downloading {{name}} started",
+          "openExportFolder": "Open export folder",
           "imported": "Imported {{name}}. Switch projects to open it."
         },
         "appConfig": {

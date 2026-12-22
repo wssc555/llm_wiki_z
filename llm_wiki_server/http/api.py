@@ -1752,7 +1752,7 @@ _PROJECT_SUFFIX_METHODS: dict[str, frozenset[str]] = {
     "file-sync/stop": frozenset({"POST"}),
     "file-sync/rescan": frozenset({"POST"}),
     "rebuild-index": frozenset({"POST"}),
-    "export-archive": frozenset({"GET"}),
+    "export-archive": frozenset({"POST"}),
     "file-history/settings": frozenset({"GET", "POST"}),
     "file-history/stats": frozenset({"GET"}),
     "file-history/clear": frozenset({"POST"}),
