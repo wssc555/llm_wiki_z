@@ -112,6 +112,31 @@ def test_export_to_disk_missing_project_raises(tmp_path: Path) -> None:
     assert list((tmp_path / "export").glob("*.zip")) == []
 
 
+def test_export_to_disk_prefixes_windows_reserved_names(tmp_path: Path) -> None:
+    source = tmp_path / "proj"
+    _make_project(source)
+    export_dir = tmp_path / "export"
+    for name in ("CON", "prn", "AUX", "Nul", "com1", "LPT4"):
+        result = pm.export_project_to_disk(str(source), export_dir, name)
+        filename = result["filename"]
+        assert Path(result["path"]).is_file()
+        assert filename.startswith("_"), f"{name!r} not prefixed: {filename!r}"
+        Path(result["path"]).unlink()
+    # Non-reserved names keep their stem untouched.
+    ok = pm.export_project_to_disk(str(source), export_dir, "console")
+    assert ok["filename"].startswith("console.")
+
+
+def test_export_to_disk_truncates_long_names(tmp_path: Path) -> None:
+    source = tmp_path / "proj"
+    _make_project(source)
+    result = pm.export_project_to_disk(str(source), tmp_path / "export", "w" * 300)
+    # Stem capped at 100 chars: <100w>.<15-char timestamp>.llmwiki.zip
+    assert result["filename"].startswith("w" * 100 + ".")
+    assert not result["filename"].startswith("w" * 101)
+    assert Path(result["path"]).is_file()
+
+
 def test_export_skips_symlinks(tmp_path: Path) -> None:
     source = tmp_path / "proj"
     (source / "wiki").mkdir(parents=True)

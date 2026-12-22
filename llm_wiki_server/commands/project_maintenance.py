@@ -147,22 +147,44 @@ def export_project_archive(project_path: str, stream: io.BufferedWriter) -> None
                 archive.write(file_path, arcname=rel)
 
 
+#: Windows reserved device names are invalid as filename stems even with an
+#: extension (``CON.zip``), so a matching stem gets a ``_`` prefix.
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{base}{i}" for base in ("COM", "LPT") for i in range(1, 10)
+}
+
+
+def _safe_export_stem(project_name: str) -> str:
+    """Sanitize a project name into a zip filename stem.
+
+    Keeps alphanumerics (including Unicode) plus ``-_ .``, replaces the rest
+    with ``_``, prefixes Windows reserved device names, and caps the length
+    so the timestamped name stays within path limits.
+    """
+    safe = "".join(
+        ch if ch.isalnum() or ch in "-_ ." else "_" for ch in project_name
+    ).strip() or "project"
+    if safe.upper() in _WINDOWS_RESERVED:
+        safe = f"_{safe}"
+    return safe[:100]
+
+
 def export_project_to_disk(
     project_path: str, export_dir: Path, project_name: str
 ) -> dict[str, str]:
     """Write the project zip into ``export_dir`` and return its paths.
 
-    The file is named ``<safe name>.<YYYYmmdd-HHMMSS>.llmwiki.zip``. On a
-    same-second collision an ``-2``/``-3``... suffix is appended; ``"xb"``
-    exclusive creation guarantees an existing backup is never overwritten.
-    A failed write removes the partial file. No platform-specific path
-    separators are used — everything goes through ``pathlib``.
+    The file is named ``<safe name>.<YYYYmmdd-HHMMSS>.llmwiki.zip`` (see
+    :func:`_safe_export_stem`). On a same-second collision a ``-2``/``-3``...
+    suffix is appended; ``O_EXCL`` exclusive creation guarantees an existing
+    backup is never overwritten. A failed write removes the partial file
+    after its handle is closed (Windows cannot unlink open files). No
+    platform-specific path separators are used — everything goes through
+    ``pathlib``.
     """
     directory = Path(export_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    safe = "".join(
-        ch if ch.isalnum() or ch in "-_ ." else "_" for ch in project_name
-    ).strip() or "project"
+    safe = _safe_export_stem(project_name)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     stem = f"{safe}.{stamp}"
 

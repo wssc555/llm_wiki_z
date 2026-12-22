@@ -71,16 +71,16 @@ def export_project_to_disk(project_path: str, export_dir: Path, project_name: st
 
 逻辑步骤：
 1. `export_dir.mkdir(parents=True, exist_ok=True)`。
-2. 文件名 = `_safe_name(project_name) + "." + datetime.now().strftime("%Y%m%d-%H%M%S") + ".llmwiki.zip"`；沿用 `maintenance.py` 现有 `_zip_filename` 的清洗规则（非字母数字与 `-_ .` 一律替换为 `_`），该规则本身规避 Windows 非法字符。
-3. 候选路径冲突（已存在）时依次尝试 `-2`、`-3`…：用 `open(candidate, "xb")` 独占创建，一次性解决"不覆盖"与"并发不争抢同名"。
-4. 把打开的文件句柄传给 `export_project_archive(project_path, stream)` 直接写盘；`flush()` 后关闭。
-5. 写盘过程中若抛异常，关闭句柄并 `unlink` 半截文件，避免留下损坏 zip。
+2. 文件名 = `_safe_export_stem(project_name) + "." + datetime.now().strftime("%Y%m%d-%H%M%S") + ".llmwiki.zip"`；`_safe_export_stem` 沿用原 `_zip_filename` 的清洗规则（非字母数字与 `-_ .` 一律替换为 `_`），并显式处理 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9` 加 `_` 前缀）、截断至 100 字符。
+3. 候选路径冲突（已存在）时依次尝试 `-2`、`-3`…：用 `os.open(..., O_EXCL)` 独占创建，一次性解决"不覆盖"与"并发不争抢同名"。
+4. 把打开的文件句柄传给 `export_project_archive(project_path, stream)` 直接写盘；`flush()` + `fsync()` 后关闭。
+5. 写盘过程中若抛异常，`with` 关闭句柄后 `unlink` 半截文件（Windows 无法删除打开中的文件，清理必须发生在句柄关闭之后），避免留下损坏 zip。
 6. 返回 `{"filename": name, "path": str(final_path), "directory": str(export_dir)}`。
 
 ### 5.2 应用根目录定位（maintenance.py）
 
 ```python
-APP_ROOT = Path(__file__).resolve().parent.parent   # <root>/llm_wiki_server/http/maintenance.py → <root>
+APP_ROOT = Path(__file__).resolve().parents[2]   # <root>/llm_wiki_server/http/maintenance.py → <root>
 EXPORT_DIR = APP_ROOT / "export"
 ```
 
@@ -107,9 +107,9 @@ EXPORT_DIR = APP_ROOT / "export"
 
 | 关注点 | 处理 |
 |---|---|
-| 应用根目录 | `Path(__file__).resolve().parent.parent`，不依赖 cwd |
+| 应用根目录 | `Path(__file__).resolve().parents[2]`，不依赖 cwd |
 | 路径拼接 | 全程 `pathlib.Path`，返回 `str(path)` |
-| 文件名非法字符 | 复用现有清洗规则（Windows 保留名 CON/PRN 由项目名清洗自然规避） |
+| 文件名非法字符 | 清洗规则替换非字母数字与 `-_ .`；Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）加 `_` 前缀；名称截断至 100 字符 |
 | 时间戳 | 本地时间 `datetime.now()` |
 | 打开目录 | 复用 `/dialog/open-folder`（`os.startfile` / `open` / `xdg-open`） |
 
