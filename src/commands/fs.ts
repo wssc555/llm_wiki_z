@@ -22,6 +22,15 @@ export async function readFile(
   })
 }
 
+/** Batch-read wiki page heads (frontmatter + first heading) in one request. */
+export function readWikiPagesIndex(
+  projectId: string,
+): Promise<Array<{ path: string; head: string }>> {
+  return invoke<Array<{ path: string; head: string }>>("read_wiki_pages_index", {
+    projectId,
+  })
+}
+
 export async function writeFile(path: string, contents: string): Promise<void> {
   assertAbsoluteFsPath("writeFile", path)
   return invoke<void>("write_file", { path, contents })

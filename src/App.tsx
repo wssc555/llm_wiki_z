@@ -592,8 +592,22 @@ function App() {
       // Attach the read-only ingest view before source watchers can enqueue.
       // Opening a project never resumes or pauses the background worker.
       try {
-        const { restoreQueue } = await import("@/lib/ingest-queue")
+        const { restoreQueue, setIngestWorkerLimit } = await import("@/lib/ingest-queue")
         await restoreQueue(proj.id, proj.path)
+        // Align the persisted queue's workerLimit with the global General
+        // setting on every project open / page refresh. Otherwise a limit
+        // changed in another session (or before a project was attached) is
+        // silently overridden by the snapshot's stale workerLimit. Send only
+        // on mismatch to avoid writing a redundant command on every refresh.
+        // Match setIngestWorkerLimit's clamp so a value above its cap does not
+        // re-issue the same setLimit command on every refresh.
+        const desired = Math.max(1, Math.min(8, Math.floor(
+          useWikiStore.getState().generalConfig.ingestConcurrency,
+        ) || 1))
+        const { getViewedProjectId, getQueueSnapshot } = await import("@/lib/ingest-queue-view")
+        if (getViewedProjectId() === proj.id && (getQueueSnapshot().workerLimit ?? 1) !== desired) {
+          setIngestWorkerLimit(desired)
+        }
       } catch (err) {
         console.error("Failed to restore ingest queue:", err)
       }

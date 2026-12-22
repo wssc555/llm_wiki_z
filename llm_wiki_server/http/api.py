@@ -606,6 +606,45 @@ async def project_file_content(request: Request, project_id: str) -> JSONRespons
     return JSONResponse({"ok": True, "projectId": project["id"], "path": rel, "content": content})
 
 
+#: Only frontmatter + first heading are parsed for the sidebar tree; reading
+#: a bounded head keeps the batch payload small even for very large pages.
+_WIKI_INDEX_HEAD_CHARS = 8_192
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id}}/wiki/pages-index")
+async def project_wiki_pages_index(request: Request, project_id: str) -> JSONResponse:
+    """Batch-read wiki page heads for the sidebar metadata tree.
+
+    The sidebar parses frontmatter (type/title/tags/origin/sources) and the
+    first heading of every wiki page. Fetching each page via ``/fs/text``
+    issued one HTTP request per markdown file — thousands on large projects —
+    which tripped the browser's 120 req/s rate limit on every refresh.
+    """
+    project = _resolve_project(request, project_id)
+    wiki_dir = _project_join(Path(project["path"]), "wiki")
+
+    def _collect() -> list[dict[str, str]]:
+        pages: list[dict[str, str]] = []
+        if not wiki_dir.is_dir():
+            return pages
+        for path in sorted(wiki_dir.rglob("*.md")):
+            rel_parts = path.relative_to(wiki_dir).parts
+            if path.name in ("index.md", "log.md"):
+                continue
+            if path.is_symlink() or any(part.startswith(".") for part in rel_parts):
+                continue
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as fh:
+                    head = fh.read(_WIKI_INDEX_HEAD_CHARS)
+            except OSError:
+                continue
+            pages.append({"path": str(path).replace("\\", "/"), "head": head})
+        return pages
+
+    pages = await asyncio.to_thread(_collect)
+    return JSONResponse({"ok": True, "projectId": project["id"], "pages": pages})
+
+
 # ── raw files ────────────────────────────────────────────────────────────
 
 

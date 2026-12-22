@@ -568,9 +568,9 @@
         "closeExitHint": "Exit LLM Wiki immediately when the window closes.",
         "concurrencyTitle": "Concurrency",
         "parsingConcurrency": "Concurrent document parsers",
-        "parsingConcurrencyDescription": "Parse up to this many imported documents at once. PDF parsing remains internally serialized for safety.",
-        "ingestConcurrency": "Concurrent ingest tasks",
-        "ingestConcurrencyDescription": "Prepare this many sources in parallel. Wiki writes remain ordered. Higher values use more LLM capacity and memory.",
+        "parsingConcurrencyDescription": "Parse up to this many imported documents at once before enqueueing (does not increase the number of concurrently running tasks). PDF parsing remains internally serialized for safety.",
+        "ingestConcurrency": "Concurrent ingest tasks (parallel running tasks)",
+        "ingestConcurrencyDescription": "How many ingest tasks run at the same time in the task queue — i.e. how many tasks spin simultaneously. Wiki writes remain ordered. Higher values use more LLM capacity and memory.",
         "concurrencyHint": "Concurrency applies immediately — no Save needed. Ingest concurrency takes effect on the running queue at once; document parsing concurrency applies from the next parse batch and never interrupts running tasks."
       },
       "skills": {

@@ -12,6 +12,8 @@ export interface IngestTask {
   addedAt: number
   error: string | null
   retryCount: number
+  /** Consecutive lease-busy requeues; never consumes `retryCount`. */
+  transientFails?: number
   retryAt?: number
   writtenFiles?: string[]
   completedAt?: number
@@ -52,6 +54,15 @@ export interface IngestQueueDependencies {
 }
 
 export const MAX_RETRIES = 3
+
+/**
+ * Lease-busy failures retry on a short fixed delay without consuming the
+ * real retry budget: the task has not started executing, so requeueing is
+ * cheap. The streak cap only guards against a writer holding the project
+ * lease forever.
+ */
+export const TRANSIENT_RETRY_MS = 2_500
+export const MAX_TRANSIENT_RETRIES = 40
 
 export function backoffDelayMs(attempt: number, random: () => number = Math.random): number {
   return Math.round(3_000 * 2 ** (attempt - 1) * (0.5 + random()))
@@ -212,6 +223,7 @@ export class IngestQueueCore {
     task.status = "pending"
     task.error = null
     task.retryCount = 0
+    delete task.transientFails
     delete task.retryAt
     delete task.completedAt
     delete task.writtenFiles
@@ -391,20 +403,42 @@ export class IngestQueueCore {
         if (!this.tasks.includes(task)) return
         if (this.stopping) {
           if (task.status === "processing") task.status = "pending"
-        } else if (!run.controller.signal.aborted && task.status === "processing") {
+        } else if (task.status === "processing") {
           if (!failure) {
-            task.status = "done"
-            this.processedSinceDrain = true
-            task.error = null
-            task.writtenFiles = [...new Set([...files, ...written])]
-            task.completedAt = this.now()
+            if (run.controller.signal.aborted) {
+              // Aborted without a recorded failure (e.g. a lease-loss abort
+              // racing completion): requeue cheaply instead of sticking in
+              // "processing" until the next restart.
+              task.status = "pending"
+              task.error = null
+            } else {
+              task.status = "done"
+              this.processedSinceDrain = true
+              task.error = null
+              delete task.transientFails
+              task.writtenFiles = [...new Set([...files, ...written])]
+              task.completedAt = this.now()
+            }
           } else {
             task.error = failure instanceof Error ? failure.message : String(failure)
-            if ((failure as { nonRetryable?: boolean })?.nonRetryable || task.retryCount >= MAX_RETRIES) {
+            const transient = (failure as { transient?: boolean }).transient === true
+            if (transient) {
+              const streak = (task.transientFails ?? 0) + 1
+              if (streak > MAX_TRANSIENT_RETRIES) {
+                task.status = "failed"
+              } else {
+                // Lease busy: another writer holds the project lease. Retry
+                // shortly without burning the permanent-failure budget.
+                task.status = "pending"
+                task.transientFails = streak
+                task.retryAt = this.now() + TRANSIENT_RETRY_MS
+              }
+            } else if ((failure as { nonRetryable?: boolean })?.nonRetryable || task.retryCount >= MAX_RETRIES) {
               task.status = "failed"
             } else {
               task.status = "pending"
               task.retryCount += 1
+              delete task.transientFails
               task.retryAt = this.now() + backoffDelayMs(task.retryCount, this.dependencies.random)
             }
           }

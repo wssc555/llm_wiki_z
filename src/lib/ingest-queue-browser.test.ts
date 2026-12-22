@@ -27,6 +27,7 @@ let tasks: IngestTask[]
 let revision: number
 let appliedCommandIds: string[]
 let workerOnline: boolean
+let cachedTraces: Record<string, unknown>[]
 let requests: Array<{ url: string; init?: RequestInit }>
 
 beforeEach(() => {
@@ -34,12 +35,14 @@ beforeEach(() => {
   revision = 1
   appliedCommandIds = []
   workerOnline = true
+  cachedTraces = []
   requests = []
   events.clear()
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     requests.push({ url, init })
     if (url.endsWith("/commands")) return new Response(JSON.stringify({ ok: true, commandId: "command-1" }))
     if (url.endsWith("/status")) return new Response(JSON.stringify({ ok: true, status: { workerOnline } }))
+    if (url.endsWith("/traces")) return new Response(JSON.stringify({ ok: true, traces: cachedTraces }))
     return new Response(JSON.stringify({ ok: true, queue: { revision, tasks, appliedCommandIds } }))
   }))
 })
@@ -112,6 +115,23 @@ describe("browser ingest command/view", () => {
     await refreshQueueView()
     expect(getQueue()).toEqual([])
     expect(useTaskTraceStore.getState().traces["task-1"]).toBeUndefined()
+  })
+
+  it("rehydrates cached traces on attach so a refreshed processing task has steps", async () => {
+    const trace = createTrace("task-1")
+    cachedTraces = [{ projectId: "project-a", taskId: "task-1", trace }]
+    await restoreQueue("project-a", "/project-a")
+    expect(useTaskTraceStore.getState().traces["task-1"]).toEqual(trace)
+    expect(requests.some(({ url }) => url.endsWith("/traces"))).toBe(true)
+  })
+
+  it("does not regress a live trace with a stale replay snapshot", async () => {
+    const fresh = createTrace("task-1")
+    const stale = createTrace("task-1")
+    cachedTraces = [{ projectId: "project-a", taskId: "task-1", trace: stale }]
+    await restoreQueue("project-a", "/project-a")
+    events.get("ingest://trace")!({ payload: { projectId: "project-a", taskId: "task-1", trace: fresh } })
+    expect(useTaskTraceStore.getState().traces["task-1"]).toEqual(fresh)
   })
 
   it("replays full trace snapshots only for the viewed project", async () => {

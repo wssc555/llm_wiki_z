@@ -133,16 +133,22 @@ def create_app(
             ):
                 return _error(413, "Request body is too large", origin)
 
+            worker_request = False
             if not is_health and not is_auth_endpoint and not is_worker_endpoint:
+                worker_request = ingest_routes.worker_token_valid(request)
                 if not config.api_enabled(settings):
                     return _error(
                         503, "API server is disabled in Settings → API Server", origin
                     )
-                if not (security.is_authorized(settings, request) or ingest_routes.worker_token_valid(request)):
+                if not (security.is_authorized(settings, request) or worker_request):
                     return _error(401, "Unauthorized", origin)
-                limiter: security.RateLimiter = request.app.state.limiter
-                if limiter.should_limit(path) and not limiter.allow():
-                    return _error(429, "Too many requests", origin)
+                # The worker's fs/stat scans and pipeline write bursts are
+                # machine-to-machine traffic; sharing the browser's 120 req/s
+                # window throttled ingest runs and scheduled-import scans.
+                if not worker_request:
+                    limiter: security.RateLimiter = request.app.state.limiter
+                    if limiter.should_limit(path) and not limiter.allow():
+                        return _error(429, "Too many requests", origin)
 
         # Rust answers unsupported methods with the JSON envelope, never
         # Starlette's ``{"detail": ...}``: API paths accept the five verbs above,

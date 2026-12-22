@@ -16,14 +16,15 @@ export interface ScheduledImportStatus {
 }
 
 export interface ScheduledImportDependencies {
-  copyFile(source: string, destination: string): Promise<unknown>
+  /** Mutating fs calls receive the owning project so the runtime can hold its lease. */
+  copyFile(project: ScheduledImportProject, source: string, destination: string): Promise<unknown>
   fileExists(path: string): Promise<boolean>
   getFileMd5(path: string): Promise<string>
   getFileModifiedTime(path: string): Promise<number>
   getFileSize(path: string): Promise<number>
   listDirectory(path: string): Promise<FileNode[]>
   readFile(path: string): Promise<string>
-  writeFileAtomic(path: string, content: string): Promise<unknown>
+  writeFileAtomic(project: ScheduledImportProject, path: string, content: string): Promise<unknown>
   loadConfig(project: ScheduledImportProject): Promise<ScheduledImportScanConfig | null>
   /** Atomically patch lastScan only if the scanned configuration is still current. */
   saveLastScan(project: ScheduledImportProject, lastScan: number, scannedConfig: Readonly<ScheduledImportScanConfig>): Promise<unknown>
@@ -398,7 +399,7 @@ async function loadImportDb(
 }
 
 async function saveImportDb(
-  projectPath: string,
+  project: ScheduledImportProject,
   importPath: string,
   db: ImportDb,
 ): Promise<void> {
@@ -408,7 +409,7 @@ async function saveImportDb(
       [dbDirectoryKey(importPath)]: cloneDb(db),
     },
   }
-  await writeFileAtomic(dbFilePath(projectPath), JSON.stringify(store, null, 2))
+  await writeFileAtomic(project, dbFilePath(project.path), JSON.stringify(store, null, 2))
 }
 
 async function scanAndImport(
@@ -485,7 +486,7 @@ async function scanAndImport(
 
         const destPath = scheduledImportDestinationForFile(projectPath, importRoot, file)
         if (normalizePath(destPath) !== sourcePath) {
-          await copyFile(sourcePath, destPath)
+          await copyFile(project, sourcePath, destPath)
         }
         changedFiles.push({ key, md5, destPath })
       } catch (err) {
@@ -531,7 +532,7 @@ async function scanAndImport(
 
     nextDb.statCache = nextStatCache
 
-    await saveImportDb(projectPath, importRoot, nextDb)
+    await saveImportDb(project, importRoot, nextDb)
 
     await deps.saveLastScan(project, nextDb.lastScan!, config)
 

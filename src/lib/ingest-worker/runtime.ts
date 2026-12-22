@@ -1,6 +1,7 @@
 import { join } from "node:path"
 import type { WikiProject, FileNode } from "@/types/wiki"
 import type { ScheduledImportConfig, SourceWatchConfig } from "@/stores/wiki-store"
+import type { WikiState } from "@/stores/wiki-store"
 import { IngestQueueCore } from "@/lib/ingest-queue-core"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
@@ -10,7 +11,7 @@ import { requestJson, postJson, WorkerSessionExpired, workerIdentity } from "./c
 import { projectRuntimeState, type PersistedState } from "./config"
 import { executeIngest, cleanupIngestSource, sweepIngestReviews } from "./pipeline"
 import { cleanupSource } from "./source-cleanup"
-import { acquireProjectLease } from "./lease"
+import { acquireProjectLease, isLeaseBusy } from "./lease"
 import { pipelineContext } from "./context"
 import { withProjectLock } from "@/lib/project-mutex"
 import { createScheduledImportScheduler } from "./scheduled-import"
@@ -232,6 +233,43 @@ export class IngestWorkerRuntime {
     await context.core.kick()
   }
 
+  /**
+   * Run one scheduled-import mutating fs call under the project lease so the
+   * request carries X-LLM-Wiki-Lease. Sharing the lease with running ingest
+   * tasks (same holder/instance/generation) means scans and tasks never
+   * conflict with each other, and the server middleware no longer mints an
+   * ``http:*`` lease that would collide with the worker's own.
+   */
+  private async withSchedulerLease<T>(
+    project: { id: string; path: string },
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    let lastError: unknown
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 750 * attempt))
+      try {
+        const lease = await acquireProjectLease(project.id)
+        try {
+          return await pipelineContext.run({
+            state: this.schedulerRuntimeState(project), leaseToken: lease.token,
+            signal: lease.signal, emit: this.emit, activities: [], reviews: [],
+          }, operation)
+        } finally { await lease.release() }
+      } catch (error) {
+        lastError = error
+        if (!isLeaseBusy(error)) throw error
+      }
+    }
+    throw lastError
+  }
+
+  private schedulerRuntimeState(project: { id: string; path: string }): WikiState {
+    // projectRuntimeState only reads project.id; prefer the full registered
+    // project so the runtime state keeps its normal shape.
+    const registered = this.projects.get(project.id)?.project
+    return projectRuntimeState(this.state, registered ?? project as WikiProject)
+  }
+
   private createScheduler(): ReturnType<typeof createScheduledImportScheduler> {
     const fsQuery = (path: string, extras: Record<string, string> = {}) => {
       const query = new URLSearchParams({ path, ...extras })
@@ -239,7 +277,9 @@ export class IngestWorkerRuntime {
     }
     const stat = (path: string) => this.dependencies.requestJson<{ size: number; modified: number; md5: string }>(`/fs/stat?${fsQuery(path, { md5: "true" })}`)
     return createScheduledImportScheduler({
-      copyFile: (source, destination) => this.dependencies.postJson("/fs/copy", { source, destination }),
+      copyFile: (project, source, destination) => this.withSchedulerLease(
+        project, () => this.dependencies.postJson("/fs/copy", { source, destination }),
+      ),
       fileExists: async (path) => {
         try { await stat(path); return true }
         catch (error) { if (error instanceof Error && /^HTTP 404:/.test(error.message)) return false; throw error }
@@ -252,11 +292,11 @@ export class IngestWorkerRuntime {
         const { request } = await import("./client")
         return (await request(`/fs/text?${fsQuery(path)}`)).text()
       },
-      writeFileAtomic: async (path, content) => {
+      writeFileAtomic: async (project, path, content) => {
         const { request } = await import("./client")
-        await request(`/fs/text?${fsQuery(path, { atomic: "true" })}`, {
+        await this.withSchedulerLease(project, () => request(`/fs/text?${fsQuery(path, { atomic: "true" })}`, {
           method: "POST", body: content, headers: { "Content-Type": "text/plain; charset=utf-8" },
-        })
+        }))
       },
       loadConfig: async (project) => (await this.dependencies.requestJson<{ config: ScheduledImportConfig }>(
         `/projects/${encodeURIComponent(project.id)}/scheduled-import/config`,

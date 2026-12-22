@@ -116,8 +116,12 @@ export async function executeIngest(
         lease.check()
         return files
       } catch (failure) {
-        error = failure instanceof Error ? failure.message : String(failure)
-        throw failure
+        // A lease-loss abort surfaces as an opaque AbortError from in-flight
+        // requests; the stored lease failure is the actual root cause and may
+        // be transient (another writer held the lease).
+        const rootCause = lease.failure ?? failure
+        error = rootCause instanceof Error ? rootCause.message : String(rootCause)
+        throw rootCause
       } finally { finishWorkerTrace(execution.task.id, error) }
     })
   } finally {

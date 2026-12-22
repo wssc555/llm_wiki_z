@@ -228,6 +228,27 @@ def test_project_event_rejects_mismatched_project_and_bad_timestamp(backend):
     }).status_code == 400
 
 
+def test_trace_snapshots_cached_for_session_rehydration(backend):
+    client, _, _, worker = backend
+    url = "/api/v1/projects/p/ingest/worker-events"
+    trace = {"taskId": "t1", "steps": [], "startedAt": 1}
+    resp = client.post(url, headers=worker, json={
+        "name": "ingest://trace",
+        "payload": {"projectId": "p", "taskId": "t1", "trace": trace},
+    })
+    assert resp.status_code == 200
+    auth = {"x-llm-wiki-token": "ordinary-api-token"}
+    snapshots = client.get("/api/v1/projects/p/ingest/traces", headers=auth)
+    assert snapshots.status_code == 200
+    cached = snapshots.json()["traces"]
+    assert len(cached) == 1
+    assert cached[0]["projectId"] == "p"
+    assert cached[0]["taskId"] == "t1"
+    assert cached[0]["trace"] == trace
+    # Unknown projects are rejected (only registered projects resolve).
+    assert client.get("/api/v1/projects/other/ingest/traces", headers=auth).status_code == 404
+
+
 def test_lease_fences_http_and_direct_agent_writes(backend):
     client, root, _, worker = backend
     auth = {"x-llm-wiki-token": "ordinary-api-token"}
@@ -251,6 +272,42 @@ def test_lease_fences_http_and_direct_agent_writes(backend):
                          params={"path": str(target)}, content="stale")
     assert expired.status_code == 409
     assert target.read_text(encoding="utf-8") == "worker write"
+
+
+def test_file_sync_start_does_not_take_or_fence_the_project_lease(backend, monkeypatch):
+    """The WebUI refresh path must not hold the lease across the whole rescan:
+    a synchronous /file-sync/start used to fence every ingest-task start
+    behind it, failing queued tasks with "locked by another writer"."""
+    client, root, _, worker = backend
+    from llm_wiki_server.commands import file_sync
+
+    acquired = client.post("/api/v1/projects/p/ingest/lease", headers=worker,
+                           json={"holder": "worker"})
+    token = acquired.json()["token"]
+    monkeypatch.setattr(
+        file_sync, "start_project_file_watcher",
+        lambda *args, **kwargs: {"queue": {"tasks": []}, "changedTasks": []},
+    )
+    auth = {**worker, "x-llm-wiki-lease": token}
+    started = client.post("/api/v1/projects/p/file-sync/start", headers=auth, json={})
+    assert started.status_code == 200, started.text
+    status = ingest_leases.status(root)
+    assert status["held"] and status["holder"] == "worker"
+
+
+def test_worker_requests_are_exempt_from_the_rate_limiter(backend):
+    client, _, _, worker = backend
+    for _ in range(150):
+        response = client.get("/api/v1/projects", headers=worker)
+        assert response.status_code == 200, response.text
+
+
+def test_browser_requests_still_hit_the_rate_limiter(backend):
+    client, _, _, _ = backend
+    auth = {"x-llm-wiki-token": "ordinary-api-token"}
+    codes = [client.get("/api/v1/projects", headers=auth).status_code for _ in range(121)]
+    assert codes[:120] == [200] * 120
+    assert codes[120] == 429
 
 
 def test_generation_cannot_renew_old_lease(tmp_path):

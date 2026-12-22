@@ -21,7 +21,7 @@ function setup() {
       { name: "paper.pdf", path: "/inbox/paper.pdf", is_dir: false } as FileNode,
     ]),
     readFile: vi.fn(async (path) => files.get(path)!),
-    writeFileAtomic: vi.fn(async (path, content) => { files.set(path, content) }),
+    writeFileAtomic: vi.fn(async (_project, path, content) => { files.set(path, content) }),
     loadConfig: vi.fn(async () => config),
     saveLastScan: vi.fn(async () => undefined),
     loadSourceWatchConfig: vi.fn(async () => normalizeSourceWatchConfig({})),
@@ -130,7 +130,9 @@ describe("headless scheduled import", () => {
   it("copies, queues and atomically records a source without a browser", async () => {
     const { deps, files, scheduler } = setup()
     await scheduler.sweep([project])
-    expect(deps.copyFile).toHaveBeenCalledWith("/inbox/paper.pdf", "/projects/one/raw/sources/scheduled-import/paper.pdf")
+    expect(deps.copyFile).toHaveBeenCalledWith(
+      project, "/inbox/paper.pdf", "/projects/one/raw/sources/scheduled-import/paper.pdf",
+    )
     expect(deps.enqueue).toHaveBeenCalledWith(project, ["/projects/one/raw/sources/scheduled-import/paper.pdf"], {
       "/projects/one/raw/sources/scheduled-import/paper.pdf": "content-hash",
     })

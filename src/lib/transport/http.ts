@@ -207,6 +207,16 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
           path: String(params.path),
         })
       ).project
+    // One request for every wiki page head (frontmatter + first heading)
+    // instead of one /fs/text call per file, which tripped the 120 req/s
+    // rate limit on large projects during WebUI refresh.
+    case "read_wiki_pages_index": {
+      const body = await requestJson<{
+        ok: boolean
+        pages: Array<{ path: string; head: string }>
+      }>(`/projects/${projectSegment(args)}/wiki/pages-index`)
+      return body.pages as T
+    }
 
     // ── Maintenance ───────────────────────────────────────────────────────
     // Desktop parity for Settings → Maintenance. Export/import use the

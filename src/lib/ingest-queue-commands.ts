@@ -33,7 +33,10 @@ export async function sendIngestCommand(
   }
 }
 
-export async function fetchIngestResource<T>(projectId: string, resource: "queue" | "status"): Promise<T> {
+export async function fetchIngestResource<T>(
+  projectId: string,
+  resource: "queue" | "status" | "traces",
+): Promise<T> {
   const response = await fetch(apiUrl(`/projects/${encodeURIComponent(projectId)}/ingest/${resource}`), {
     headers: authHeaders(),
     cache: "no-store",

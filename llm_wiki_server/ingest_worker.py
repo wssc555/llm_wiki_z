@@ -30,6 +30,7 @@ HEARTBEAT_TTL_S = 15.0
 RESTART_BASE_S = 1.0
 RESTART_MAX_S = 60.0
 GRACEFUL_STOP_WAIT_S = 5.0
+TRACE_CACHE_MAX_TASKS = 200
 
 ALLOWED_WORKER_EVENTS = frozenset(
     {
@@ -69,6 +70,10 @@ class IngestWorkerManager:
         self._last_heartbeat_at = 0.0
         self._last_event_ts = 0.0
         self._last_status: dict[str, Any] = {}
+        # Latest full trace snapshot per (projectId, taskId), so a browser
+        # refresh can rehydrate step records for tasks already processing.
+        # Traces are session-scoped (never persisted to disk); bounded in memory.
+        self._trace_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self._started = False
         self._worker_lock_cm: Any = None
         self._worker_lock_path: Path | None = None
@@ -184,6 +189,8 @@ class IngestWorkerManager:
             self._last_heartbeat_at = 0.0
             self._last_event_ts = 0.0
             self._last_status = {}
+            # A fresh worker generation emits new full snapshots; drop stale traces.
+            self._trace_cache = {}
             self._worker_unavailable = False
             self._unavailable_reason = None
 
@@ -302,8 +309,29 @@ class IngestWorkerManager:
             body.setdefault("ts", payload["ts"])
         body.setdefault("workerOnline", True)
         body.setdefault("serverInstanceId", self.server_instance_id)
+        if name == "ingest://trace" and isinstance(body.get("trace"), dict):
+            project_id = body.get("projectId")
+            task_id = body.get("taskId")
+            if isinstance(project_id, str) and isinstance(task_id, str):
+                with self._lock:
+                    bucket = self._trace_cache.setdefault(project_id, {})
+                    bucket[task_id] = body
+                    # Bound memory across long sessions; keep the newest entries.
+                    if len(bucket) > TRACE_CACHE_MAX_TASKS:
+                        for stale in list(bucket)[: len(bucket) - TRACE_CACHE_MAX_TASKS]:
+                            bucket.pop(stale, None)
         self.bus.emit(name, body)
         return {"ok": True, "generation": self.generation}
+
+    def trace_snapshots(self, project_id: str) -> list[dict[str, Any]]:
+        """Latest full trace snapshot per task for session rehydration.
+
+        Lets a fresh browser view restore step records for tasks that are
+        already processing (or just finished) without waiting for the worker's
+        next step mark, which may be minutes away while waiting on an LLM.
+        """
+        with self._lock:
+            return list(self._trace_cache.get(project_id, {}).values())
 
     def status(self) -> dict[str, Any]:
         with self._lock:

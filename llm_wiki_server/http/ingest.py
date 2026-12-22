@@ -106,7 +106,11 @@ def _mutation_project(request: Request) -> Path | None:
     path = request.url.path
     if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
         return None
-    if any(segment in path for segment in ("/ingest/", "/scheduled-import/")):
+    # `/file-sync/` control endpoints run a synchronous whole-project rescan
+    # inside the response; holding the project lease for their duration would
+    # fence every ingest-task start behind the WebUI refresh path. Their file
+    # writes go through the same unfenced engine thread as background watching.
+    if any(segment in path for segment in ("/ingest/", "/scheduled-import/", "/file-sync/")):
         return None
     registry = projects.load_projects(_settings(request))
     if path.startswith(f"{API_PREFIX}/fs"):
@@ -396,6 +400,13 @@ async def ingest_queue_snapshot(request: Request, project_id: str) -> JSONRespon
             raise ApiError(409, "Queue snapshot is corrupt; project processing is halted")
         return _ok({"queue": {"revision": 0, "tasks": []}, "missing": True})
     return _ok({"queue": data})
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id:path}}/ingest/traces")
+async def ingest_trace_snapshots(request: Request, project_id: str) -> JSONResponse:
+    """Latest full trace snapshots for session rehydration after a page refresh."""
+    project = _resolve_project(request, project_id)
+    return _ok({"traces": _manager(request).trace_snapshots(project["id"])})
 
 
 @router.post(f"{API_PREFIX}/projects/{{project_id:path}}/ingest/commands")

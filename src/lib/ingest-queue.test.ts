@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
-  IngestQueueCore, type IngestQueueDependencies,
-  type IngestTask, type QueueSnapshot,
+  IngestQueueCore, MAX_TRANSIENT_RETRIES, TRANSIENT_RETRY_MS,
+  type IngestQueueDependencies, type IngestTask, type QueueSnapshot,
 } from "./ingest-queue-core"
 import type { InboxCommandRecord, IngestCommand } from "./ingest-worker/protocol"
 
@@ -210,6 +210,60 @@ describe("ingest queue migrated retry contracts", () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(h.execute.mock.calls.map(([execution]) => execution.task.sourcePath)).toEqual(["flaky.md", "flaky.md", "next.md"])
     expect(h.core.snapshot().tasks.every(({ status }) => status === "done")).toBe(true)
+  })
+
+  it("requeues lease-busy failures on a short delay without consuming the retry budget", async () => {
+    const h = harness()
+    h.execute.mockRejectedValueOnce(
+      Object.assign(new Error("project is locked by another writer"), { transient: true }),
+    )
+    await enqueue(h.core, "locked.md")
+    await start(h.core)
+    expect(h.core.snapshot().tasks[0]).toMatchObject({
+      status: "pending", retryCount: 0, transientFails: 1,
+      error: "project is locked by another writer",
+    })
+    await vi.advanceTimersByTimeAsync(TRANSIENT_RETRY_MS - 1)
+    expect(h.execute).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.execute).toHaveBeenCalledTimes(2)
+    expect(h.core.snapshot().tasks[0].status).toBe("done")
+  })
+
+  it("marks a task failed only after the transient lease-busy streak caps out", async () => {
+    const h = harness({
+      execute: async () => {
+        throw Object.assign(new Error("project is locked by another writer"), { transient: true })
+      },
+    })
+    await enqueue(h.core, "locked.md")
+    await start(h.core)
+    expect(h.execute).toHaveBeenCalledTimes(1)
+    for (let attempt = 0; attempt < MAX_TRANSIENT_RETRIES; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(TRANSIENT_RETRY_MS)
+    }
+    expect(h.execute).toHaveBeenCalledTimes(MAX_TRANSIENT_RETRIES + 1)
+    expect(h.core.snapshot().tasks[0]).toMatchObject({ status: "failed", retryCount: 0 })
+  })
+
+  it("resets the transient streak after a real failure consumes the retry budget", async () => {
+    const h = harness({
+      execute: async ({ task }) => {
+        if (task.retryCount === 0 && (task.transientFails ?? 0) === 0) {
+          throw Object.assign(new Error("project is locked by another writer"), { transient: true })
+        }
+        throw new Error("hard failure")
+      },
+    })
+    await enqueue(h.core, "mixed.md")
+    await start(h.core)
+    expect(h.core.snapshot().tasks[0]).toMatchObject({ status: "pending", transientFails: 1, retryCount: 0 })
+    await vi.advanceTimersByTimeAsync(TRANSIENT_RETRY_MS)
+    const mixed = h.core.snapshot().tasks[0]
+    expect(mixed).toMatchObject({ status: "pending", retryCount: 1 })
+    expect(mixed.transientFails).toBeUndefined()
+    for (const delay of [3_000, 6_000, 12_000]) await vi.advanceTimersByTimeAsync(delay)
+    expect(h.core.snapshot().tasks[0]).toMatchObject({ status: "failed", retryCount: 3 })
   })
 
   it("backs off a quota error without aborting or pausing a running sibling", async () => {

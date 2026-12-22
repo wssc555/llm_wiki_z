@@ -5,7 +5,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
-import { readFile, listDirectory } from "@/commands/fs"
+import { readWikiPagesIndex, listDirectory } from "@/commands/fs"
 import type { FileNode } from "@/types/wiki"
 import { normalizePath } from "@/lib/path-utils"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
@@ -62,30 +62,22 @@ export function KnowledgeTree() {
 
   const loadPages = useCallback(async () => {
     if (!project) return
-    const pp = normalizePath(project.path)
     try {
-      const wikiTree = await listDirectory(`${pp}/wiki`)
-      const mdFiles = flattenMdFiles(wikiTree)
-
-      const pageInfos: WikiPageInfo[] = []
-      for (const file of mdFiles) {
-        // Skip index.md and log.md
-        if (file.name === "index.md" || file.name === "log.md") continue
+      const entries = await readWikiPagesIndex(project.id)
+      const pageInfos: WikiPageInfo[] = entries.map(({ path, head }) => {
+        const fileName = path.split("/").pop() ?? path
         try {
-          const content = await readFile(file.path)
-          const info = parsePageInfo(file.path, file.name, content)
-          pageInfos.push(info)
+          return parsePageInfo(path, fileName, head)
         } catch {
-          pageInfos.push({
-            path: file.path,
-            title: file.name.replace(".md", "").replace(/-/g, " "),
+          return {
+            path,
+            title: fileName.replace(".md", "").replace(/-/g, " "),
             type: "other",
             tags: [],
             sources: [],
-          })
+          }
         }
-      }
-
+      })
       setPages(pageInfos)
     } catch {
       setPages([])
@@ -461,16 +453,4 @@ function DeleteButton({
       <Trash2 className="h-3 w-3" />
     </Button>
   )
-}
-
-function flattenMdFiles(nodes: FileNode[]): FileNode[] {
-  const files: FileNode[] = []
-  for (const node of nodes) {
-    if (node.is_dir && node.children) {
-      files.push(...flattenMdFiles(node.children))
-    } else if (!node.is_dir && node.name.endsWith(".md")) {
-      files.push(node)
-    }
-  }
-  return files
 }

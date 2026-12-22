@@ -89,6 +89,29 @@ export async function refreshQueueView(): Promise<void> {
   finally { if (refreshInFlight === operation) refreshInFlight = undefined }
 }
 
+/**
+ * Rehydrate full trace snapshots cached by the server for the current project.
+ * On a page refresh the in-memory trace store starts empty while the persisted
+ * queue still shows `processing` tasks; without this replay the detail panel
+ * would claim "task has not started" for a task that is actively running.
+ */
+async function replayTraces(id: string): Promise<void> {
+  try {
+    const result = await fetchIngestResource<{ traces: Record<string, unknown>[] }>(id, "traces")
+    const live = useTaskTraceStore.getState().traces
+    for (const payload of result.traces ?? []) {
+      // Live SSE events may have already delivered a newer snapshot; never
+      // regress a trace that has arrived since the view was attached.
+      const taskId = payload.taskId
+      if (payload.projectId === id && typeof taskId === "string" && !live[taskId]) {
+        replayIngestTraceEvent(payload)
+      }
+    }
+  } catch (error) {
+    console.warn("[Ingest view] trace replay failed", error)
+  }
+}
+
 /** Detaching a browser view has no effect on background execution. */
 export function clearQueueView(): void {
   epoch++
@@ -131,7 +154,10 @@ export async function attachQueueView(id: string): Promise<void> {
   } finally {
     if (started === epoch) timer = setInterval(refresh, 5_000)
   }
-  if (started === epoch) await refreshQueueView()
+  if (started === epoch) {
+    await refreshQueueView()
+    if (started === epoch) await replayTraces(id)
+  }
 }
 
 /** Wait for worker application, rather than an optimistic local edit. */

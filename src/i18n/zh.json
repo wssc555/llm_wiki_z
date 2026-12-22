@@ -568,9 +568,9 @@
         "closeExitHint": "关闭窗口时立即退出 LLM Wiki。",
         "concurrencyTitle": "并发",
         "parsingConcurrency": "文档解析并发数",
-        "parsingConcurrencyDescription": "最多同时解析这些数量的导入文档。为保证安全，PDF 解析器内部仍会串行执行。",
-        "ingestConcurrency": "资料提取并发数",
-        "ingestConcurrencyDescription": "同时准备这些数量的原始资料，Wiki 写入仍会保持顺序。更高的数值会占用更多模型容量和内存。",
+        "parsingConcurrencyDescription": "入队前同时解析这些数量的导入文档（仅影响文档解析阶段，不增加同时运行的任务数）。为保证安全，PDF 解析器内部仍会串行执行。",
+        "ingestConcurrency": "资料提取并发数（同时运行的任务数）",
+        "ingestConcurrencyDescription": "任务队列中同时运行的提取任务数，即任务列表里同时转圈的任务数。Wiki 写入仍会保持顺序；更高的数值会占用更多模型容量和内存。",
         "concurrencyHint": "并发设置立即生效，无需点击保存。资料提取并发即时作用于队列；文档解析并发从下一个解析批次起生效，运行中的任务不会被打断。"
       },
       "skills": {
