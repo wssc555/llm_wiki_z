@@ -218,6 +218,45 @@ def test_clip_server_roundtrip() -> None:
         clip.stop_clip_server()
 
 
+def test_health_reports_bridge_status(monkeypatch) -> None:
+    """WebUI reads clip health from /health, not from a cross-port probe."""
+    client, settings = _client()
+    monkeypatch.setattr(clip, "clip_server_status", lambda: "running")
+    body = client.get("/health").json()
+    assert body["clip"]["status"] == "running"
+    assert body["clip"]["port"] == clip.PORT
+    assert client.get("/api/v1/health").json()["clip"]["status"] == "running"
+
+
+def test_clips_pending_proxy(monkeypatch) -> None:
+    """WebUI drains the clip queue via the same-origin main service, not 19827."""
+    client, settings = _client()
+    auth = {"x-llm-wiki-token": settings.web_token}
+    sample = [{"projectPath": "/p", "filePath": "/p/a.md"}]
+    monkeypatch.setattr(clip, "_pending_clips", list(sample))
+
+    # Requires the same auth as every other /api/v1 route.
+    assert client.get("/api/v1/clips/pending").status_code == 401
+    r = client.get("/api/v1/clips/pending", headers=auth)
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "clips": sample}
+    # pending_clips() drains the queue.
+    assert client.get("/api/v1/clips/pending", headers=auth).json()["clips"] == []
+
+
+def test_clips_project_proxies(monkeypatch) -> None:
+    """POST /clips/project and /clips/projects proxy into the shared registry."""
+    client, settings = _client()
+    auth = {"x-llm-wiki-token": settings.web_token}
+    monkeypatch.setattr(clip, "_current_project", "")
+    monkeypatch.setattr(clip, "_all_projects", [])
+
+    assert client.post("/api/v1/clips/project", json={"path": "G:/tmp-proj"}, headers=auth).status_code == 200
+    assert clip.current_project_path() == "G:/tmp-proj"
+    assert client.post("/api/v1/clips/projects", json={"projects": [{"name": "p", "path": "/p"}]}, headers=auth).status_code == 200
+    assert [tuple(p) for p in clip.seen_projects()] == [("p", "/p")]
+
+
 # ── bind-host helpers ─────────────────────────────────────────────────────
 
 

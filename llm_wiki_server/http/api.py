@@ -145,6 +145,10 @@ def _cache_variant_param(request: Request) -> str | None:
 
 
 def health_body(request: Request) -> dict:
+    # Imported lazily: the bridge module pulls in the http package, which is
+    # still initialising while this router is being imported.
+    from . import clip
+
     settings = settings_of(request)
     return {
         "ok": True,
@@ -163,6 +167,10 @@ def health_body(request: Request) -> dict:
             "headless": True,
         },
         "agent": {"chat": True, "streaming": True, "streamProtocol": "sse"},
+        # Server-side truth for the Web Clipper bridge. The browser cannot probe
+        # port 19827 reliably from a remote/HTTPS deployment, so it reads this
+        # field instead of issuing a cross-port fetch.
+        "clip": {"status": clip.clip_server_status(), "port": clip.PORT},
     }
 
 
@@ -174,6 +182,44 @@ async def health(request: Request) -> JSONResponse:
 @router.get(f"{API_PREFIX}/health")
 async def api_health(request: Request) -> JSONResponse:
     return JSONResponse(health_body(request))
+
+
+@router.get(f"{API_PREFIX}/clips/pending")
+async def clips_pending() -> JSONResponse:
+    """Drain the Web Clipper queue through the main service.
+
+    The clip bridge binds its own port (19827), which remote/HTTPS deployments
+    do not publish. The WebUI used to poll ``http://<host>:19827/clips/pending``
+    directly, leaving a permanently pending request when that port is
+    unreachable. The bridge runs in this same process, so read its thread-safe
+    in-memory queue here and let the browser use the same-origin API surface.
+    """
+    # Imported lazily for the same reason as health_body: the bridge module
+    # pulls in the http package while this router is still being imported.
+    from . import clip
+
+    return JSONResponse({"ok": True, "clips": clip.pending_clips()})
+
+
+@router.post(f"{API_PREFIX}/clips/project")
+async def clips_set_project(request: Request) -> Response:
+    """Same-origin proxy for the clip bridge's POST /project."""
+    from . import clip
+
+    body = (await request.body()).decode("utf-8", errors="replace")
+    result = clip.handle_set_project(body)
+    status = 200 if json.loads(result).get("ok") is True else 400
+    return Response(content=result, media_type="application/json", status_code=status)
+
+
+@router.post(f"{API_PREFIX}/clips/projects")
+async def clips_set_projects(request: Request) -> JSONResponse:
+    """Same-origin proxy for the clip bridge's POST /projects."""
+    from . import clip
+
+    body = (await request.body()).decode("utf-8", errors="replace")
+    clip.handle_set_projects(body)
+    return JSONResponse({"ok": True})
 
 
 # ── settings persistence ─────────────────────────────────────────────────

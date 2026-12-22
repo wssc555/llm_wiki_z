@@ -50,6 +50,8 @@ _pending_clips: list[dict[str, str]] = []  # {projectPath, filePath}
 
 _server: ThreadingHTTPServer | None = None
 _thread: threading.Thread | None = None
+_start_attempted: bool = False
+_last_bind_ok: bool = False
 
 
 def current_project_path() -> str:
@@ -71,7 +73,8 @@ def pending_clips() -> list[dict[str, str]]:
 
 def start_clip_server(settings: config.Settings) -> bool:
     """Start the bridge in a daemon thread. ``False`` when the port is busy."""
-    global _server, _thread
+    global _server, _thread, _start_attempted, _last_bind_ok
+    _start_attempted = True
 
     class _Server(ThreadingHTTPServer):
         address_family = socket.AF_INET6 if ":" in settings.host else socket.AF_INET
@@ -98,10 +101,12 @@ def start_clip_server(settings: config.Settings) -> bool:
             MAX_BIND_RETRIES,
             last_error,
         )
+        _last_bind_ok = False
         return False
 
     _thread = threading.Thread(target=_server.serve_forever, name="clip-server", daemon=True)
     _thread.start()
+    _last_bind_ok = True
     import logging
 
     logging.getLogger("llm_wiki_server").info(
@@ -111,12 +116,29 @@ def start_clip_server(settings: config.Settings) -> bool:
 
 
 def stop_clip_server() -> None:
-    global _server, _thread
+    global _server, _thread, _start_attempted, _last_bind_ok
     server, thread = _server, _thread
-    _server, _thread = None, None
+    _server, _thread, _start_attempted, _last_bind_ok = None, None, False, False
     if server is not None:
         server.shutdown()
         server.server_close()
+
+
+def clip_server_status() -> str:
+    """Report bridge state from the server process, not from a browser probe.
+
+    A remote/HTTPS WebUI cannot reach port 19827 directly (port not published,
+    mixed-content block, loopback bind), so the frontend must not infer the
+    bridge's health from its own fetch. The server knows whether it owns the
+    port and whether the serving thread is alive.
+    """
+    if not _start_attempted:
+        return "error"
+    if not _last_bind_ok:
+        return "port_conflict"
+    if _server is not None and _thread is not None and _thread.is_alive():
+        return "running"
+    return "error"
 
 
 def _make_handler(settings: config.Settings) -> type[BaseHTTPRequestHandler]:

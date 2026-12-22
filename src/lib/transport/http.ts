@@ -6,7 +6,7 @@
  * of failing silently, so gaps are visible rather than mysterious.
  */
 
-import { apiBase, apiPath, apiToken, apiUrl, authHeaders, clipBase, WebUiUnsupportedError } from "./runtime"
+import { apiBase, apiPath, apiToken, apiUrl, authHeaders, WebUiUnsupportedError } from "./runtime"
 import { notifyAuthRecheck, notifyUnauthorized } from "@/stores/auth-store"
 import { requestServerFolderPicker } from "@/lib/server-folder-picker"
 
@@ -428,19 +428,16 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
       await postJson(`/projects/${projectSegment(args)}/file-sync/stop`, {})
       return undefined as T
 
-    // ── Clip bridge (same host as the WebUI, port 19827) ──────────────────
-    // The desktop command reads an in-process daemon atomic; the browser can
-    // only probe the bridge itself. /status answers {"ok":true,version} when
-    // our server owns the port — anything else means the port is occupied by
-    // something else, and a dead port surfaces as a network error.
+    // ── Clip bridge (port 19827) ──────────────────────────────────────────
+    // Read the bridge's state from the main service's /health instead of
+    // fetching http://<page-host>:19827 directly. In remote/cloud deployments
+    // that port is not published (and an HTTPS page cannot fetch plain HTTP),
+    // so a direct probe fails even though the bridge is alive. The server
+    // reports bind success and thread liveness authoritatively.
     case "clip_server_status": {
       try {
-        const res = await fetch(`${clipBase()}/status`, {
-          headers: authHeaders(),
-        })
-        if (!res.ok) return "port_conflict" as T
-        const body = (await res.json().catch(() => null)) as { ok?: boolean } | null
-        return body?.ok === true ? ("running" as T) : ("port_conflict" as T)
+        const health = await requestJson<{ clip?: { status?: string } }>("/health")
+        return (health.clip?.status ?? "error") as T
       } catch {
         return "error" as T
       }

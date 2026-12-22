@@ -49,14 +49,11 @@ import {
 } from "@/commands/fs"
 import { addToRecentProjects } from "@/lib/project-store"
 import {
-  applyImportedConfig,
   buildConfigExportPayload,
   collectExportableConfig,
-  describeConfigGroups,
-  parseConfigFile,
   triggerConfigDownload,
-  type ParseConfigFileResult,
 } from "@/lib/config-transfer"
+import { useConfigImport } from "@/hooks/use-config-import"
 
 interface GroupUiEntry {
   group: DuplicateGroup
@@ -259,24 +256,13 @@ export function MaintenanceSection() {
     } catch (error) { setProjectToolStatus(String(error)) } finally { setProjectToolBusy(false) }
   }, [pickArchiveFile, t])
 
-  const [configBusy, setConfigBusy] = useState(false)
-  const [configStatus, setConfigStatus] = useState<string | null>(null)
-
-  const describeConfigImportError = useCallback((result: ParseConfigFileResult) => {
-    switch (result.error) {
-      case "invalid-json":
-        return t("settings.sections.maintenance.appConfig.importErrors.invalidJson")
-      case "unsupported-version":
-        return t("settings.sections.maintenance.appConfig.importErrors.unsupportedVersion")
-      case "no-config-keys":
-        return t("settings.sections.maintenance.appConfig.importErrors.noConfigKeys")
-      case "invalid-config":
-      default:
-        return result.key
-          ? t("settings.sections.maintenance.appConfig.importErrors.invalidConfigKey", { key: result.key })
-          : t("settings.sections.maintenance.appConfig.importErrors.invalidConfig")
-    }
-  }, [t])
+  const {
+    importConfig: handleImportConfig,
+    busy: configBusy,
+    setBusy: setConfigBusy,
+    status: configStatus,
+    setStatus: setConfigStatus,
+  } = useConfigImport()
 
   const handleExportConfig = useCallback(async () => {
     if (configBusy) return
@@ -299,63 +285,6 @@ export function MaintenanceSection() {
       setConfigBusy(false)
     }
   }, [appDialog, configBusy, t])
-
-  const handleImportConfig = useCallback(async () => {
-    if (configBusy) return
-    const file = await pickLocalFile(".json,application/json")
-    if (!file) return
-    setConfigStatus(null)
-
-    const parsed = parseConfigFile(await file.text())
-    if (!parsed.ok || !parsed.config) {
-      await appDialog.alert({ message: describeConfigImportError(parsed) })
-      return
-    }
-
-    const scope = describeConfigGroups(Object.keys(parsed.config))
-      .map(({ group, keys }) => t("settings.sections.maintenance.appConfig.groupCount", {
-        group: t(`settings.sections.maintenance.appConfig.groups.${group}`),
-        count: keys.length,
-      }))
-      .join(", ")
-    const confirmed = await appDialog.confirm({
-      message: t("settings.sections.maintenance.appConfig.importConfirm", { scope }),
-      variant: "destructive",
-    })
-    if (!confirmed) return
-
-    setConfigBusy(true)
-    try {
-      const result = await applyImportedConfig(parsed.config)
-      if (result.failed.length > 0) {
-        const failedList = result.failed.map(({ key, error }) => `${key}: ${error}`).join("\n")
-        await appDialog.alert({
-          message: t("settings.sections.maintenance.appConfig.importPartial", {
-            applied: result.applied.length,
-            failed: failedList,
-          }),
-        })
-      }
-      if (result.applied.length === 0) {
-        if (result.failed.length === 0) {
-          setConfigStatus(t("settings.sections.maintenance.appConfig.importNothing"))
-        }
-        return
-      }
-      const reload = await appDialog.confirm({
-        message: t("settings.sections.maintenance.appConfig.importReloadConfirm"),
-      })
-      if (reload) window.location.reload()
-    } catch (error) {
-      await appDialog.alert({
-        message: t("settings.sections.maintenance.appConfig.importFailed", {
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      })
-    } finally {
-      setConfigBusy(false)
-    }
-  }, [appDialog, configBusy, describeConfigImportError, pickLocalFile, t])
 
   // Poll the queue at 1Hz so the UI reflects pending → processing →
   // failed transitions and cross-window queue activity (e.g. a merge

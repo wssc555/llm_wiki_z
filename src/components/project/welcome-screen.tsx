@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { FolderOpen, Plus, Clock, X, Languages, Upload, Loader2 } from "lucide-react"
+import { FolderOpen, Plus, Clock, X, Languages, Upload, Loader2, Settings2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Select,
@@ -15,6 +15,7 @@ import { getRecentProjects, removeFromRecentProjects, saveLanguage } from "@/lib
 import { UI_LANGUAGES } from "@/lib/ui-languages"
 import type { WikiProject } from "@/types/wiki"
 import { useTranslation } from "react-i18next"
+import { useConfigImport } from "@/hooks/use-config-import"
 
 interface WelcomeScreenProps {
   onCreateProject: () => void
@@ -33,6 +34,7 @@ export function WelcomeScreen({
   const { t, i18n } = useTranslation()
   const [recentProjects, setRecentProjects] = useState<WikiProject[]>([])
   const [importing, setImporting] = useState(false)
+  const { importConfig, busy: importingConfig } = useConfigImport()
 
   async function handleImportProject() {
     if (importing) return
@@ -118,6 +120,18 @@ export function WelcomeScreen({
               <Upload className="mr-2 h-4 w-4" />
             )}
             {t("welcome.importProject")}
+          </Button>
+          <Button
+            variant="outline"
+            onClick={() => void importConfig()}
+            disabled={importingConfig}
+          >
+            {importingConfig ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <Settings2 className="mr-2 h-4 w-4" />
+            )}
+            {t("welcome.importConfig")}
           </Button>
         </div>
 

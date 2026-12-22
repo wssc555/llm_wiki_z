@@ -43,6 +43,7 @@
     "newProject": "新建项目",
     "openProject": "打开项目",
     "importProject": "导入项目",
+    "importConfig": "导入配置",
     "importDestinationTitle": "选择导入位置",
     "importFailed": "导入项目失败",
     "recentProjects": "最近项目"

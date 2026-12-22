@@ -43,6 +43,7 @@
     "newProject": "New Project",
     "openProject": "Open Project",
     "importProject": "Import Project",
+    "importConfig": "Import Config",
     "importDestinationTitle": "Choose import destination",
     "importFailed": "Failed to import project",
     "recentProjects": "Recent Projects"

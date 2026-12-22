@@ -2,7 +2,7 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { enqueueIngest } from "./ingest-queue"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
-import { authHeaders, clipBase } from "@/lib/transport/runtime"
+import { apiUrl, authHeaders } from "@/lib/transport/runtime"
 
 const POLL_INTERVAL = 3000 // Check every 3 seconds
 let intervalId: ReturnType<typeof setInterval> | null = null
@@ -16,7 +16,13 @@ export function startClipWatcher() {
 
   intervalId = setInterval(async () => {
     try {
-      const res = await fetch(`${clipBase()}/clips/pending`, {
+      // Poll through the main service (same origin as the WebUI) instead of
+      // the clip bridge's own port 19827. Remote deployments do not publish
+      // that port, so a direct fetch hangs forever as a pending request. The
+      // main service exposes /api/v1/clips/pending backed by the same in-process
+      // queue. apiUrl() also appends the auth token, so the bridge's token guard
+      // is satisfied at the API layer.
+      const res = await fetch(apiUrl("/clips/pending"), {
         method: "GET",
         headers: authHeaders(),
       })

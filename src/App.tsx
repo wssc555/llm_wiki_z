@@ -25,7 +25,7 @@ import { CreateProjectDialog } from "@/components/project/create-project-dialog"
 import { ServerFolderPickerDialog } from "@/components/project/server-folder-picker-dialog"
 import { LoginGate } from "@/components/auth/login-gate"
 import { authStatus, clearSessionToken, type AuthStatus } from "@/lib/auth"
-import { authHeaders, clipBase } from "@/lib/transport/runtime"
+import { apiUrl, authHeaders } from "@/lib/transport/runtime"
 import type { WikiProject } from "@/types/wiki"
 import { useAppDialog } from "@/stores/app-dialog-store"
 import { useAuthStore } from "@/stores/auth-store"
@@ -636,17 +636,20 @@ function App() {
           stopAllProjectFileSync()
         }
       }).catch((err) => console.error("Failed to configure project file sync:", err))
-      // Notify local clip server of the current project + all recent projects
-      fetch(`${clipBase()}/project`, {
+      // Notify the clip bridge of the current project + all recent projects.
+      // Go through the main service's same-origin proxy, not the bridge's own
+      // port 19827, which remote deployments do not publish (the direct fetch
+      // would hang forever as a pending request).
+      fetch(apiUrl("/clips/project"), {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ path: proj.path }),
       }).catch(() => {})
 
-      // Send all recent projects to clip server for extension project picker
+      // Send all recent projects to the bridge for the extension project picker
       getRecentProjects().then((recents) => {
         const projects = recents.map((p) => ({ name: p.name, path: p.path }))
-        fetch(`${clipBase()}/projects`, {
+        fetch(apiUrl("/clips/projects"), {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
           body: JSON.stringify({ projects }),

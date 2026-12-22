@@ -43,6 +43,7 @@
     "newProject": "Новый проект",
     "openProject": "Открыть проект",
     "importProject": "Импортировать проект",
+    "importConfig": "Импортировать конфигурацию",
     "importDestinationTitle": "Выберите папку для импорта",
     "importFailed": "Не удалось импортировать проект",
     "recentProjects": "Недавние проекты"

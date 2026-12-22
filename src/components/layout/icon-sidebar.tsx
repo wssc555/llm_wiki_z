@@ -251,7 +251,7 @@ export function IconSidebar({ onSwitchProject }: IconSidebarProps) {
               {daemonStatus === "running" && "Clip server running"}
               {daemonStatus === "starting" && "Clip server starting..."}
               {daemonStatus === "port_conflict" && "Port 19827 is occupied. Web Clipper unavailable."}
-              {daemonStatus === "error" && "Clip server error. Restarting..."}
+              {daemonStatus === "error" && "Clip server not running. Check port 19827."}
             </TooltipContent>
           </Tooltip>
           <NavButton
