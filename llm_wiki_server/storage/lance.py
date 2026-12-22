@@ -31,6 +31,8 @@ from typing import Any
 
 import pyarrow as pa
 
+from ..ingest_leases import project_mutation
+
 # ── constants mirrored from vectorstore.rs ────────────────────────────────
 
 #: Legacy per-page table (one row per page).
@@ -279,6 +281,7 @@ def chunks_to_arrow(page_id: str, chunks: Sequence[dict[str, Any]], dim: int) ->
 # ── v2 chunk store ──────────────────────────────────────────────────────
 
 
+@project_mutation
 def upsert_chunks(
     project_path: str | os.PathLike[str],
     page_id: str,
@@ -340,6 +343,7 @@ def search_chunks(
     ]
 
 
+@project_mutation
 def delete_page(project_path: str | os.PathLike[str], page_id: str) -> None:
     """Delete all chunks of a page. Idempotent: a missing table is a no-op."""
     validate_page_id(page_id)
@@ -357,6 +361,7 @@ def count_chunks(project_path: str | os.PathLike[str]) -> int:
     return table_row_count(db.open_table(TABLE_V2))
 
 
+@project_mutation
 def clear_chunks(project_path: str | os.PathLike[str]) -> None:
     """Drop the whole v2 table (Settings → Embedding → re-index all pages)."""
     db = connect(project_path)
@@ -367,6 +372,7 @@ def clear_chunks(project_path: str | os.PathLike[str]) -> None:
     remove_config_fingerprint(project_path)
 
 
+@project_mutation
 def optimize_chunks(project_path: str | os.PathLike[str]) -> None:
     """Compact + prune old versions, best effort.
 
@@ -404,6 +410,7 @@ def legacy_row_count(project_path: str | os.PathLike[str]) -> int:
     return table_row_count(db.open_table(TABLE_V1))
 
 
+@project_mutation
 def legacy_upsert(
     project_path: str | os.PathLike[str],
     page_id: str,
@@ -451,6 +458,7 @@ def legacy_search(
     ]
 
 
+@project_mutation
 def drop_legacy(project_path: str | os.PathLike[str]) -> None:
     """Drop the legacy table after a v2 re-index. No-op when absent."""
     db = connect(project_path)
@@ -471,6 +479,7 @@ def load_revision(project_path: str | os.PathLike[str], page_id: str) -> str | N
     return value or None
 
 
+@project_mutation
 def save_revision(project_path: str | os.PathLike[str], page_id: str, fingerprint: str) -> None:
     """Atomically write the fingerprint (temp file + ``os.replace``)."""
     path = revision_path(project_path, page_id)
@@ -480,6 +489,7 @@ def save_revision(project_path: str | os.PathLike[str], page_id: str, fingerprin
     os.replace(tmp, path)
 
 
+@project_mutation
 def invalidate_page_revision(project_path: str | os.PathLike[str], page_id: str) -> None:
     """Remove the fingerprint sidecar; missing file is fine."""
     with contextlib.suppress(FileNotFoundError):
@@ -508,6 +518,7 @@ def load_config_fingerprint(project_path: str | os.PathLike[str]) -> str | None:
     return value or None
 
 
+@project_mutation
 def save_config_fingerprint(project_path: str | os.PathLike[str], fingerprint: str) -> None:
     """Atomically write the config fingerprint (temp file + ``os.replace``)."""
     path = config_fingerprint_path(project_path)
@@ -517,6 +528,7 @@ def save_config_fingerprint(project_path: str | os.PathLike[str], fingerprint: s
     os.replace(tmp, path)
 
 
+@project_mutation
 def remove_config_fingerprint(project_path: str | os.PathLike[str]) -> None:
     """Drop the config fingerprint sidecar; missing file is fine."""
     with contextlib.suppress(FileNotFoundError):

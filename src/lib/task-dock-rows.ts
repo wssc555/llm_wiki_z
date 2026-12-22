@@ -144,14 +144,23 @@ export function showsDetailButton(status: DockTaskStatus): boolean {
 /**
  * Whether the batch bar offers "restart selected" (design doc 需求 4).
  *
- * `every`, not `some`: a selection that mixes a stopped task with a running or
- * queued one must hide the button, because `retryTasks` silently skips the
- * latter two and the user would get a partial, unexplained restart. An empty
- * selection never shows it.
+ * `every`, not `some`: a selection that mixes a stopped task with a running
+ * or plain queued one must hide the button, because `retryTasks` silently
+ * skips the latter and the user would get a partial, unexplained restart. An
+ * empty selection never shows it.
+ *
+ * A pending row carrying the stale "LLM not configured" banner IS restartable
+ * though (ingest-queue's retryTasks revives it by clearing the banner), so it
+ * counts as stopped here — from the user's perspective an error row is a
+ * stopped row regardless of its underlying status.
  */
 export function canRestartSelected(
-  statuses: readonly DockTaskStatus[],
+  rows: ReadonlyArray<{ status: DockTaskStatus; error?: string | null }>,
 ): boolean {
-  return statuses.length > 0
-    && statuses.every((status) => status === "failed" || status === "cancelled")
+  return rows.length > 0
+    && rows.every((row) =>
+      row.status === "failed" ||
+      row.status === "cancelled" ||
+      (row.status === "pending" && !!row.error && row.error.includes("LLM not configured")),
+    )
 }

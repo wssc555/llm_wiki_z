@@ -356,6 +356,8 @@ interface GenerationCheckpoint {
   sourceIdentity: string
   sourceFingerprint: string
   completedPaths: string[]
+  pendingWrite?: { path: string; before: string | null; content: string }
+  reviewItems?: ReturnType<typeof parseReviewBlocks>
   updatedAt: number
 }
 
@@ -651,7 +653,11 @@ export interface AutoIngestOptions {
    * pipeline behaves identically when it is omitted.
    */
   traceTaskId?: string
+  /** Persist collected review items before the successful-ingest cache commit. */
+  persistReviews?: () => Promise<void>
 }
+
+class IngestCommitError extends Error {}
 
 export async function autoIngest(
   projectPath: string,
@@ -1211,13 +1217,41 @@ async function autoIngestImpl(
     sourceSummarySlug,
     generationFingerprint,
   )
-  const generationCheckpoint = await loadGenerationCheckpoint(
+  const generationCheckpoint = await withProjectLock(pp, () => loadGenerationCheckpoint(
     generationProgressPath,
     sourceIdentity,
     generationFingerprint,
     pp,
-  )
+  ))
   const previouslyCompletedPaths = generationCheckpoint?.completedPaths ?? []
+  const checkpointedPaths = new Set(previouslyCompletedPaths)
+  let checkpointReviews = generationCheckpoint?.reviewItems ?? []
+  const persistCompletedPath = async (path: string): Promise<void> => {
+    const normalized = normalizePath(path)
+    if (isAppManagedAggregatePath(normalized)) return
+    checkpointedPaths.add(normalized)
+    await saveGenerationCheckpoint(generationProgressPath, {
+      version: 1,
+      sourceIdentity,
+      sourceFingerprint: generationFingerprint,
+      completedPaths: [...checkpointedPaths],
+      reviewItems: checkpointReviews,
+      updatedAt: Date.now(),
+    })
+  }
+  const commitGeneratedFile = async (path: string, content: string, before: string | null): Promise<void> => {
+    await saveGenerationCheckpoint(generationProgressPath, {
+      version: 1,
+      sourceIdentity,
+      sourceFingerprint: generationFingerprint,
+      completedPaths: [...checkpointedPaths],
+      reviewItems: checkpointReviews,
+      pendingWrite: { path, before, content },
+      updatedAt: Date.now(),
+    })
+    await writeFile(`${pp}/${path}`, content)
+    await persistCompletedPath(path)
+  }
   let generation = ""
   let generationError: string | null = null
   let generationTruncated = false
@@ -1366,6 +1400,11 @@ async function autoIngestImpl(
   }
   return runCommit(async () => {
   throwIfIngestAborted(signal, activityId)
+  checkpointReviews = [
+    ...checkpointReviews,
+    ...parseReviewBlocks(generation, sp),
+    ...parseReviewBlocks(reviewSuggestionOutput, sp),
+  ]
   activity.updateItem(activityId, { detail: "Writing files..." })
   trace.beginSub("write", "migrate")
   await migrateLegacySourceSummaryIfSafe(pp, sourceIdentity, sourceSummaryPath)
@@ -1381,6 +1420,8 @@ async function autoIngestImpl(
     onFileWritten,
     previouslyCompletedPaths.includes(sourceSummaryPath),
     traceFileBlock,
+    commitGeneratedFile,
+    checkpointedPaths,
   )
   throwIfIngestAborted(signal, activityId)
   const writtenPaths = uniqueNormalizedPaths([
@@ -1470,6 +1511,8 @@ async function autoIngestImpl(
           onFileWritten,
           writtenPaths.includes(sourceSummaryPath),
           traceFileBlock,
+          commitGeneratedFile,
+          checkpointedPaths,
         )
         // Match successful writes against the paths requested from the model,
         // not the final on-disk paths. writeFileBlocks may legitimately rewrite
@@ -1499,6 +1542,7 @@ async function autoIngestImpl(
         )
       }
     } catch (err) {
+      if (err instanceof IngestCommitError) throw err
       trace.failSub(
         "write",
         "repair",
@@ -1578,13 +1622,13 @@ async function autoIngestImpl(
     const fallbackContent = buildFallbackSourceSummary(sourceIdentity, analysis, date)
     trace.beginSub("write", "summary")
     try {
-      await writeFile(sourceSummaryFullPath, fallbackContent)
+      const before = await fileExists(sourceSummaryFullPath) ? await readFile(sourceSummaryFullPath) : null
+      await commitGeneratedFile(sourceSummaryPath, fallbackContent, before)
       writtenPaths.push(sourceSummaryPath)
       onFileWritten?.(sourceSummaryPath)
       trace.endSub("write", "summary")
     } catch (err) {
-      trace.failSub("write", "summary", err instanceof Error ? err.message : String(err))
-      // non-critical
+      throw err instanceof IngestCommitError ? err : new IngestCommitError(String(err))
     }
   }
 
@@ -1635,6 +1679,7 @@ async function autoIngestImpl(
         sourceIdentity,
         sourceFingerprint: generationFingerprint,
         completedPaths: writtenPaths.filter((path) => !isAppManagedAggregatePath(path)),
+        reviewItems: checkpointReviews,
         updatedAt: Date.now(),
       })
     } catch (err) {
@@ -1673,38 +1718,20 @@ async function autoIngestImpl(
   throwIfIngestAborted(signal, activityId)
   trace.end("write")
   trace.begin("review")
-  const reviewItems = [
-    ...parseReviewBlocks(generation, sp),
-    ...parseReviewBlocks(reviewSuggestionOutput, sp),
-  ]
+  const reviewItems = checkpointReviews
   if (reviewItems.length > 0) {
     useReviewStore.getState().addItems(reviewItems)
   }
+  await options?.persistReviews?.()
 
-  // ── Step 5: Save to cache ───────────────────────────────────
-  // Skip cache when a write fails or a truncated path remains unrecovered;
-  // otherwise the partial result would be replayed without another LLM turn.
   trace.end("review")
-  trace.begin("cache")
-  if (
-    writtenPaths.length > 0 &&
-    hardFailures.length === 0 &&
-    unrecoveredTruncatedPaths.length === 0
-  ) {
-    await saveIngestCache(pp, sourceIdentity, sourceContent, writtenPaths, activeEngine)
-    await clearGenerationCheckpoint(generationProgressPath)
-    if (longSourceCheckpointPath) {
-      await clearLongSourceCheckpoint(longSourceCheckpointPath)
-    }
-  } else if (hardFailures.length > 0 || unrecoveredTruncatedPaths.length > 0) {
-    console.warn(
-      `[ingest] Skipping cache save for "${sourceIdentity}" — ${hardFailures.length} write failure(s), ${unrecoveredTruncatedPaths.length} truncated FILE block(s) still missing.`,
-    )
-  }
+  await saveGenerationCheckpoint(generationProgressPath, {
+    version: 1, sourceIdentity, sourceFingerprint: generationFingerprint,
+    completedPaths: [...checkpointedPaths], reviewItems: checkpointReviews, updatedAt: Date.now(),
+  })
 
-  // ── Step 6: Generate embeddings (if enabled) ───────────────
+  // Generate embeddings before publishing the successful-ingest cache entry.
   const embCfg = useWikiStore.getState().embeddingConfig
-  trace.end("cache")
   let embeddingSkippedReason = ""
   let embeddingReady = false
   if (embCfg.enabled) {
@@ -1742,6 +1769,15 @@ async function autoIngestImpl(
   } else {
     trace.skip("embed")
   }
+
+  throwIfIngestAborted(signal, activityId)
+  trace.begin("cache")
+  if (writtenPaths.length > 0 && hardFailures.length === 0 && unrecoveredTruncatedPaths.length === 0) {
+    await saveIngestCache(pp, sourceIdentity, sourceContent, writtenPaths, activeEngine)
+    await clearGenerationCheckpoint(generationProgressPath)
+    if (longSourceCheckpointPath) await clearLongSourceCheckpoint(longSourceCheckpointPath)
+  }
+  trace.end("cache")
 
   const baseDetail = writtenPaths.length > 0
     ? `${writtenPaths.length} files written${reviewItems.length > 0 ? `, ${reviewItems.length} review item(s)` : ""}`
@@ -2273,6 +2309,8 @@ async function writeFileBlocks(
     blockPath: string,
     error?: string,
   ) => void,
+  commitFile?: (relativePath: string, content: string, before: string | null) => Promise<void>,
+  completedPaths?: ReadonlySet<string>,
 ): Promise<{
   writtenPaths: string[]
   completedInputPaths: string[]
@@ -2405,15 +2443,24 @@ async function writeFileBlocks(
     }
 
     const fullPath = `${projectPath}/${relativePath}`
+    if (completedPaths?.has(relativePath)) {
+      writtenPaths.push(relativePath)
+      completedInputPaths.push(rawRelativePath)
+      continue
+    }
+    const persistFile = async (content: string, before: string | null): Promise<void> => {
+      if (commitFile) await commitFile(relativePath, content, before)
+      else await writeFile(fullPath, content)
+    }
     // Begin the per-file sub-step only here — after every drop guard — so
     // rejected blocks never appear as panel rows. The page merge below may
     // invoke an LLM, so this entry can legitimately take seconds.
     onBlockTrace?.("begin", relativePath)
     try {
       if (isLogPath(relativePath)) {
-        const existing = await tryReadFile(fullPath)
+        const existing = await fileExists(fullPath) ? await readFile(fullPath) : null
         const appended = existing ? `${existing}\n\n${content.trim()}` : content.trim()
-        await writeFile(fullPath, appended)
+        await persistFile(appended, existing)
       } else if (
         isListingPath(relativePath)
       ) {
@@ -2421,7 +2468,7 @@ async function writeFileBlocks(
         // wholesale — their sources field is incidental and merging
         // wouldn't make semantic sense (they aren't source-derived
         // content pages).
-        await writeFile(fullPath, content)
+        await persistFile(content, await fileExists(fullPath) ? await readFile(fullPath) : null)
       } else {
         // Content pages (entities / concepts / queries / synthesis /
         // comparisons / sources summaries): if a page with this
@@ -2438,7 +2485,7 @@ async function writeFileBlocks(
         // LLM failure / sanity rejection falls back to "incoming
         // body + array-field union" with a best-effort backup.
         // See page-merge.ts.
-        const existing = await tryReadFile(fullPath)
+        const existing = await fileExists(fullPath) ? await readFile(fullPath) : null
         // Re-ingesting a corrected source must replace pages owned solely by
         // that source. Merging the old body back into the new generation kept
         // retracted wording alive indefinitely. Multi-source pages still use
@@ -2461,7 +2508,7 @@ async function writeFileBlocks(
         // The merge unions existing frontmatter arrays, so sanitize again to
         // remove legacy/generated paths that may already be stored on disk.
         const toWrite = canonicalizeSourcesField(merged, sourceFileName)
-        await writeFile(fullPath, toWrite)
+        await persistFile(toWrite, existing)
       }
       writtenPaths.push(relativePath)
       if (relativePath === sourceSummaryPath) summaryWritten = true
@@ -2474,6 +2521,8 @@ async function writeFileBlocks(
       warnings.push(msg)
       hardFailures.push(relativePath)
       onBlockTrace?.("fail", relativePath, msg)
+      // Preserve the sole pending journal entry for the next attempt.
+      if (commitFile) throw new IngestCommitError(`Ingest incomplete: ${msg}`)
     }
   }
 
@@ -3252,24 +3301,42 @@ async function loadGenerationCheckpoint(
   sourceFingerprint: string,
   projectPath: string,
 ): Promise<GenerationCheckpoint | null> {
-  try {
-    const parsed = JSON.parse(await readFile(checkpointPath)) as GenerationCheckpoint
-    if (
+  if (!await fileExists(checkpointPath)) return null
+  const parsed = JSON.parse(await readFile(checkpointPath)) as GenerationCheckpoint
+  if (
+      !parsed ||
       parsed.version !== 1 ||
       parsed.sourceIdentity !== sourceIdentity ||
       parsed.sourceFingerprint !== sourceFingerprint ||
-      !Array.isArray(parsed.completedPaths)
-    ) return null
-    const completedPaths: string[] = []
-    for (const path of uniqueNormalizedPaths(parsed.completedPaths)) {
-      if (isSafeIngestPath(path) && await fileExists(`${projectPath}/${path}`)) {
-        completedPaths.push(path)
-      }
+      !Array.isArray(parsed.completedPaths) ||
+      !parsed.completedPaths.every((path) => typeof path === "string" && isSafeIngestPath(path)) ||
+      (parsed.reviewItems !== undefined && !Array.isArray(parsed.reviewItems))
+    ) throw new Error("Invalid ingest generation checkpoint")
+  if (parsed.pendingWrite) {
+    const pending = parsed.pendingWrite
+    if (!isSafeIngestPath(pending.path) || typeof pending.content !== "string"
+        || (pending.before !== null && typeof pending.before !== "string")) {
+      throw new Error("Invalid pending ingest file commit")
     }
-    return { ...parsed, completedPaths }
-  } catch {
-    return null
+    const target = `${projectPath}/${pending.path}`
+    const current = await fileExists(target) ? await readFile(target) : null
+    if (current !== pending.before && current !== pending.content) {
+      throw new Error(`Ingest recovery conflict: ${pending.path} changed after the interrupted commit`)
+    }
+    if (current !== pending.content) await writeFile(target, pending.content)
+    parsed.completedPaths = uniqueNormalizedPaths([...parsed.completedPaths, pending.path])
+    delete parsed.pendingWrite
+    await saveGenerationCheckpoint(checkpointPath, { ...parsed, updatedAt: Date.now() })
   }
+  const completedPaths: string[] = []
+  for (const path of uniqueNormalizedPaths(parsed.completedPaths)) {
+    if (isSafeIngestPath(path) && await fileExists(`${projectPath}/${path}`)) {
+      // Reading rejects directory replacements and unreadable completed files.
+      await readFile(`${projectPath}/${path}`)
+      completedPaths.push(path)
+    }
+  }
+  return { ...parsed, completedPaths }
 }
 
 async function saveGenerationCheckpoint(

@@ -4,9 +4,10 @@ FROM node:22-bookworm-slim AS frontend
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
-COPY tsconfig*.json vite.config.ts index.html components.json ./
+COPY tsconfig*.json vite.config.ts vite.worker.config.ts index.html components.json ./
 COPY src ./src
 COPY assets ./assets
+COPY scripts ./scripts
 RUN npm run build
 
 FROM python:3.12-slim-bookworm AS python-base
@@ -45,6 +46,8 @@ RUN groupadd --gid 10001 wiki \
 COPY --from=backend /app/.venv /app/.venv
 COPY --from=backend /app/llm_wiki_server /app/llm_wiki_server
 COPY --from=frontend /app/dist /app/dist
+COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
+COPY --from=frontend /app/dist-worker /app/dist-worker
 USER wiki
 EXPOSE 19828
 VOLUME ["/data"]

@@ -943,6 +943,67 @@ describe("autoIngest source summary paths", () => {
     expect(checkpointFiles).toHaveLength(0)
   })
 
+  it("recovers reviews after persistence fails before the successful cache commit", async () => {
+    if (!tmp) throw new Error("missing temp project")
+    const sourcePath = `${tmp.path}/raw/sources/project-a/config.yaml`
+    generationSuffix = "---REVIEW: suggestion | Durable follow-up---\nPreserve this review.\nOPTIONS: Create Page | Skip\n---END REVIEW---"
+    const persistReviews = vi.fn(async () => { throw new Error("review storage unavailable") })
+    await expect(autoIngest(tmp.path, sourcePath, useWikiStore.getState().llmConfig,
+      undefined, undefined, undefined, { persistReviews })).rejects.toThrow("review storage unavailable")
+    useReviewStore.setState({ items: [] })
+    generationSuffix = ""
+    confirmResumeCompleteOnce = true
+    const recoveredPersist = vi.fn(async () => {
+      expect(useReviewStore.getState().items).toEqual([
+        expect.objectContaining({ title: "Durable follow-up" }),
+      ])
+    })
+    await autoIngest(tmp.path, sourcePath, useWikiStore.getState().llmConfig,
+      undefined, undefined, undefined, { persistReviews: recoveredPersist })
+    expect(recoveredPersist).toHaveBeenCalledOnce()
+    expect(await fs.readdir(`${tmp.path}/.llm-wiki/ingest-generation`)).toHaveLength(0)
+  })
+
+  it.each(["corrupt", "unreadable", "directory", "empty-pending"])(
+    "preserves the recovery journal with a %s target state", async (mode) => {
+      if (!tmp) throw new Error("missing temp project")
+      const sourcePath = `${tmp.path}/raw/sources/project-a/config.yaml`
+      truncateGenerationOnce = true
+      await expect(autoIngest(tmp.path, sourcePath, useWikiStore.getState().llmConfig))
+        .rejects.toThrow("generation reached its output limit")
+      const directory = `${tmp.path}/.llm-wiki/ingest-generation`
+      const checkpointPath = `${directory}/${(await fs.readdir(directory))[0]}`
+      const checkpointText = await fs.readFile(checkpointPath, "utf8")
+      const checkpoint = JSON.parse(checkpointText)
+      const target = `${tmp.path}/${checkpoint.completedPaths[0]}`
+      if (mode === "empty-pending") {
+        await fs.writeFile(target, "")
+        checkpoint.pendingWrite = { path: checkpoint.completedPaths[0], before: "", content: "# Recovered empty file\n" }
+        checkpoint.completedPaths = []
+        await fs.writeFile(checkpointPath, JSON.stringify(checkpoint))
+        confirmResumeCompleteOnce = true
+        await autoIngest(tmp.path, sourcePath, useWikiStore.getState().llmConfig)
+        expect(await fs.readFile(target, "utf8")).toBe("# Recovered empty file\n")
+        return
+      }
+      if (mode === "corrupt") await fs.writeFile(checkpointPath, "{broken journal")
+      if (mode === "unreadable") {
+        await fs.unlink(checkpointPath)
+        await fs.mkdir(checkpointPath)
+      }
+      if (mode === "directory") {
+        await fs.unlink(target)
+        await fs.mkdir(target)
+      }
+      const callsBefore = mockStreamChat.mock.calls.length
+      await expect(autoIngest(tmp.path, sourcePath, useWikiStore.getState().llmConfig)).rejects.toThrow()
+      const newCalls = mockStreamChat.mock.calls.slice(callsBefore)
+      expect(newCalls.some(([, messages]) => String(messages[0]?.content).includes("## What to generate"))).toBe(false)
+      if (mode === "corrupt") expect(await fs.readFile(checkpointPath, "utf8")).toBe("{broken journal")
+      if (mode === "directory") expect(await fs.readFile(checkpointPath, "utf8")).toBe(checkpointText)
+    },
+  )
+
   it("preserves a completed source summary when a resumed generation emits it again", async () => {
     if (!tmp) throw new Error("missing temp project")
     sourceMarkers = ["first complete summary", "wrong resumed replacement"]

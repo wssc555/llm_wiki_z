@@ -289,7 +289,7 @@ def get_model(model_id: str) -> Any:
                 return existing
             event = _LOADING.get(model_id)
             owner = event is None
-            if owner:
+            if event is None:
                 event = threading.Event()
                 _LOADING[model_id] = event
         if not owner:

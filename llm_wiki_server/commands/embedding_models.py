@@ -116,7 +116,9 @@ def _make_tqdm_class(tracker: _ProgressTracker) -> type | None:
             super().__init__(*args, **kwargs)
             tracker.record(id(self), float(self.n), float(self.total or 0))
 
-        def update(self, n: int | float = 1) -> bool | None:
+        def update(self, n: float | None = 1) -> bool | None:
+            if n is None:
+                n = 1
             result = super().update(n)
             if self.disable and self.total:
                 self.n = min(float(self.total), float(self.n) + float(n))

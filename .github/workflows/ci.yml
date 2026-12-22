@@ -80,8 +80,8 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      - name: Check frontend build
-        run: npx vite build
+      - name: Check frontend and background worker build
+        run: npm run build:no-typecheck
 
       - name: Prepare MCP server resources
         run: |

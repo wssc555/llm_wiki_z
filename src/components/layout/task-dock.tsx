@@ -185,15 +185,30 @@ export function TaskDock() {
   )
   const hasQueue = queueSummary.total > 0
   const shouldResumeQueue = queueSummary.userPaused || queueSummary.blockedOnLlmConfig
+  /** Rows the "restart stopped" button can revive: failed/cancelled rows plus
+   *  pending rows still showing the stale "LLM not configured" banner — the
+   *  latter read as stopped by users even though the scheduler counts them
+   *  as queued. Without this the button disappears exactly when a restored
+   *  queue is full of stale-banner rows, making the restart look broken. */
+  const restartableCount =
+    queueSummary.failed +
+    queueSummary.cancelled +
+    queueTasks.filter(
+      (task) => task.status === "pending" && (task.error ?? "").includes("LLM not configured"),
+    ).length
   /**
    * Batch "restart selected" is offered only for a selection made entirely of
-   * stopped tasks (需求 4) — see canRestartSelected for why `every`.
+   * stopped tasks (需求 4) — see canRestartSelected for why `every`. Pending
+   * rows with the stale "LLM not configured" banner count as stopped too:
+   * the restart action clears the banner and lets the scheduler pick them up.
    */
-  const selectedStatuses = useMemo(
-    () => selectableTasks.filter((task) => selectedTaskIds.has(task.id)).map((task) => task.status),
+  const selectedRows = useMemo(
+    () => selectableTasks
+      .filter((task) => selectedTaskIds.has(task.id))
+      .map((task) => ({ status: task.status, error: task.error })),
     [selectableTasks, selectedTaskIds],
   )
-  const showRestartSelected = canRestartSelected(selectedStatuses)
+  const showRestartSelected = canRestartSelected(selectedRows)
   /** Task the detail panel is pinned to (undefined once it left the queue). */
   const detailTask = useMemo(
     () => (detailTaskId ? queueTasks.find((task) => task.id === detailTaskId) : undefined),
@@ -270,30 +285,42 @@ export function TaskDock() {
     }
   }, [appDialog, project, queueTasks, t])
 
+  const reportQueueFailure = useCallback((error: unknown) => {
+    void appDialog.alert({ message: error instanceof Error ? error.message : String(error) })
+  }, [appDialog])
   const handleRetryAllFailed = useCallback(() => {
     if (!project) return
     void retryAllStoppedTasks()
-      .then(() => setQueueTasks([...getQueue()]))
+      .then((requeued) => {
+        setQueueTasks([...getQueue()])
+        if (requeued > 0 && getQueueSummary().blockedOnLlmConfig) {
+          void appDialog.alert({ message: t("activity.retryBlockedByLlm") })
+        }
+      })
       .catch((err) => {
         console.error("[task-dock] failed to retry failed ingest tasks:", err)
+        reportQueueFailure(err)
       })
-  }, [project])
+  }, [appDialog, project, reportQueueFailure, t])
 
   const handleRetrySelected = useCallback(() => {
     if (!project) return
-    void retryTasks([...selectedTaskIds]).then(() => {
+    void retryTasks([...selectedTaskIds]).then((requeued) => {
       setSelectedTaskIds(new Set())
       setQueueTasks([...getQueue()])
-    })
-  }, [project, selectedTaskIds])
+      if (requeued > 0 && getQueueSummary().blockedOnLlmConfig) {
+        void appDialog.alert({ message: t("activity.retryBlockedByLlm") })
+      }
+    }).catch(reportQueueFailure)
+  }, [appDialog, project, reportQueueFailure, selectedTaskIds, t])
 
   const handleCancelSelected = useCallback(() => {
     if (!project) return
     void cancelTasks([...selectedTaskIds]).then(() => {
       setSelectedTaskIds(new Set())
       setQueueTasks([...getQueue()])
-    })
-  }, [project, selectedTaskIds])
+    }).catch(reportQueueFailure)
+  }, [project, reportQueueFailure, selectedTaskIds])
 
   const syncAfterRemoval = useCallback(() => {
     const remaining = [...getQueue()]
@@ -311,13 +338,15 @@ export function TaskDock() {
       message: t("activity.removeSelectedConfirm", { count: removable.length }),
       variant: "destructive",
     }))) return
-    await removeTasks(removable.map((task) => task.id))
-    syncAfterRemoval()
-  }, [appDialog, project, queueTasks, selectedTaskIds, syncAfterRemoval, t])
+    try {
+      await removeTasks(removable.map((task) => task.id))
+      syncAfterRemoval()
+    } catch (error) { reportQueueFailure(error) }
+  }, [appDialog, project, queueTasks, reportQueueFailure, selectedTaskIds, syncAfterRemoval, t])
 
   const handleMoveTask = useCallback((taskId: string, direction: "up" | "down") => {
-    void movePendingTask(taskId, direction).then(() => setQueueTasks([...getQueue()]))
-  }, [])
+    void movePendingTask(taskId, direction).then(() => setQueueTasks([...getQueue()])).catch(reportQueueFailure)
+  }, [reportQueueFailure])
 
   const toggleTaskSelection = useCallback((taskId: string) => {
     setSelectedTaskIds((current) => {
@@ -330,13 +359,13 @@ export function TaskDock() {
 
   const handleIngestCancel = useCallback((taskId: string) => {
     if (!project) return
-    cancelTask(taskId)
-  }, [project])
+    void cancelTask(taskId).catch(reportQueueFailure)
+  }, [project, reportQueueFailure])
 
   const handleIngestRemove = useCallback((taskId: string) => {
     if (!project) return
-    void removeTask(taskId).then(syncAfterRemoval)
-  }, [project, syncAfterRemoval])
+    void removeTask(taskId).then(syncAfterRemoval).catch(reportQueueFailure)
+  }, [project, reportQueueFailure, syncAfterRemoval])
 
   const handleCancelAll = useCallback(async () => {
     if (!project) return
@@ -346,8 +375,8 @@ export function TaskDock() {
       message: t("activity.cancelAllConfirm", { count: activeCount }),
       variant: "destructive",
     }))) return
-    cancelAllTasks()
-  }, [appDialog, project, queueSummary.pending, queueSummary.processing, t])
+    void cancelAllTasks().catch(reportQueueFailure)
+  }, [appDialog, project, queueSummary.pending, queueSummary.processing, reportQueueFailure, t])
 
   const handleTogglePause = useCallback(() => {
     if (!project) return
@@ -423,7 +452,8 @@ export function TaskDock() {
     }
   }, [expanded, workCount])
 
-  if (!hasItems && !hasQueue && !hasFileSync) return null
+  const workerOffline = queueSummary.workerOnline === false || queueSummary.workerUnavailable || queueSummary.inboxCorrupt
+  if (!hasItems && !hasQueue && !hasFileSync && !workerOffline) return null
 
   const latestItem = dockItems[0]
 
@@ -465,6 +495,13 @@ export function TaskDock() {
   return (
     <TooltipProvider delay={300}>
       <div className="fixed right-3 bottom-3 z-40 flex max-w-[calc(100vw-1.5rem)] flex-col items-end">
+        {workerOffline && (
+          <div role="status" className="mb-2 max-w-80 rounded-lg border border-amber-500/40 bg-popover px-3 py-2 text-xs text-amber-600 shadow-lg">
+            {queueSummary.inboxCorrupt
+              ? t("activity.workerInboxCorrupt", { defaultValue: "Background ingest is blocked by a damaged command inbox." })
+              : t("activity.workerOffline", { defaultValue: "Background ingest worker is offline. Accepted tasks will wait for it to reconnect." })}
+          </div>
+        )}
         {/* Detail panel floats to the LEFT of the dock (需求 1 / A1): anchored
             to this container instead of the viewport so it tracks the dock's
             real width and never covers the queue rows. */}
@@ -540,7 +577,7 @@ export function TaskDock() {
                         {t("activity.cancelAll")}
                       </button>
                     )}
-                    {queueSummary.failed + queueSummary.cancelled > 0 && (
+                    {restartableCount > 0 && (
                       <button
                         onClick={handleRetryAllFailed}
                         className="rounded px-1.5 py-0.5 text-[10px] hover:bg-accent hover:text-foreground"
@@ -559,7 +596,7 @@ export function TaskDock() {
                 </div>
               )}
 
-              {hasQueue && queueSummary.processing === 0 && queueSummary.pending === 0 && queueSummary.failed + queueSummary.cancelled > 0 && (
+              {hasQueue && queueSummary.processing === 0 && queueSummary.pending === 0 && restartableCount > 0 && (
                 <div className="px-3 py-1.5 border-b border-border/50">
                   <div className="flex items-center justify-between text-[10px] text-muted-foreground gap-2">
                     <span>{t("activity.ingestQueue")}</span>

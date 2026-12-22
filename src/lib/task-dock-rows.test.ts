@@ -151,21 +151,34 @@ describe("showsRowRerun", () => {
 })
 
 describe("canRestartSelected", () => {
+  const row = (status: Parameters<typeof canRestartSelected>[0][number]["status"], error: string | null = null) => ({ status, error })
+
   it("hides the button on an empty selection", () => {
     expect(canRestartSelected([])).toBe(false)
   })
 
   it("shows it when every selected task is stopped", () => {
-    expect(canRestartSelected(["failed"])).toBe(true)
-    expect(canRestartSelected(["cancelled", "failed"])).toBe(true)
+    expect(canRestartSelected([row("failed")])).toBe(true)
+    expect(canRestartSelected([row("cancelled"), row("failed")])).toBe(true)
+  })
+
+  it("counts pending rows with the LLM banner as restartable", () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    expect(canRestartSelected([row("pending", banner)])).toBe(true)
+    expect(canRestartSelected([row("failed"), row("pending", banner)])).toBe(true)
+    // Short variant also matches (the banner may be embedded in a longer text).
+    expect(canRestartSelected([row("pending", "LLM not configured")])).toBe(true)
   })
 
   it("hides it as soon as one selected task is still queued or running", () => {
     // `every`, not `some`: retryTasks() would silently skip these and the
     // user would get a partial restart with no explanation.
-    expect(canRestartSelected(["failed", "pending"])).toBe(false)
-    expect(canRestartSelected(["failed", "processing"])).toBe(false)
-    expect(canRestartSelected(["pending"])).toBe(false)
-    expect(canRestartSelected(["processing"])).toBe(false)
+    expect(canRestartSelected([row("failed"), row("pending")])).toBe(false)
+    expect(canRestartSelected([row("failed"), row("processing")])).toBe(false)
+    expect(canRestartSelected([row("pending")])).toBe(false)
+    expect(canRestartSelected([row("processing")])).toBe(false)
+    // A pending row with an ordinary error is NOT restartable — retryTasks
+    // skips plain pending rows, so the button must not offer a partial restart.
+    expect(canRestartSelected([row("pending", "network timeout")])).toBe(false)
   })
 })

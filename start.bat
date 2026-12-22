@@ -63,6 +63,9 @@ if "%LLM_WIKI_SKIP_BUILD%"=="1" (
     echo LLM_WIKI_SKIP_BUILD=1 but dist\index.html is missing. 1>&2
     exit /b 1
   )
+  if not exist "dist-worker\index.mjs" (
+    echo Warning: background ingest worker is missing. Run npm run build:worker. 1>&2
+  )
   exit /b 0
 )
 
@@ -70,6 +73,7 @@ where npm >nul 2>nul
 if errorlevel 1 (
   if exist "dist\index.html" (
     echo npm not found; using existing dist\ build. 1>&2
+    if not exist "dist-worker\index.mjs" echo Warning: background ingest worker is missing; ingest will remain queued. 1>&2
     exit /b 0
   )
   echo npm not found and dist\ is missing. Install Node.js 20+. 1>&2

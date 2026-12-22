@@ -53,6 +53,7 @@ over the ``{rest:path}`` project wildcard (route order matters — see
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -173,13 +174,9 @@ def _build_tree(
             if children:
                 node["children"] = children
         else:
-            try:
+            # Omit unreadable sizes so callers can skip the file.
+            with contextlib.suppress(OSError):
                 node["size"] = Path(entry_path).stat().st_size
-            except OSError:
-                # Stat failure: omit the field instead of faking 0 — the
-                # frontend treats a missing size as unreadable and skips the
-                # file, so a 0 here would bypass its max-size filter.
-                pass
         nodes.append(node)
     return nodes
 

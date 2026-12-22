@@ -1,0 +1,130 @@
+import { autoIngest } from "@/lib/ingest"
+import type { WikiState } from "@/stores/wiki-store"
+import type { IngestExecution } from "@/lib/ingest-queue-core"
+import type { IngestTask } from "@/lib/ingest-queue-core"
+import { pipelineContext } from "./context"
+import type { WorkerEvent } from "./protocol"
+import { finishWorkerTrace } from "./trace"
+import { acquireProjectLease } from "./lease"
+import { cleanupSource } from "./source-cleanup"
+import { withProjectLock } from "@/lib/project-mutex"
+import { loadReviewItems, saveReviewItems } from "@/lib/persist"
+import { currentPipeline } from "./context"
+import { reviewIdFor, normalizeReviewItems } from "./reviews"
+import type { ReviewItem } from "@/stores/review-store"
+import { sweepResolvedReviews } from "@/lib/sweep-reviews"
+
+async function runQueueMaintenance(
+  state: WikiState,
+  signal: AbortSignal,
+  emit: (event: WorkerEvent) => void,
+  operation: (signal: AbortSignal) => Promise<void>,
+): Promise<void> {
+  if (signal.aborted) throw new Error("Ingest cancelled")
+  const lease = await acquireProjectLease(state.project!.id)
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  signal.addEventListener("abort", abort, { once: true })
+  lease.signal.addEventListener("abort", abort, { once: true })
+  if (signal.aborted || lease.signal.aborted) controller.abort()
+  try {
+    await pipelineContext.run({
+      state, leaseToken: lease.token, signal: controller.signal, emit, activities: [], reviews: [],
+    }, () => withProjectLock(state.project!.path, async () => {
+      if (controller.signal.aborted) throw new Error("Ingest cancelled")
+      await operation(controller.signal)
+      lease.check()
+    }))
+  } finally {
+    signal.removeEventListener("abort", abort)
+    lease.signal.removeEventListener("abort", abort)
+    await lease.release()
+  }
+}
+
+export async function cleanupIngestSource(
+  task: IngestTask,
+  state: WikiState,
+  signal: AbortSignal,
+  emit: (event: WorkerEvent) => void,
+): Promise<void> {
+  await runQueueMaintenance(state, signal, emit, async () => {
+    await cleanupSource(state.project!.path, `${state.project!.path}/${task.sourcePath}`, true)
+  })
+}
+
+export async function sweepIngestReviews(
+  state: WikiState,
+  signal: AbortSignal,
+  emit: (event: WorkerEvent) => void,
+): Promise<void> {
+  await runQueueMaintenance(state, signal, emit, async (maintenanceSignal) => {
+    const context = currentPipeline()
+    const items = normalizeReviewItems(await loadReviewItems(state.project!.path, { strict: true }))
+    context.reviewItems = items
+    await sweepResolvedReviews(state.project!.path, maintenanceSignal)
+    if (maintenanceSignal.aborted) return
+    await saveReviewItems(state.project!.path, items)
+  })
+}
+
+/** Lease the whole pipeline, including parsing/image writes and embedding commits. */
+export async function executeIngest(
+  execution: IngestExecution,
+  state: WikiState,
+  emit: (event: WorkerEvent) => void,
+): Promise<string[]> {
+  const project = state.project!
+  const lease = await acquireProjectLease(project.id)
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  execution.signal.addEventListener("abort", abort, { once: true })
+  lease.signal.addEventListener("abort", abort, { once: true })
+  if (execution.signal.aborted) controller.abort()
+  if (lease.signal.aborted) controller.abort()
+  try {
+    return await pipelineContext.run({
+      state, leaseToken: lease.token, signal: controller.signal, emit, activities: [], reviews: [],
+    }, async () => {
+      let error: string | undefined
+      try {
+        if (execution.task.needsCleanup) {
+          await withProjectLock(project.path, async () => {
+            if (controller.signal.aborted) throw new Error("Ingest cancelled")
+            await cleanupSource(project.path, `${project.path}/${execution.task.sourcePath}`, true)
+            await execution.onCleanupComplete()
+          })
+        }
+        const files = await autoIngest(
+          project.path, `${project.path}/${execution.task.sourcePath}`, state.llmConfig,
+          controller.signal, execution.task.folderContext, execution.onFileWritten,
+          {
+            runCommit: execution.runCommit,
+            traceTaskId: execution.task.id,
+            persistReviews: async () => {
+              lease.check()
+              const pendingReviews = currentPipeline().reviews as Omit<ReviewItem, "id" | "resolved" | "createdAt">[]
+              if (!pendingReviews.length) return
+              const saved = await loadReviewItems(project.path, { strict: true })
+              const incoming = pendingReviews.map((item) => ({
+                ...item, id: reviewIdFor(item), resolved: false, createdAt: Date.now(),
+              }))
+              await saveReviewItems(project.path, normalizeReviewItems([...saved, ...incoming]))
+            },
+          },
+        )
+        lease.check()
+        return files
+      } catch (failure) {
+        error = failure instanceof Error ? failure.message : String(failure)
+        throw failure
+      } finally { finishWorkerTrace(execution.task.id, error) }
+    })
+  } finally {
+    execution.signal.removeEventListener("abort", abort)
+    lease.signal.removeEventListener("abort", abort)
+    await lease.release().catch((error) => {
+      console.error("[ingest-worker] lease release failed", error)
+    })
+  }
+}

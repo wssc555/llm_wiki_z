@@ -15,7 +15,6 @@ import ipaddress
 import json
 import logging
 import mimetypes
-import os
 import re
 import time
 from collections import deque
@@ -38,11 +37,13 @@ from ..events import (
     format_sse,
     wait_sse_item,
 )
+from ..ingest_leases import LeaseConflict
 from ..storage import lance
 from ..usage import UsageEvent, record_event
 from ..usage import tokens as usage_tokens
 from ..usage.redact import TRUNCATION_MARKER
 from ..wiki_pages import write_wiki_page_verified
+from . import ingest as ingest_routes
 from . import security, static_files
 
 logger = logging.getLogger(__name__)
@@ -251,26 +252,26 @@ async def put_state(request: Request) -> JSONResponse:
     if not isinstance(incoming, dict):
         raise ApiError(400, "state must be a JSON object")
 
-    try:
-        existing_raw = path.read_text(encoding="utf-8")
-        existing = json.loads(existing_raw)
-        if not isinstance(existing, dict):
-            existing = {}
-    except (OSError, json.JSONDecodeError):
-        existing = {}
+    def persist() -> tuple[dict, int]:
+        from ..process_locks import file_lock
 
-    merged = {} if replace else dict(existing)
-    merged.update(incoming)
+        with file_lock(path.parent / "ingest-config.lock"), file_lock(path.with_suffix(".lock")):
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                existing = {}
+            merged = {} if replace or not isinstance(existing, dict) else dict(existing)
+            merged.update(incoming)
+            try:
+                ingest_routes._atomic_write_json(path, merged)
+                revision = ingest_routes.bump_config_revision(settings)
+            except OSError as err:
+                raise ApiError(500, f"Failed to persist app state: {err}") from err
+            config.invalidate_app_state_cache()
+            return merged, revision
 
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, path)
-    except OSError as err:
-        raise ApiError(500, f"Failed to persist app state: {err}") from err
-    config.invalidate_app_state_cache()
-    return JSONResponse({"ok": True, "state": merged})
+    merged, revision = await asyncio.to_thread(persist)
+    return JSONResponse({"ok": True, "state": merged, "configRevision": revision})
 
 
 # ── projects ─────────────────────────────────────────────────────────────
@@ -611,7 +612,7 @@ async def project_file_content(request: Request, project_id: str) -> JSONRespons
 @router.get(f"{API_PREFIX}/files/raw")
 async def raw_file(request: Request) -> Response:
     settings = settings_of(request)
-    if not security.is_token_authorized(settings, request):
+    if not (security.is_token_authorized(settings, request) or ingest_routes.worker_token_valid(request)):
         raise ApiError(401, "Unauthorized")
     raw_path = _param(request, "path")
     if not raw_path:
@@ -670,13 +671,17 @@ def _fs_module():
 
 def _resolve_fs_target(settings: config.Settings, raw: str, allow_missing: bool) -> Path:
     candidate = Path(raw)
-    probe = candidate
-    if allow_missing and not candidate.exists():
-        if candidate.parent == candidate:
-            raise ApiError(400, "Path has no parent directory")
-        probe = candidate.parent
     try:
-        canonical = probe.resolve(strict=True)
+        if allow_missing:
+            unresolved = candidate.resolve(strict=False)
+            probe = unresolved
+            while not probe.exists():
+                if probe.parent == probe:
+                    raise ApiError(400, "Path has no existing parent directory")
+                probe = probe.parent
+            canonical = probe.resolve(strict=True) / unresolved.relative_to(probe)
+        else:
+            canonical = candidate.resolve(strict=True)
     except (OSError, RuntimeError) as err:
         raise ApiError(404, f"Path not found: {err}") from err
     inside = any(
@@ -687,9 +692,7 @@ def _resolve_fs_target(settings: config.Settings, raw: str, allow_missing: bool)
     if not inside:
         raise ApiError(403, "Path is outside every known project")
     if allow_missing and not candidate.exists():
-        if not candidate.name:
-            raise ApiError(400, "Path has no file name")
-        return canonical / candidate.name
+        return canonical
     try:
         return candidate.resolve(strict=True)
     except (OSError, RuntimeError) as err:
@@ -700,7 +703,9 @@ def _resolve_fs_target(settings: config.Settings, raw: str, allow_missing: bool)
 @router.api_route(f"{API_PREFIX}/fs/{{suffix:path}}", methods=["GET", "PUT", "POST", "DELETE", "PATCH"])
 async def fs_bridge(request: Request, suffix: str = "") -> Response:
     settings = settings_of(request)
-    if not security.is_token_authorized(settings, request):
+    from . import ingest as ingest_routes
+
+    if not (security.is_token_authorized(settings, request) or ingest_routes.worker_token_valid(request)):
         raise ApiError(401, "Unauthorized")
     fs_cmd = _fs_module()
     # Rust strips a leading slash off `/api/v1/fs`; FastAPI hands us `text`.
@@ -709,11 +714,40 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
     target_rel = f"/{raw_suffix}" if raw_suffix else ""
     method = request.method
 
+    def configured_scheduled_source(raw: str, allow_missing: bool) -> Path:
+        candidate = Path(raw)
+        try:
+            canonical = candidate.resolve(strict=not allow_missing)
+        except (OSError, RuntimeError) as resolve_error:
+            raise ApiError(404, f"Path not found: {resolve_error}") from resolve_error
+        registry = projects.load_projects(settings)
+        for project in registry:
+            project_root = Path(project["path"])
+            scheduled = ingest_routes._scheduled_config(settings, project)
+            configured = scheduled.get("path")
+            if not isinstance(configured, str) or not configured:
+                continue
+            import_root = Path(configured)
+            if not import_root.is_absolute():
+                import_root = project_root / import_root
+            try:
+                import_root = import_root.resolve(strict=False)
+            except (OSError, RuntimeError):
+                continue
+            if canonical == import_root or canonical.is_relative_to(import_root):
+                return canonical
+        raise ApiError(403, "Path is outside every configured scheduled-import source")
+
     def query_path(allow_missing: bool) -> Path:
         raw = _param(request, "path")
         if not raw:
             raise ApiError(400, "Missing path query parameter")
-        return _resolve_fs_target(settings, raw, allow_missing)
+        try:
+            return _resolve_fs_target(settings, raw, allow_missing)
+        except ApiError as error:
+            if error.status != 403 or method != "GET" or not ingest_routes.worker_token_valid(request):
+                raise
+            return configured_scheduled_source(raw, allow_missing)
 
     try:
         if target_rel == "/text" and method == "GET":
@@ -725,6 +759,7 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
 
         if target_rel == "/text" and method in ("PUT", "POST"):
             target = query_path(True)
+            ingest_routes.assert_not_lease_blocked(request, target)
             body = (await request.body()).decode("utf-8", errors="replace")
             encoding = (_param(request, "encoding", "utf8") or "utf8").lower()
             atomic = _bool_param(request, "atomic")
@@ -772,6 +807,7 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
             if not isinstance(raw, str):
                 raise ApiError(400, "Invalid JSON: missing field `path`")
             target = _resolve_fs_target(settings, raw, True)
+            ingest_routes.assert_not_lease_blocked(request, target)
             await fs_cmd.create_directory(str(target))
             return JSONResponse({"ok": True})
 
@@ -780,8 +816,14 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
             source, destination = body.get("source"), body.get("destination")
             if not isinstance(source, str) or not isinstance(destination, str):
                 raise ApiError(400, "Invalid JSON: expected `source` and `destination`")
-            src = _resolve_fs_target(settings, source, False)
+            try:
+                src = _resolve_fs_target(settings, source, False)
+            except ApiError as error:
+                if error.status != 403 or not ingest_routes.worker_token_valid(request):
+                    raise
+                src = configured_scheduled_source(source, False)
             dst = _resolve_fs_target(settings, destination, True)
+            ingest_routes.assert_not_lease_blocked(request, dst)
             if body.get("recursive") is True:
                 await fs_cmd.copy_directory(str(src), str(dst))
             else:
@@ -795,6 +837,7 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
 
         if target_rel == "" and method == "DELETE":
             target = query_path(False)
+            ingest_routes.assert_not_lease_blocked(request, target)
             await fs_cmd.delete_file(str(target))
             return JSONResponse({"ok": True})
     except FileNotFoundError as err:
@@ -817,6 +860,7 @@ async def write_page(request: Request, project_id: str) -> JSONResponse:
         raise ApiError(400, "Invalid JSON: expected `path` and `content`")
     if not rel.strip():
         raise ApiError(400, "path is required")
+    ingest_routes.assert_not_lease_blocked(request, Path(project["path"]) / rel)
     try:
         result = write_wiki_page_verified(
             project["path"], rel, content, body.get("allowOverwrite") is True
@@ -839,6 +883,7 @@ async def embed_page(request: Request, project_id: str) -> JSONResponse:
     rel = body.get("path")
     if not isinstance(rel, str) or not rel.strip():
         raise ApiError(400, "path is required")
+    ingest_routes.assert_not_lease_blocked(request, Path(project["path"]) / rel)
 
     settings = settings_of(request)
     state = config.load_app_state(settings) or {}
@@ -1195,7 +1240,7 @@ async def upstream_proxy(request: Request) -> Response:
     settings = settings_of(request)
     if not config.api_enabled(settings):
         raise ApiError(503, "API server is disabled in Settings → API Server")
-    if not security.is_token_authorized(settings, request):
+    if not (security.is_token_authorized(settings, request) or ingest_routes.worker_token_valid(request)):
         raise ApiError(401, "Unauthorized")
     # Rust answers any non-POST proxy request with 405 after the auth gate;
     # the wildcard GET route would otherwise shadow it with a 404.
@@ -1674,6 +1719,8 @@ async def vector_upsert_chunks(request: Request, project_id: str) -> JSONRespons
         raise ApiError(400, "chunks must be an array")
     try:
         written = await asyncio.to_thread(lance.upsert_chunks, project_path, page_id, chunks)
+    except LeaseConflict:
+        raise
     except (ValueError, RuntimeError) as err:
         raise ApiError(400, str(err)) from err
     except Exception as err:  # noqa: BLE001
@@ -1714,6 +1761,8 @@ async def vector_delete_page(request: Request, project_id: str) -> JSONResponse:
         raise ApiError(400, "pageId is required")
     try:
         await asyncio.to_thread(lance.delete_page, project_path, page_id)
+    except LeaseConflict:
+        raise
     except (ValueError, RuntimeError) as err:
         raise ApiError(400, str(err)) from err
     return ok({})
@@ -1724,6 +1773,8 @@ async def vector_clear(request: Request, project_id: str) -> JSONResponse:
     project_path = _vector_project(request, project_id)
     try:
         await asyncio.to_thread(lance.clear_chunks, project_path)
+    except LeaseConflict:
+        raise
     except Exception as err:  # noqa: BLE001
         raise ApiError(500, str(err)) from err
     return ok({})
@@ -1744,6 +1795,8 @@ async def vector_drop_legacy(request: Request, project_id: str) -> JSONResponse:
     project_path = _vector_project(request, project_id)
     try:
         await asyncio.to_thread(lance.drop_legacy, project_path)
+    except LeaseConflict:
+        raise
     except Exception as err:  # noqa: BLE001
         raise ApiError(500, str(err)) from err
     return ok({})

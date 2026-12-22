@@ -1238,6 +1238,8 @@
     "pdfTooLarge": "Questo PDF è troppo grande per l'anteprima integrata. Aprilo con l'app di sistema."
   },
   "activity": {
+    "workerInboxCorrupt": "L'importazione in background è bloccata da una coda comandi danneggiata.",
+    "workerOffline": "Il processo di importazione in background è offline. Le attività accettate attenderanno la riconnessione.",
     "processing": "Elaborazione: {{title}}",
     "done": "Completato: {{title}}",
     "clearCompleted": "Rimuovi i completati",
@@ -1313,6 +1315,7 @@
     "removeSelectedConfirm": "Rimuovere definitivamente dalla coda le attività di elaborazione interrotte selezionate? Selezione: {{count}}. L\u0027operazione non può essere annullata.",
     "retryFailed": "Riavvia le interrotte",
     "retryFailedTitle": "Riavvia tutte le attività di elaborazione non riuscite e annullate",
+    "retryBlockedByLlm": "Nessun modello di elaborazione utilizzabile è configurato. Imposta prima un modello di elaborazione nelle Impostazioni: la coda riprenderà automaticamente.",
     "rerun": "Rielabora",
     "rerunTitle": "Rielabora: rimetti l'attività in coda",
     "rerunDoneTitle": "Rielabora: elimina le pagine wiki e i vettori generati, poi rielabora",

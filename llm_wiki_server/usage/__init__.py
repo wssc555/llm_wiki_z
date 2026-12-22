@@ -55,6 +55,8 @@ def resolve_usage_db_path(settings: object) -> Path | None:
         data_dir = config.default_app_data_dir()
     if data_dir is None:
         return None
+    if not isinstance(data_dir, (str, Path)):
+        return None
     return Path(data_dir) / USAGE_DB_FILENAME
 
 

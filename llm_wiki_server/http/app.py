@@ -15,6 +15,7 @@ the bundle itself carries no secrets (only loopback ``index.html`` does).
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, Request
@@ -26,15 +27,18 @@ from .. import usage as usage_store
 from ..auth import LoginLockout
 from ..errors import ApiError
 from ..events import EventBus
+from ..ingest_leases import LeaseConflict
+from ..ingest_worker import IngestWorkerManager
 from . import (
     api,
-    auth as auth_routes,
     dialog,
     file_history,
     maintenance,
     security,
     source_import,
 )
+from . import auth as auth_routes
+from . import ingest as ingest_routes
 from . import usage as usage_api
 
 API_PREFIX = api.API_PREFIX
@@ -61,7 +65,9 @@ def _body_limit(method: str, path: str) -> int:
     return api.MAX_BODY_BYTES
 
 
-def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAPI:
+def create_app(
+    settings: config.Settings, bus: EventBus | None = None, *, enable_worker: bool = False
+) -> FastAPI:
     app = FastAPI(
         title="LLM Wiki",
         version=_service_version(),
@@ -74,6 +80,7 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     app.state.api_status = "running"
     app.state.limiter = security.RateLimiter()
     app.state.auth_lockout = LoginLockout()
+    app.state.ingest_worker = IngestWorkerManager(settings, app.state.events)
 
     # Usage log storage lives next to `app-state.json`; initialize eagerly so
     # hooks always have a recorder before the first LLM request arrives.
@@ -82,9 +89,12 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     @app.on_event("startup")
     async def _start_usage_recorder() -> None:
         await usage_store.start_usage()
+        if enable_worker:
+            app.state.ingest_worker.start()
 
     @app.on_event("shutdown")
     async def _stop_usage_recorder() -> None:
+        await asyncio.to_thread(app.state.ingest_worker.stop)
         await usage_store.stop_usage()
 
     @app.middleware("http")
@@ -106,6 +116,13 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
         # token (and even with the kill switch on) or the browser could never
         # set up / unlock the gate. Their own guard is the lockout state machine.
         is_auth_endpoint = path.startswith(f"{API_PREFIX}/auth/")
+        # Worker-internal routes use a per-instance short-lived credential,
+        # never the ordinary API/session token; their handlers validate it.
+        is_worker_endpoint = path.startswith(f"{API_PREFIX}/ingest/worker/") or (
+            method == "GET" and path.endswith("/ingest/commands")
+        ) or path.endswith("/ingest/commands/ack") or path.endswith("/ingest/worker-events") or path.endswith(
+            "/ingest/lease"
+        )
 
         if is_api or is_health:
             declared = request.headers.get("content-length")
@@ -116,12 +133,12 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
             ):
                 return _error(413, "Request body is too large", origin)
 
-            if not is_health and not is_auth_endpoint:
+            if not is_health and not is_auth_endpoint and not is_worker_endpoint:
                 if not config.api_enabled(settings):
                     return _error(
                         503, "API server is disabled in Settings → API Server", origin
                     )
-                if not security.is_authorized(settings, request):
+                if not (security.is_authorized(settings, request) or ingest_routes.worker_token_valid(request)):
                     return _error(401, "Unauthorized", origin)
                 limiter: security.RateLimiter = request.app.state.limiter
                 if limiter.should_limit(path) and not limiter.allow():
@@ -135,7 +152,12 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
             if method not in allowed:
                 return _error(405, "Method not allowed", origin)
 
-        return await call_next(request)
+        try:
+            return await ingest_routes.protect_project_write(request, call_next)
+        except LeaseConflict as err:
+            return _error(409, str(err), origin)
+        except ApiError as err:
+            return _error(err.status, err.message, origin, err.extra)
 
     # `dialog.router` must be registered BEFORE `api.router`: api ends with a
     # `{rest:path}` catch-all that would swallow `/api/v1/dialog/*` into a
@@ -156,6 +178,9 @@ def create_app(settings: config.Settings, bus: EventBus | None = None) -> FastAP
     # Login-gate endpoints (/api/v1/auth/*) likewise — registered before
     # `api.router` so the `{rest:path}` catch-all cannot swallow them.
     app.include_router(auth_routes.router)
+    # Background ingest worker control plane (concrete `/projects/{id:path}/ingest/*`
+    # and `/ingest/worker*` routes) must beat `api.router`'s wildcard too.
+    app.include_router(ingest_routes.router)
     # `api.router` owns the whole `/api/v1/projects/{rest}` namespace: it ends
     # with a wildcard dispatcher that parses the action suffix and delegates to
     # `reviews` / `graph`. Registering those modules' routers here as well would

@@ -71,10 +71,11 @@ export async function listIngestedSourceIdentities(projectPath: string): Promise
   return Object.keys(cache.entries)
 }
 
-async function saveCache(projectPath: string, cache: CacheData): Promise<void> {
+async function saveCache(projectPath: string, cache: CacheData, strict = false): Promise<void> {
   try {
     await writeFile(cachePath(projectPath), JSON.stringify(cache, null, 2))
-  } catch {
+  } catch (error) {
+    if (strict) throw error
     // non-critical
   }
 }
@@ -125,6 +126,7 @@ export async function checkIngestCache(
         )
         return null
       }
+      await readFile(fullPath)
     } catch {
       // If the existence check itself fails, fall back to re-ingest —
       // safer than trusting a stale cache entry.
@@ -155,7 +157,7 @@ export async function saveIngestCache(
     // Record the engine so a later engine switch forces a re-parse.
     ...(activeEngine ? { engine: activeEngine } : {}),
   }
-  await saveCache(projectPath, { entries: newEntries })
+  await saveCache(projectPath, { entries: newEntries }, true)
 }
 
 /**

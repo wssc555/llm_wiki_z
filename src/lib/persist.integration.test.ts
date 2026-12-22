@@ -86,6 +86,14 @@ describe("review persistence — round-trip", () => {
     expect(loaded).toEqual([])
   })
 
+  it("keeps the permissive loader and rejects failures in strict worker reads", async () => {
+    await expect(loadReviewItems(tmp.path, { strict: true })).resolves.toEqual([])
+    await writeFileRaw(`${tmp.path}/.llm-wiki/review.json`, "{broken")
+    expect(await loadReviewItems(tmp.path)).toEqual([])
+    await expect(loadReviewItems(tmp.path, { strict: true })).rejects.toThrow()
+    await expect(readFileRaw(`${tmp.path}/.llm-wiki/review.json`)).resolves.toBe("{broken")
+  })
+
   it("returns empty array when the file is corrupted JSON", async () => {
     await writeFileRaw(`${tmp.path}/.llm-wiki/review.json`, "{not valid json")
     const loaded = await loadReviewItems(tmp.path)

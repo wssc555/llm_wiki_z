@@ -13,7 +13,6 @@ import os
 import stat
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 from llm_wiki_server import auth, config
 from llm_wiki_server.events import EventBus

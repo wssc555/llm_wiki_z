@@ -58,6 +58,7 @@ from urllib.parse import unquote_to_bytes
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from .. import ingest_leases
 from ..errors import ApiError
 
 logger = logging.getLogger(__name__)
@@ -428,6 +429,7 @@ def _raw_items(parsed: Any) -> list:
     return parsed
 
 
+@ingest_leases.project_mutation
 def patch_review_item(
     project_path: Path, review_id: str, resolved: bool, action: str | None
 ) -> bool:
@@ -453,6 +455,7 @@ def patch_review_item(
     return True
 
 
+@ingest_leases.project_mutation
 def delete_review_item(project_path: Path, review_id: str) -> bool:
     path = _review_state_path(project_path)
     parsed = read_raw_review_array(path)
@@ -468,6 +471,7 @@ def delete_review_item(project_path: Path, review_id: str) -> bool:
     return True
 
 
+@ingest_leases.project_mutation
 def resolve_review_items(
     project_path: Path, ids: list[str], action: str | None
 ) -> tuple[list[str], list[str]]:

@@ -1,4 +1,4 @@
-import { writeFile, readFile, createDirectory, listDirectory } from "@/commands/fs"
+import { writeFile, readFile, createDirectory, listDirectory, fileExists } from "@/commands/fs"
 import { normalizeReviewItems, type ReviewItem } from "@/stores/review-store"
 import type { LintItem } from "@/stores/lint-store"
 import type { DisplayMessage, Conversation } from "@/stores/chat-store"
@@ -17,12 +17,17 @@ export async function saveReviewItems(projectPath: string, items: ReviewItem[]):
   await writeFile(`${pp}/.llm-wiki/review.json`, JSON.stringify(items, null, 2))
 }
 
-export async function loadReviewItems(projectPath: string): Promise<ReviewItem[]> {
+export async function loadReviewItems(projectPath: string, options?: { strict?: boolean }): Promise<ReviewItem[]> {
   const pp = normalizePath(projectPath)
   try {
-    const content = await readFile(`${pp}/.llm-wiki/review.json`)
-    return normalizeReviewItems(JSON.parse(content) as ReviewItem[])
-  } catch {
+    const path = `${pp}/.llm-wiki/review.json`
+    if (options?.strict && !await fileExists(path)) return []
+    const content = await readFile(path)
+    const parsed = JSON.parse(content)
+    if (options?.strict && !Array.isArray(parsed)) throw new Error("Invalid persisted review list")
+    return normalizeReviewItems(parsed as ReviewItem[])
+  } catch (error) {
+    if (options?.strict) throw error
     return []
   }
 }

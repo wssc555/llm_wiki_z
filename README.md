@@ -27,6 +27,8 @@
 
 **2026.12.22**
 
+- **Persistent background ingest worker** — ingest execution now runs in a supervised Node.js worker owned by the Python service, so queue processing continues independently of the active browser view. Per-project commands are appended to a durable `.llm-wiki/ingest-commands.jsonl` inbox with idempotency keys, atomic acknowledgements, corruption quarantine, and restart recovery; queue snapshots, task traces, and worker status are relayed through authenticated server endpoints. Project mutation leases and file locks prevent the worker and API from writing the same project concurrently, while scheduled imports are also owned by the worker.
+- **Worker build and runtime integration** — the build now produces a separate `dist-worker/` bundle and audits worker imports; `start.sh` and `start.bat` build or validate both WebUI and worker artifacts and warn when the worker is unavailable. Node.js 20+ is required at runtime for background ingest, and the browser no longer executes queued ingest tasks as a fallback.
 - **Project export now writes to disk server-side** — "Settings → Maintenance → Export Project" no longer triggers a browser download. The server writes the complete project archive directly into an `export/` folder at the application root, with a timestamped name (`{project}.{YYYYMMDD-HHMMSS}.llmwiki.zip`); same-second collisions get a `-2`/`-3` suffix so prior backups are never overwritten. The UI shows the absolute path and offers a button to open the export folder (cross-platform: Windows / macOS / Linux). Archive contents and contract are unchanged (symlinks skipped, hidden processing state preserved), so the file remains directly importable via "Import Project". API change: the export endpoint is now `POST /api/v1/projects/{id}/export-archive` and returns JSON (`{ok, filename, path, directory}`) instead of a zip stream.
 - **Browser-side server folder picker** — headless / cloud installs without tkinter no longer dead-end when a native folder dialog is requested: `openDialog` now falls back to a browser-side picker that navigates the server filesystem through a new `GET /api/v1/dialog/directories` endpoint (resolved path, parent for "up" navigation, sorted subdirectories; Windows drive roots reachable via a virtual `/drives` view). The picker also accepts a manually typed path; the native OS picker still wins whenever tkinter is available.
 - **Project import from the welcome screen** — the welcome screen gains an "Import Project" button that takes a `.llmwiki.zip` archive exported from Settings → Maintenance, asks for a destination folder, uploads it, and opens the imported project. The shared browser file-picker helper was extracted into `src/lib/pick-local-file.ts`.
@@ -474,7 +476,9 @@ Start the local service from the project root; it serves the WebUI at `http://12
 start.bat     # Windows — close the console window to stop
 ```
 
-Both scripts run `npm run build` first (installing dependencies automatically if `node_modules/` is missing), so the WebUI works on first launch. Set `LLM_WIKI_SKIP_BUILD=1` to reuse an existing `dist/` build.
+Both scripts run `npm run build:no-typecheck` first (installing dependencies automatically if `node_modules/` is missing), building the WebUI and the background ingest worker. Set `LLM_WIKI_SKIP_BUILD=1` to reuse existing `dist/` and `dist-worker/` builds.
+
+The Python service supervises `node dist-worker/index.mjs`; keep Node.js installed at runtime, not just during the build. Ingest commands are stored on disk while the worker is offline, and the WebUI does not execute them as a fallback. To rebuild only the worker, run `npm run build:worker`. Research, deduplication, and browser source/clip watchers are not moved to the worker by this change.
 
 ### Chrome Extension
 

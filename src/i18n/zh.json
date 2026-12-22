@@ -1238,6 +1238,8 @@
     "pdfTooLarge": "此 PDF 文件过大，无法在应用内预览。请使用系统应用打开。"
   },
   "activity": {
+    "workerInboxCorrupt": "命令收件箱损坏，后台导入已阻塞。",
+    "workerOffline": "后台导入进程已离线，已接收的任务将等待进程恢复。",
     "processing": "处理中：{{title}}",
     "done": "已完成：{{title}}",
     "clearCompleted": "清除已完成",
@@ -1313,6 +1315,7 @@
     "removeSelectedConfirm": "要将选中的已停止摄取任务从队列中永久移除吗？已选择：{{count}}。移除后无法重新启动。",
     "retryFailed": "重启已停止任务",
     "retryFailedTitle": "重新启动所有失败和已取消的摄取任务",
+    "retryBlockedByLlm": "尚未配置可用的摄取模型。请先在设置中配置摄取模型，配置完成后队列会自动继续处理。",
     "rerun": "重新提取",
     "rerunTitle": "重新提取：重新加入待执行队列",
     "rerunDoneTitle": "重新提取：删除已生成的 wiki 页面与向量数据后重新提取",

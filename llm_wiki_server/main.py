@@ -210,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     from .http import clip, create_app
 
     bus = EventBus()
-    app = create_app(settings, bus)
+    app = create_app(settings, bus, enable_worker=True)
     shutdown_event = asyncio.Event()
     app.state.shutdown_event = shutdown_event
 

@@ -93,6 +93,25 @@ describe("ingest-cache — checkIngestCache", () => {
     const result = await checkIngestCache("/project", "foo.pdf", "hello")
     expect(result).toBeNull()
   })
+
+  it("rejects a cached target replaced by a directory", async () => {
+    const cache = JSON.stringify({ entries: { "foo.pdf": {
+      hash: await hashOf("hello"), timestamp: 0, filesWritten: ["wiki/sources/foo.md"],
+    } } })
+    mockFileExists.mockResolvedValue(true)
+    mockReadFile.mockImplementation(async (path) => {
+      if (path.endsWith("foo.md")) throw new Error("EISDIR")
+      return cache
+    })
+    expect(await checkIngestCache("/project", "foo.pdf", "hello")).toBeNull()
+  })
+
+  it("propagates failure to persist a successful cache commit", async () => {
+    mockReadFile.mockResolvedValue(JSON.stringify({ entries: {} }))
+    mockWriteFile.mockRejectedValueOnce(new Error("cache storage unavailable"))
+    await expect(saveIngestCache("/project", "foo.pdf", "hello", ["wiki/sources/foo.md"]))
+      .rejects.toThrow("cache storage unavailable")
+  })
 })
 
 describe("ingest-cache — engine scoping", () => {

@@ -71,6 +71,24 @@ export async function cascadeDeleteWikiPage(
   projectPath: string,
   pagePath: string,
 ): Promise<void> {
+  await stopIngestBeforeDelete(projectPath)
+  await deleteWikiPageFiles(projectPath, pagePath)
+}
+
+async function stopIngestBeforeDelete(projectPath: string): Promise<void> {
+  const { useWikiStore } = await import("@/stores/wiki-store")
+  const project = useWikiStore.getState().project
+  if (!project) return
+  if (normalizePath(project.path) !== normalizePath(projectPath)) {
+    throw new Error("Open the target project before deleting wiki pages")
+  }
+  const { cancelAllTasks } = await import("@/lib/ingest-queue")
+  // This awaits the worker's durable applied-command checkpoint, after its
+  // active writes drain. An offline worker aborts deletion with a visible error.
+  await cancelAllTasks()
+}
+
+async function deleteWikiPageFiles(projectPath: string, pagePath: string): Promise<void> {
   await deleteFile(pagePath)
   const slug = getFileStem(pagePath)
   const pageId = wikiPageIdFromPath(projectPath, pagePath)
@@ -204,6 +222,7 @@ export async function cascadeDeleteWikiPagesWithRefs(
   pagePaths: readonly string[],
 ): Promise<CascadeDeleteResult> {
   const pp = normalizePath(projectPath)
+  await stopIngestBeforeDelete(pp)
   const result: CascadeDeleteResult = {
     deletedPaths: [],
     rewrittenFiles: 0,
@@ -228,7 +247,7 @@ export async function cascadeDeleteWikiPagesWithRefs(
   // 2. Delete the target files themselves.
   for (const pagePath of pagePaths) {
     try {
-      await cascadeDeleteWikiPage(pp, pagePath)
+      await deleteWikiPageFiles(pp, pagePath)
       result.deletedPaths.push(pagePath)
     } catch (err) {
       console.warn(`[wiki-delete] failed to delete ${pagePath}:`, err)

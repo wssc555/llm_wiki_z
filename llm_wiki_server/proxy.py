@@ -38,9 +38,10 @@ class ProxyConfig:
     @classmethod
     def from_value(cls, value: Any) -> ProxyConfig:
         data = value if isinstance(value, dict) else {}
+        url = data.get("url")
         return cls(
             enabled=bool(data.get("enabled", False)),
-            url=data.get("url") if isinstance(data.get("url"), str) else "",
+            url=url if isinstance(url, str) else "",
             bypass_local=bool(data.get("bypassLocal", True)),
             accept_invalid_certs=bool(data.get("acceptInvalidCerts", False)),
         )

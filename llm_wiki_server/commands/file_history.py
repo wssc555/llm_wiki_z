@@ -78,6 +78,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .. import ingest_leases
+
 __all__ = [
     "DEFAULT_ENTRIES_PER_FILE",
     "MAX_ENTRIES_PER_FILE",
@@ -654,6 +656,7 @@ async def list_file_history(project_path: str, file_path: str) -> list[_Entry]:
     return await asyncio.to_thread(_list_file_history_sync, project_path, file_path)
 
 
+@ingest_leases.project_mutation
 def _restore_file_history_sync(project_path: str, file_path: str, entry_id: str) -> str:
     root, file = _checked_file(project_path, file_path)
     with _HISTORY_LOCK:

@@ -1,0 +1,69 @@
+import { postJson, workerIdentity } from "./client"
+
+interface SharedLease {
+  users: number
+  token: Promise<string>
+  controller: AbortController
+  timer?: ReturnType<typeof setInterval>
+  renewing?: Promise<void>
+  releasing?: Promise<void>
+  failure?: unknown
+}
+
+const leases = new Map<string, SharedLease>()
+
+/** Concurrent tasks share one process-owned project lease, released after the last writer drains. */
+export async function acquireProjectLease(projectId: string) {
+  const endpoint = `/projects/${encodeURIComponent(projectId)}/ingest/lease`
+  let shared = leases.get(projectId)
+  if (shared?.releasing) {
+    await shared.releasing
+    return acquireProjectLease(projectId)
+  }
+  if (!shared) {
+    const identity = workerIdentity()
+    const body = { holder: `ingest-worker:${projectId}`, ttlS: 60, instanceId: identity.instanceId, generation: identity.generation }
+    shared = {
+      users: 0, controller: new AbortController(),
+      token: postJson<{ token: string }>(endpoint, body).then((result) => result.token),
+    }
+    const lease = shared
+    leases.set(projectId, lease)
+    shared.timer = setInterval(() => {
+      if (lease.renewing || lease.failure) return
+      lease.renewing = lease.token.then(async (token) => {
+        const renewed = await postJson<{ token: string }>(endpoint, body)
+        if (renewed.token !== token) throw new Error("Project lease expired during ingest")
+      }).catch((error) => { lease.failure = error; lease.controller.abort() })
+        .finally(() => { lease.renewing = undefined })
+    }, 15_000)
+  }
+  const lease = shared
+  lease.users += 1
+  let token: string
+  try { token = await lease.token }
+  catch (error) {
+    lease.users -= 1
+    if (!lease.users) { clearInterval(lease.timer); leases.delete(projectId) }
+    throw error
+  }
+  let released = false
+  return {
+    token,
+    signal: lease.controller.signal,
+    check() { if (lease.failure) throw lease.failure },
+    async release(): Promise<void> {
+      if (released) return
+      released = true
+      lease.users -= 1
+      if (lease.users) return
+      clearInterval(lease.timer)
+      lease.releasing = (async () => {
+        await lease.renewing
+        try { await postJson(endpoint, { token }, "DELETE") }
+        finally { if (leases.get(projectId) === lease) leases.delete(projectId) }
+      })()
+      await lease.releasing
+    },
+  }
+}

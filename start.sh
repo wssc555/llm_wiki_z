@@ -41,12 +41,18 @@ build_webui() {
       exit 1
     fi
     echo "LLM_WIKI_SKIP_BUILD=1, skipping WebUI build."
+    if [ ! -f dist-worker/index.mjs ]; then
+      echo "Warning: background ingest worker is missing. Run npm run build:worker." >&2
+    fi
     return
   fi
 
   if ! command -v npm >/dev/null 2>&1; then
     if [ -f dist/index.html ]; then
       echo "npm not found; using existing dist/ build." >&2
+      if [ ! -f dist-worker/index.mjs ]; then
+        echo "Warning: background ingest worker is missing; ingest will remain queued." >&2
+      fi
       return
     fi
     echo "npm not found and dist/ is missing. Install Node.js 20+." >&2

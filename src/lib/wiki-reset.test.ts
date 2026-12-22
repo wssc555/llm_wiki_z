@@ -117,6 +117,13 @@ describe("clearProjectWikiData", () => {
       .toBeLessThan(mocks.cascadeDeleteWikiPagesWithRefs.mock.invocationCallOrder[0])
   })
 
+  it("does not touch files when the worker cannot confirm cancellation", async () => {
+    mocks.cancelAllTasks.mockRejectedValue(new Error("worker offline"))
+    await expect(clearProjectWikiData(PROJECT, { projectId: PROJECT_ID })).rejects.toThrow("worker offline")
+    expect(mocks.deleteFile).not.toHaveBeenCalled()
+    expect(mocks.cascadeDeleteWikiPagesWithRefs).not.toHaveBeenCalled()
+  })
+
   it("deletes every page except the append-only log", async () => {
     await clearProjectWikiData(PROJECT, { projectId: PROJECT_ID })
     const [pp, paths] = mocks.cascadeDeleteWikiPagesWithRefs.mock.calls[0]

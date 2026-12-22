@@ -27,6 +27,7 @@
 import { describe, it, expect, vi, beforeAll } from "vitest"
 import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
+import { spawn } from "node:child_process"
 
 // A scriptable `invoke` stub so individual tests can (a) capture what
 // embedPage tries to write to LanceDB, and (b) swap in an in-memory
@@ -34,8 +35,47 @@ import type { AddressInfo } from "node:net"
 // searchByEmbedding end-to-end without a real LanceDB instance.
 const mockInvoke = vi.fn<(cmd: string, args?: unknown) => Promise<unknown>>()
 vi.mock("@/lib/transport", () => ({
-  invoke: (cmd: string, args?: unknown) => mockInvoke(cmd, args),
+  invoke: (cmd: string, args?: unknown) => cmd === "embedding_fetch"
+    ? fetchBackendEmbedding(args)
+    : mockInvoke(cmd, args),
 }))
+
+/** Keep real TCP coverage across the server-owned embedding boundary. */
+function fetchBackendEmbedding(args: unknown): Promise<number[]> {
+  const script = `
+import asyncio
+import json
+import sys
+from llm_wiki_server.commands import page_embedding
+body = json.load(sys.stdin)
+async def main():
+    cfg = page_embedding.coerce_embedding_config(body["cfg"])
+    try:
+        vector = await page_embedding.fetch_embedding_with_retry(
+            body["text"], cfg, body.get("maxRetries", 3), role=body.get("role", "document"))
+        print(json.dumps({"embedding": vector}))
+    except Exception as error:
+        print(json.dumps({"error": str(error)}))
+asyncio.run(main())
+`
+  return new Promise((resolve, reject) => {
+    const child = spawn("uv", ["run", "python", "-c", script], { stdio: ["pipe", "pipe", "pipe"] })
+    let output = ""
+    let errors = ""
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk })
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk })
+    child.on("error", reject)
+    child.on("close", (code) => {
+      if (code !== 0) { reject(new Error(errors || `Embedding backend exited ${code}`)); return }
+      try {
+        const result = JSON.parse(output) as { embedding: number[]; error?: string }
+        if (result.error) reject(new Error(result.error))
+        else resolve(result.embedding)
+      } catch (error) { reject(error) }
+    })
+    child.stdin.end(JSON.stringify(args))
+  })
+}
 
 vi.mock("@/commands/fs", () => ({
   readFile: vi.fn(),
@@ -353,7 +393,7 @@ describe("fetchEmbedding against a fake small-context server (real TCP)", () => 
 
       const err = getLastEmbeddingError()!
       expect(err).toContain("Endpoint rejected input even at 256 chars")
-      expect(err).toContain("Lower Settings → Embedding → Max Chunk Chars")
+      expect(err).toMatch(/Lower Settings (?:→|->) Embedding (?:→|->) Max Chunk Chars/)
     } finally {
       await server.close()
     }

@@ -1,8 +1,8 @@
 /**
  * Live per-task ingest trace store (design doc 需求 1 / §5.1).
  *
- * `ingest.ts` posts boundary marks here while a queue task runs; the task
- * detail panel subscribes and re-renders. Session-scoped by design (Q4): the
+ * Worker trace events update this browser view; the task detail panel
+ * subscribes and re-renders. Session-scoped by design (Q4): the
  * data mirrors `IngestTask` — gone when the app restarts, never persisted.
  */
 import { create } from "zustand"
@@ -210,6 +210,16 @@ export interface IngestTraceRecorder {
   beginSub: (stepId: TraceStepId, subId: TraceSubStepId, label?: string) => void
   endSub: (stepId: TraceStepId, subId: TraceSubStepId) => void
   failSub: (stepId: TraceStepId, subId: TraceSubStepId, error?: string) => void
+}
+
+/** Full snapshots make replay idempotent even after an SSE reconnect. */
+export function replayIngestTraceEvent(payload: Record<string, unknown>): void {
+  const taskId = payload.taskId
+  const trace = payload.trace as TaskTrace | undefined
+  if (typeof taskId !== "string" || !trace || trace.taskId !== taskId || !Array.isArray(trace.steps)) return
+  reasoningBuffer.delete(taskId)
+  bufferedTaskIds.delete(taskId)
+  useTaskTraceStore.setState((state) => ({ traces: { ...state.traces, [taskId]: trace } }))
 }
 
 /**

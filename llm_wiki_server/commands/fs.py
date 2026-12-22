@@ -95,6 +95,8 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
 
+from .. import ingest_leases
+
 __all__ = [
     "apply_text_selection_edit",
     "copy_directory",
@@ -1460,6 +1462,7 @@ async def preprocess_file(path: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+@ingest_leases.filesystem_mutation
 def _write_file_sync(path: str, contents: str) -> None:
     _require_absolute_path("write_file", path)
     p = Path(path)
@@ -1482,6 +1485,7 @@ async def write_file(path: str, contents: str) -> None:
     await asyncio.to_thread(_write_file_sync, path, contents)
 
 
+@ingest_leases.filesystem_mutation
 def _write_file_atomic_sync(path: str, contents: str) -> None:
     _require_absolute_path("write_file_atomic", path)
     p = Path(path)
@@ -1518,6 +1522,7 @@ async def write_file_atomic(path: str, contents: str) -> None:
     await asyncio.to_thread(_write_file_atomic_sync, path, contents)
 
 
+@ingest_leases.filesystem_mutation
 def _write_file_base64_sync(path: str, base64: str) -> None:
     _require_absolute_path("write_file_base64", path)
     try:
@@ -1703,6 +1708,7 @@ async def list_directory(
 # ---------------------------------------------------------------------------
 
 
+@ingest_leases.filesystem_mutation
 def _copy_file_sync(source: str, destination: str) -> None:
     dest = Path(destination)
     try:
@@ -1753,6 +1759,7 @@ def _copy_recursive(source: Path, destination: Path, copied: list[str]) -> None:
         copied.append(_forward_slashes(dest_path))
 
 
+@ingest_leases.filesystem_mutation
 def _copy_directory_sync(source: str, destination: str) -> list[str]:
     src = Path(source)
     dest = Path(destination)
@@ -1799,6 +1806,7 @@ def _remove_path_with_retry(path: str, is_dir: bool) -> None:
     raise last_error if last_error is not None else OSError("delete failed")
 
 
+@ingest_leases.filesystem_mutation
 def _delete_file_sync(path: str) -> None:
     p = Path(path)
     _mark_app_write_path(p)
@@ -1818,6 +1826,7 @@ async def delete_file(path: str) -> None:
     await asyncio.to_thread(_delete_file_sync, path)
 
 
+@ingest_leases.filesystem_mutation
 def _create_directory_sync(path: str) -> None:
     _require_absolute_path("create_directory", path)
     try:

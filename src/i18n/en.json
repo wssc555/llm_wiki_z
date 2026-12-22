@@ -1238,6 +1238,8 @@
     "pdfTooLarge": "This PDF is too large for the in-app preview. Open it with the system app."
   },
   "activity": {
+    "workerInboxCorrupt": "Background ingest is blocked by a damaged command inbox.",
+    "workerOffline": "Background ingest worker is offline. Accepted tasks will wait for it to reconnect.",
     "processing": "Processing: {{title}}",
     "done": "Done: {{title}}",
     "clearCompleted": "Clear completed",
@@ -1313,6 +1315,7 @@
     "removeSelectedConfirm": "Permanently remove the selected stopped ingest tasks from the queue? Selected: {{count}}. Removal cannot be undone.",
     "retryFailed": "Restart stopped",
     "retryFailedTitle": "Restart all failed and cancelled ingest tasks",
+    "retryBlockedByLlm": "No usable ingest model is configured. Set an ingest model in Settings first — the restarted tasks will then run automatically.",
     "rerun": "Re-extract",
     "rerunTitle": "Re-extract: put this task back in the queue",
     "rerunDoneTitle": "Re-extract: delete the generated wiki pages and vectors, then extract again",

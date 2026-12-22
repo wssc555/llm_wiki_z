@@ -142,24 +142,18 @@ export async function clearProjectWikiData(
   // 1. Stop the queue first: a task that finishes after the sweep would write
   //    fresh pages back into the wiki we just emptied.
   if (options.cancelQueue !== false) {
-    try {
-      result.cancelledTasks = await cancelAllTasks()
-    } catch (err) {
-      console.warn("[wiki-reset] failed to cancel ingest tasks:", err)
-    }
+    // Failure (including an offline worker) must stop the reset before files
+    // are touched. Inbox acceptance alone does not mean writes have stopped.
+    result.cancelledTasks = await cancelAllTasks()
     // 1b. Purge stopped tasks as well: a retained cancelled/failed row keeps
     //     its retry button, which would resurrect pages into the clean wiki.
     //     Tasks with a live run are skipped by removeTasks — safe best-effort.
     if (options.dropStoppedTasks !== false) {
-      try {
-        const stoppedIds = getQueue()
-          .filter((task) => task.status === "failed" || task.status === "cancelled")
-          .map((task) => task.id)
-        if (stoppedIds.length > 0) {
-          result.removedStoppedTasks = await removeTasks(stoppedIds)
-        }
-      } catch (err) {
-        console.warn("[wiki-reset] failed to drop stopped ingest tasks:", err)
+      const stoppedIds = getQueue()
+        .filter((task) => task.status === "failed" || task.status === "cancelled")
+        .map((task) => task.id)
+      if (stoppedIds.length > 0) {
+        result.removedStoppedTasks = await removeTasks(stoppedIds)
       }
     }
   }

@@ -5,7 +5,6 @@ as text rather than re-serialized — a round trip would reformat the whole
 file.
 """
 
-import io
 import json
 import re
 from pathlib import Path

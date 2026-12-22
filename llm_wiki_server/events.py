@@ -23,6 +23,12 @@ SSE_HEARTBEAT_INTERVAL = 10.0
 EVENT_FILE_SYNC_CHANGED = "file-sync://changed"
 EVENT_FILE_SYNC_QUEUE_UPDATED = "file-sync://queue-updated"
 
+# Background ingest worker (docs/plans/2026-12-22-background-ingest-worker-design.md §4.4)
+EVENT_INGEST_QUEUE_UPDATED = "ingest://queue-updated"
+EVENT_INGEST_TRACE = "ingest://trace"
+EVENT_INGEST_STATUS = "ingest://status"
+EVENT_SCHEDULED_IMPORT_STATUS = "scheduled-import://status"
+
 
 class EventBus:
     """Fan-out broadcaster usable from both threads and the event loop."""

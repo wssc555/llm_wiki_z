@@ -86,6 +86,7 @@ import json
 import logging
 import time
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Callable,
     Iterable,
@@ -569,7 +570,7 @@ class LlmClient:
         images: Sequence[AgentImage] = (),
         *,
         cancel: asyncio.Event | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         """Yield raw deltas (not trimmed), raising if nothing was produced."""
         provider = self.config.provider
         _raise_if_cancelled(cancel)
@@ -875,7 +876,7 @@ class LlmClient:
         include_model: bool,
         *,
         cancel: asyncio.Event | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         body = self.openai_like_body(system, user, images, include_model, True)
         headers = openai_headers(self.config, url)
         return self._iter_sse(url, headers, body, parse_openai_delta, cancel)
@@ -888,7 +889,7 @@ class LlmClient:
         images: Sequence[AgentImage],
         *,
         cancel: asyncio.Event | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         body = self.anthropic_like_body(system, user, images, True)
         headers = anthropic_headers(self.config, url)
         return self._iter_sse(url, headers, body, parse_anthropic_delta, cancel)
@@ -900,7 +901,7 @@ class LlmClient:
         images: Sequence[AgentImage],
         *,
         cancel: asyncio.Event | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         encoded_model = url_encode_path_segment(self.config.model)
         url = f"{GOOGLE_API_BASE}/{encoded_model}:streamGenerateContent?alt=sse"
         body = self.google_body(system, user, images)
@@ -914,7 +915,7 @@ class LlmClient:
         body: dict[str, Any],
         parse_delta: Callable[[str], str | None],
         cancel: asyncio.Event | None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         """Port of ``collect_sse_text`` as a generator.
 
         The ``async with`` block guarantees that leaving early (error, cancel,

@@ -117,7 +117,7 @@ def start_clip_server(settings: config.Settings) -> bool:
 
 def stop_clip_server() -> None:
     global _server, _thread, _start_attempted, _last_bind_ok
-    server, thread = _server, _thread
+    server = _server
     _server, _thread, _start_attempted, _last_bind_ok = None, None, False, False
     if server is not None:
         server.shutdown()
@@ -350,8 +350,9 @@ def handle_set_projects(body: str) -> None:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            name = item.get("name") if isinstance(item.get("name"), str) else ""
-            path = item.get("path") if isinstance(item.get("path"), str) else ""
+            raw_name, raw_path = item.get("name"), item.get("path")
+            name = raw_name if isinstance(raw_name, str) else ""
+            path = raw_path if isinstance(raw_path, str) else ""
             if path:
                 _all_projects.append([name, path])
     for name, path in seen_projects():
@@ -377,9 +378,10 @@ def handle_clip(body: str) -> str:
     if not isinstance(parsed, dict):
         parsed = {}
 
-    title = parsed.get("title") if isinstance(parsed.get("title"), str) else "Untitled"
-    url = parsed.get("url") if isinstance(parsed.get("url"), str) else ""
-    content = parsed.get("content") if isinstance(parsed.get("content"), str) else ""
+    raw_title, raw_url, raw_content = parsed.get("title"), parsed.get("url"), parsed.get("content")
+    title = raw_title if isinstance(raw_title, str) else "Untitled"
+    url = raw_url if isinstance(raw_url, str) else ""
+    content = raw_content if isinstance(raw_content, str) else ""
 
     project_path_from_body = parsed.get("projectPath")
     project_path = (

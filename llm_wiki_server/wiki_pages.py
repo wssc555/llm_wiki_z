@@ -24,6 +24,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from . import ingest_leases
+
 MAX_WRITE_PAGE_BYTES = 2 * 1024 * 1024
 
 _RESERVED_NAMES = {
@@ -115,6 +117,7 @@ def _atomic_replace(path: Path, payload: bytes) -> None:
         raise
 
 
+@ingest_leases.project_mutation
 def write_wiki_page_verified(
     project_path: str,
     rel_path: str,

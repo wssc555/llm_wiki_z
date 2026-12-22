@@ -77,10 +77,8 @@ export async function resetProjectState(): Promise<void> {
 
   if (queueMod.status === "fulfilled") {
     try {
-      // pauseQueue flushes the active project's state to disk (reverting
-      // any processing task to pending) before clearing in-memory state.
-      // Awaiting is required — the disk write must complete before the
-      // new project's restoreQueue reads its own file.
+      // Compatibility name: detaches only this browser's queue view.
+      // Background execution continues for the outgoing project.
       await queueMod.value.pauseQueue()
     } catch (err) {
       console.warn("[Reset Project State] pauseQueue failed:", err)

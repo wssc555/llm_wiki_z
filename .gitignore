@@ -3,6 +3,7 @@ node_modules/
 
 # Build outputs
 dist/
+dist-worker/
 dist-ssr/
 # Exported project archives (server-side exports land here)
 export/

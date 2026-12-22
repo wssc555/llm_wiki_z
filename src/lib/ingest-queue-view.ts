@@ -1,0 +1,150 @@
+import { listen } from "./transport"
+import { fetchIngestResource } from "./ingest-queue-commands"
+import type { IngestTask } from "./ingest-queue"
+import { useTaskTraceStore, replayIngestTraceEvent } from "@/stores/task-trace-store"
+
+export interface QueueSnapshot {
+  revision: number
+  tasks: IngestTask[]
+  paused?: boolean
+  userPaused?: boolean
+  blockedOnLlmConfig?: boolean
+  workerLimit?: number
+  appliedCommandIds?: string[]
+}
+
+export interface IngestWorkerStatus {
+  workerOnline?: boolean
+  workerUnavailable?: boolean
+  inboxCorrupt?: boolean
+  paused?: boolean
+  blockedOnLlmConfig?: boolean
+  instanceId?: string
+  generation?: number
+  serverInstanceId?: string
+  inbox?: { corrupt?: boolean }
+}
+
+let projectId: string | null = null
+let epoch = 0
+let snapshot: QueueSnapshot = { revision: -1, tasks: [] }
+let status: IngestWorkerStatus = {}
+let timer: ReturnType<typeof setInterval> | undefined
+let unlisteners: Array<() => void> = []
+let refreshInFlight: Promise<void> | undefined
+const listeners = new Set<(tasks: readonly IngestTask[]) => void>()
+
+function notify(): void {
+  for (const listener of listeners) {
+    try { listener(snapshot.tasks.map((task) => ({ ...task }))) }
+    catch (error) { console.warn("[Ingest view] subscriber failed", error) }
+  }
+}
+
+export function getQueueSnapshot(): QueueSnapshot { return snapshot }
+export function getIngestWorkerStatus(): IngestWorkerStatus { return status }
+export function getViewedProjectId(): string | null { return projectId }
+
+export function subscribeQueueSnapshot(listener: (tasks: readonly IngestTask[]) => void): () => void {
+  listeners.add(listener)
+  listener(snapshot.tasks.map((task) => ({ ...task })))
+  return () => { listeners.delete(listener) }
+}
+
+export async function readQueueSnapshot(id: string): Promise<QueueSnapshot> {
+  const result = await fetchIngestResource<{ queue: QueueSnapshot | IngestTask[] }>(id, "queue")
+  const value = result.queue
+  if (Array.isArray(value)) return { revision: 0, tasks: value }
+  return { ...value, revision: value.revision ?? 0, tasks: value.tasks ?? [] }
+}
+
+export async function refreshQueueView(): Promise<void> {
+  if (!projectId) return
+  if (refreshInFlight) return refreshInFlight
+  const id = projectId
+  const started = epoch
+  const operation = (async () => {
+    const [queueResult, statusResult] = await Promise.allSettled([
+      readQueueSnapshot(id),
+      fetchIngestResource<{ status: IngestWorkerStatus }>(id, "status"),
+    ])
+    if (started !== epoch || projectId !== id) return
+    if (statusResult.status === "fulfilled") status = statusResult.value.status
+    else status = { ...status, workerOnline: false }
+    if (queueResult.status === "fulfilled") {
+      const next = queueResult.value
+      if (next.revision >= snapshot.revision) {
+        const nextTasks = next.tasks.filter((task) => !task.projectId || task.projectId === id)
+        const nextIds = new Set(nextTasks.map((task) => task.id))
+        const completed = snapshot.tasks.filter((task) => task.status === "done" && !nextIds.has(task.id))
+        snapshot = { ...next, tasks: [...nextTasks, ...completed] }
+        useTaskTraceStore.getState().retainTasks(new Set(snapshot.tasks.map((task) => task.id)))
+      }
+    }
+    notify()
+    if (queueResult.status === "rejected") throw queueResult.reason
+  })()
+  refreshInFlight = operation
+  try { await operation }
+  finally { if (refreshInFlight === operation) refreshInFlight = undefined }
+}
+
+/** Detaching a browser view has no effect on background execution. */
+export function clearQueueView(): void {
+  epoch++
+  projectId = null
+  if (timer) clearInterval(timer)
+  timer = undefined
+  for (const unlisten of unlisteners) unlisten()
+  unlisteners = []
+  refreshInFlight = undefined
+  snapshot = { revision: -1, tasks: [] }
+  status = {}
+  useTaskTraceStore.getState().clear()
+  notify()
+}
+
+export async function attachQueueView(id: string): Promise<void> {
+  clearQueueView()
+  projectId = id
+  const started = epoch
+  const refresh = () => { void refreshQueueView().catch((error) => console.warn("[Ingest view] refresh failed", error)) }
+  const belongs = (payload: Record<string, unknown>) => started === epoch && payload.projectId === id
+  try {
+    for (const name of ["ingest://queue-updated", "ingest://status", "ingest://trace"]) {
+      const unlisten = await listen<Record<string, unknown>>(name, ({ payload }) => {
+        if (!belongs(payload)) return
+        if (name === "ingest://trace") replayIngestTraceEvent(payload)
+        if (name === "ingest://queue-updated") {
+          const next = (payload.queue ?? payload) as unknown as QueueSnapshot
+          if (Array.isArray(next.tasks) && next.revision >= snapshot.revision) {
+            snapshot = { ...next, tasks: next.tasks.filter((task) => !task.projectId || task.projectId === id) }
+            useTaskTraceStore.getState().retainTasks(new Set(snapshot.tasks.map((task) => task.id)))
+            notify()
+          }
+        }
+        if (name !== "ingest://trace") refresh()
+      })
+      if (started !== epoch) { unlisten(); return }
+      unlisteners.push(unlisten)
+    }
+  } finally {
+    if (started === epoch) timer = setInterval(refresh, 5_000)
+  }
+  if (started === epoch) await refreshQueueView()
+}
+
+/** Wait for worker application, rather than an optimistic local edit. */
+export async function waitForIngestCommand(
+  id: string,
+  commandId: string,
+): Promise<QueueSnapshot> {
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const value = await readQueueSnapshot(id)
+    if (id === projectId) await refreshQueueView()
+    if (value.appliedCommandIds?.includes(commandId)) return value
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
+  throw new Error("The ingest worker has not applied the command; background work may still be active")
+}

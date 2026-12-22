@@ -1,290 +1,197 @@
-/**
- * Tier 4 — real-FS integration tests for ingest queue persistence.
- *
- * Exercises the actual `.llm-wiki/ingest-queue.json` write/read round-trip
- * against Node fs, catching JSON escape / Unicode / directory-creation bugs
- * that memory mocks would miss.
- */
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
-import { realFs, createTempProject, readFileRaw, writeFileRaw, fileExists } from "@/test-helpers/fs-temp"
-import { waitFor, flushIO } from "@/test-helpers/deferred"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { IngestQueueCore, type IngestTask, type QueueSnapshot } from "./ingest-queue-core"
+import { readJsonSafe, writeJsonAtomic } from "./ingest-worker/atomic-json"
+import type { IngestCommand } from "./ingest-worker/protocol"
 
-vi.mock("@/commands/fs", () => realFs)
-
-// Prevent real LLM calls — hang forever so tasks stay in "processing" state
-// where we can inspect the persisted file before success removes them.
-vi.mock("./ingest", () => ({
-  autoIngest: vi.fn(),
-}))
-
-// Sweep is tested separately; stub so drains don't explode
-vi.mock("./sweep-reviews", () => ({
-  sweepResolvedReviews: vi.fn().mockResolvedValue(0),
-}))
-
-// Tests use real filesystem tmp dirs. Each test's `tmp.path` maps from
-// the test's UUID back to that dir via a mutable pointer the setup
-// updates in beforeEach — so getProjectPathById stays in sync with the
-// currently-active test project.
-const TEST_ID_A = "test-id-a"
-const TEST_ID_B = "test-id-b"
-const pathByIdRef: { map: Record<string, string> } = { map: {} }
-vi.mock("@/lib/project-identity", () => ({
-  ensureProjectId: vi.fn(),
-  upsertProjectInfo: vi.fn(),
-  getProjectPathById: vi.fn(async (id: string) => pathByIdRef.map[id] ?? null),
-  getProjectIdByPath: vi.fn(),
-  loadRegistry: vi.fn(),
-}))
-
-import {
-  enqueueIngest,
-  enqueueBatch,
-  clearQueueState,
-  restoreQueue,
-  getQueue,
-} from "./ingest-queue"
-import { autoIngest } from "./ingest"
-import { useWikiStore } from "@/stores/wiki-store"
-
-const mockAutoIngest = vi.mocked(autoIngest)
-
-let tmp: { path: string; cleanup: () => Promise<void> }
+// Real worker persistence replaces the retired browser filesystem mocks. A
+// corrupt file must recover from backup or stop its project after quarantine.
+let directory: string
+let commandId = 0
+const cores: IngestQueueCore[] = []
 
 beforeEach(async () => {
-  clearQueueState()
-  mockAutoIngest.mockReset()
-  // Hang forever so the task stays in "processing" state and the
-  // persisted file isn't cleared by successful-completion.
-  mockAutoIngest.mockImplementation(() => new Promise(() => {}))
-
-  tmp = await createTempProject("ingestqueue")
-  pathByIdRef.map = { [TEST_ID_A]: tmp.path }
-
-  useWikiStore.getState().setLlmConfig({
-    provider: "openai",
-    apiKey: "k",
-    model: "m",
-    ollamaUrl: "",
-    customEndpoint: "",
-    maxContextSize: 128000,
-  })
-
-  // Activate the test project so enqueue / restore guards pass.
-  await restoreQueue(TEST_ID_A, tmp.path)
+  const temporaryRoot = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Temp", "opencode") : tmpdir()
+  directory = await mkdtemp(join(temporaryRoot, "ingest-queue-"))
 })
 
 afterEach(async () => {
-  clearQueueState()
-  await tmp.cleanup()
+  await Promise.all(cores.splice(0).map((core) => core.shutdown()))
+  await rm(directory, { recursive: true, force: true })
 })
 
-async function readQueueFile(): Promise<string> {
-  return readFileRaw(`${tmp.path}/.llm-wiki/ingest-queue.json`)
+function queue(projectId = "project-a", path = directory) {
+  const file = join(path, ".llm-wiki", "ingest-queue.json")
+  const core = new IngestQueueCore({ id: projectId, path }, {
+    persist: (snapshot) => writeJsonAtomic(file, snapshot),
+    canExecute: async () => false,
+    execute: async () => { throw new Error("A blocked persistence fixture must never execute") },
+  })
+  cores.push(core)
+  return { core, file }
 }
 
-async function waitForQueueSnapshot<T>(predicate: (parsed: T) => boolean): Promise<T> {
-  let snapshot: T | null = null
-  await waitFor(async () => {
-    try {
-      const parsed = JSON.parse(await readQueueFile()) as T
-      if (!predicate(parsed)) return false
-      snapshot = parsed
-      return true
-    } catch {
-      return false
-    }
-  })
-  if (snapshot === null) throw new Error("Queue snapshot was not captured")
-  return snapshot
+async function apply(core: IngestQueueCore, command: IngestCommand) {
+  const id = `disk-${++commandId}`
+  await core.applyCommand({ commandId: id, idempotencyKey: id, ts: Date.now(), command })
 }
 
-describe("ingest-queue persistence — write", () => {
-  it("writes .llm-wiki/ingest-queue.json after enqueue", async () => {
-    await enqueueIngest(TEST_ID_A, "raw/sources/a.md")
-    const parsed = await waitForQueueSnapshot<Array<{ sourcePath: string }>>((items) => items.length === 1)
-    expect(parsed[0].sourcePath).toBe("raw/sources/a.md")
+async function enqueue(core: IngestQueueCore, sourcePath: string, folderContext = "") {
+  await apply(core, { type: "enqueue", tasks: [{ sourcePath, folderContext }] })
+}
+
+async function diskSnapshot(file: string): Promise<QueueSnapshot> {
+  return JSON.parse(await readFile(file, "utf8")) as QueueSnapshot
+}
+
+async function restore(core: IngestQueueCore, file: string) {
+  const saved = await readJsonSafe<QueueSnapshot | IngestTask[]>(file)
+  if (saved.error || saved.quarantined) throw new Error(saved.error ?? "Queue snapshot quarantined")
+  core.restore(saved.value)
+  return saved
+}
+
+describe("ingest queue core atomic persistence writes", () => {
+  it("writes the project queue snapshot after enqueue", async () => {
+    const { core, file } = queue()
+    await enqueue(core, "raw/sources/a.md")
+    expect(await diskSnapshot(file)).toMatchObject({ version: 1, projectId: "project-a", revision: 1, tasks: [{ sourcePath: "raw/sources/a.md", status: "pending" }] })
+    expect((await diskSnapshot(file)).appliedCommandIds).toHaveLength(1)
   })
 
-  it("deduplicates repeated pending tasks for the same source", async () => {
-    await enqueueBatch(TEST_ID_A, [
-      { sourcePath: "raw/sources/a.md", folderContext: "" },
-      { sourcePath: `${tmp.path}/raw/sources/a.md`, folderContext: "" },
-    ])
-    const parsed = await waitForQueueSnapshot<Array<{ sourcePath: string }>>((items) => items.length === 1)
-    expect(parsed).toHaveLength(1)
-    expect(parsed[0].sourcePath).toBe("raw/sources/a.md")
+  it("deduplicates repeated pending sources on disk", async () => {
+    const { core, file } = queue()
+    await enqueue(core, "raw/sources/a.md")
+    const id = core.snapshot().tasks[0].id
+    await enqueue(core, "raw/sources/a.md", "updated context")
+    expect((await diskSnapshot(file)).tasks).toMatchObject([{ id, sourcePath: "raw/sources/a.md", folderContext: "updated context" }])
+    expect((await diskSnapshot(file)).tasks).toHaveLength(1)
   })
 
   it("persists Unicode source paths without corruption", async () => {
-    await enqueueBatch(TEST_ID_A, [
-      { sourcePath: "raw/sources/注意力机制.pdf", folderContext: "AI研究 > 论文" },
-      { sourcePath: "raw/日本語.md", folderContext: "" },
-    ])
-    const parsed = await waitForQueueSnapshot<Array<{ sourcePath: string; folderContext: string }>>(
-      (items) => items.length === 2,
-    )
-    const paths = parsed.map((p) => p.sourcePath)
-    expect(paths).toContain("raw/sources/注意力机制.pdf")
-    expect(paths).toContain("raw/日本語.md")
-    expect(parsed.map((p) => p.folderContext)).toContain("AI研究 > 论文")
+    const { core, file } = queue()
+    await enqueue(core, "raw/sources/论文-🚀-日本語.md")
+    expect((await diskSnapshot(file)).tasks[0].sourcePath).toBe("raw/sources/论文-🚀-日本語.md")
   })
 
-  it("auto-creates .llm-wiki/ directory when it doesn't exist", async () => {
-    expect(await fileExists(`${tmp.path}/.llm-wiki`)).toBe(false)
-    await enqueueIngest(TEST_ID_A, "x.md")
-    await waitFor(() => fileExists(`${tmp.path}/.llm-wiki/ingest-queue.json`))
+  it("automatically creates the absent metadata directory and a recoverable backup", async () => {
+    const { core, file } = queue()
+    expect(await readdir(directory)).toEqual([])
+    await enqueue(core, "a.md")
+    expect(await readdir(join(directory, ".llm-wiki"))).toEqual(expect.arrayContaining(["ingest-queue.json", "ingest-queue.json.bak"]))
+    expect(await diskSnapshot(`${file}.bak`)).toEqual(await diskSnapshot(file))
   })
 
-  it("each enqueue updates the persisted JSON in-place", async () => {
-    await enqueueIngest(TEST_ID_A, "first.md")
-    await waitForQueueSnapshot<Array<{ sourcePath: string }>>((items) => items.length === 1)
-
-    await enqueueIngest(TEST_ID_A, "second.md")
-    const arr = await waitForQueueSnapshot<Array<{ sourcePath: string }>>((items) => items.length === 2)
-
-    expect(arr.map((t) => t.sourcePath)).toEqual(
-      expect.arrayContaining(["first.md", "second.md"]),
-    )
+  it("updates the same snapshot file without dropping earlier rows or leaving temporary files", async () => {
+    const { core, file } = queue()
+    await enqueue(core, "a.md")
+    await enqueue(core, "b.md")
+    const saved = await diskSnapshot(file)
+    expect(saved.revision).toBe(2)
+    expect(saved.tasks.map(({ sourcePath }) => sourcePath)).toEqual(["a.md", "b.md"])
+    expect((await readdir(join(directory, ".llm-wiki"))).filter((name) => name.includes(".tmp-"))).toEqual([])
   })
 })
 
-describe("ingest-queue persistence — restore round-trip", () => {
-  it("restoreQueue reads back exactly what enqueue wrote", async () => {
-    await enqueueBatch(TEST_ID_A, [
-      { sourcePath: "a.md", folderContext: "ctx-a" },
-      { sourcePath: "b.md", folderContext: "ctx-b" },
+describe("ingest queue core atomic persistence restoration", () => {
+  it("round-trips exactly the enqueued task snapshot and command receipts", async () => {
+    const original = queue()
+    await enqueue(original.core, "raw/sources/a.md", "context")
+    const loaded = queue()
+    await restore(loaded.core, loaded.file)
+    expect(loaded.core.snapshot()).toEqual(original.core.snapshot())
+  })
+
+  it("restores legacy processing rows as pending while preserving their retry state", async () => {
+    const { core, file } = queue()
+    await writeJsonAtomic(file, [{ id: "interrupted", sourcePath: "a.md", status: "processing", retryCount: 2, retryAt: 123 }])
+    await restore(core, file)
+    expect(core.snapshot().tasks).toMatchObject([{ id: "interrupted", status: "pending", retryCount: 2, retryAt: 123, projectId: "project-a" }])
+  })
+
+  it("preserves failed and cancelled rows without automatically retrying them", async () => {
+    const { core, file } = queue()
+    await writeJsonAtomic(file, [
+      { id: "failed", sourcePath: "a.md", status: "failed", error: "keep failure", retryCount: 3 },
+      { id: "cancelled", sourcePath: "b.md", status: "cancelled", retryCount: 0 },
     ])
-    // Wait for disk state to stabilize
-    await waitFor(async () => {
-      try {
-        return JSON.parse(await readQueueFile()).length === 2
-      } catch {
-        return false
-      }
-    })
-
-    // Simulate app restart: wipe in-memory, restore from disk
-    clearQueueState()
-    expect(getQueue()).toHaveLength(0)
-
-    await restoreQueue(TEST_ID_A, tmp.path)
-    const restored = getQueue()
-    expect(restored).toHaveLength(2)
-    expect(restored.map((t) => t.sourcePath).sort()).toEqual(["a.md", "b.md"])
+    await restore(core, file)
+    await core.kick()
+    expect(core.snapshot().tasks).toMatchObject([{ status: "failed", error: "keep failure", retryCount: 3 }, { status: "cancelled" }])
   })
 
-  it("converts 'processing' back to 'pending' when restoring (interrupted app close)", async () => {
-    const saved = [
-      {
-        id: "ingest-abc",
-        sourcePath: "interrupted.md",
-        folderContext: "",
-        status: "processing",
-        addedAt: 0,
-        error: null,
-        retryCount: 0,
-      },
-    ]
-    await writeFileRaw(
-      `${tmp.path}/.llm-wiki/ingest-queue.json`,
-      JSON.stringify(saved, null, 2),
-    )
-
-    await restoreQueue(TEST_ID_A, tmp.path)
-    await flushIO(2)
-
-    const restored = getQueue()
-    expect(restored).toHaveLength(1)
-    // After restore + kick-off, either still reset to 'pending' or
-    // bumped back into 'processing' as processNext picks it up.
-    expect(["pending", "processing"]).toContain(restored[0].status)
+  it("starts with an empty queue only when no snapshot, backup or quarantine exists", async () => {
+    const { core, file } = queue()
+    expect(await restore(core, file)).toMatchObject({ value: null, recovered: false, quarantined: false })
+    expect(core.snapshot().tasks).toEqual([])
   })
 
-  it("preserves 'failed' status on restore (does NOT auto-retry)", async () => {
-    const saved = [
-      {
-        id: "ingest-x",
-        sourcePath: "broken.md",
-        folderContext: "",
-        status: "failed",
-        addedAt: 0,
-        error: "LLM hit its rate limit",
-        retryCount: 3,
-      },
-    ]
-    await writeFileRaw(
-      `${tmp.path}/.llm-wiki/ingest-queue.json`,
-      JSON.stringify(saved, null, 2),
-    )
-
-    await restoreQueue(TEST_ID_A, tmp.path)
-    const restored = getQueue()
-    expect(restored[0].status).toBe("failed")
-    expect(restored[0].error).toBe("LLM hit its rate limit")
-    expect(restored[0].retryCount).toBe(3)
+  it("recovers a torn main snapshot from its valid atomic backup", async () => {
+    const original = queue()
+    await enqueue(original.core, "raw/sources/recover.md")
+    const expected = original.core.snapshot()
+    await writeFile(original.file, '{"tasks": [', "utf8")
+    const loaded = queue()
+    expect(await restore(loaded.core, loaded.file)).toMatchObject({ recovered: true, quarantined: false })
+    expect(loaded.core.snapshot()).toEqual(expected)
+    expect(await diskSnapshot(loaded.file)).toEqual(expected)
   })
 
-  it("returns empty queue when the file doesn't exist", async () => {
-    await restoreQueue(TEST_ID_A, tmp.path)
-    expect(getQueue()).toEqual([])
+  it("recovers a missing main snapshot from its backup without losing tasks", async () => {
+    const original = queue()
+    await enqueue(original.core, "raw/sources/recover.md")
+    await unlink(original.file)
+    const loaded = queue()
+    expect(await restore(loaded.core, loaded.file)).toMatchObject({ recovered: true, quarantined: false })
+    expect(loaded.core.snapshot()).toEqual(original.core.snapshot())
   })
 
-  it("returns empty queue when the file is corrupted JSON", async () => {
-    await writeFileRaw(
-      `${tmp.path}/.llm-wiki/ingest-queue.json`,
-      "{not valid json at all",
-    )
-    await restoreQueue(TEST_ID_A, tmp.path)
-    expect(getQueue()).toEqual([])
+  it("quarantines corrupt JSON and refuses restoration again on the next restart", async () => {
+    const { core, file } = queue()
+    await enqueue(core, "a.md")
+    await unlink(`${file}.bak`)
+    const corrupt = '{"tasks": ['
+    await writeFile(file, corrupt, "utf8")
+    const before = core.snapshot()
+    await expect(restore(core, file)).rejects.toThrow("quarantined")
+    expect(core.snapshot()).toEqual(before)
+    const quarantine = (await readdir(join(directory, ".llm-wiki"))).find((name) => name.startsWith("ingest-queue.json.corrupt-"))!
+    expect(await readFile(join(directory, ".llm-wiki", quarantine), "utf8")).toBe(corrupt)
+    const restart = queue()
+    await expect(restore(restart.core, restart.file)).rejects.toThrow("remains quarantined")
   })
 
-  it("round-trips Unicode + folder context correctly", async () => {
-    await enqueueBatch(TEST_ID_A, [
-      { sourcePath: "raw/sources/注意力.pdf", folderContext: "研究 > 深度学习" },
-    ])
-    // Verify on-disk state before we blow away memory
-    const onDisk = await waitForQueueSnapshot<Array<{ sourcePath: string; folderContext: string }>>(
-      (items) => items.length === 1,
-    )
-    expect(onDisk[0].sourcePath).toBe("raw/sources/注意力.pdf")
-    expect(onDisk[0].folderContext).toBe("研究 > 深度学习")
+  it("refuses corrupt primary and backup snapshots instead of silently starting empty", async () => {
+    const { core, file } = queue()
+    await enqueue(core, "a.md")
+    await writeFile(file, "invalid main", "utf8")
+    await writeFile(`${file}.bak`, "invalid backup", "utf8")
+    await expect(restore(core, file)).rejects.toThrow("corrupt JSON")
+  })
 
-    clearQueueState()
-    await writeFileRaw(
-      `${tmp.path}/.llm-wiki/ingest-queue.json`,
-      JSON.stringify(onDisk, null, 2),
-    )
-    await restoreQueue(TEST_ID_A, tmp.path)
-
-    const restored = getQueue()
-    expect(restored).toHaveLength(1)
-    expect(restored[0].sourcePath).toBe("raw/sources/注意力.pdf")
-    expect(restored[0].folderContext).toBe("研究 > 深度学习")
+  it("round-trips Unicode paths and folder context together", async () => {
+    const original = queue()
+    await enqueue(original.core, "raw/sources/你好.md", "研究背景\n日本語 / 🚀")
+    const loaded = queue()
+    await restore(loaded.core, loaded.file)
+    expect(loaded.core.snapshot().tasks[0]).toMatchObject({ sourcePath: "raw/sources/你好.md", folderContext: "研究背景\n日本語 / 🚀" })
   })
 })
 
-describe("ingest-queue persistence — cross-project isolation", () => {
-  it("restoreQueue from project A does not leak into project B", async () => {
-    const other = await createTempProject("ingestqueue-other")
-    pathByIdRef.map[TEST_ID_B] = other.path
-    try {
-      // Populate project A
-      await enqueueIngest(TEST_ID_A, "a.md")
-      await waitFor(async () => {
-        try {
-          return JSON.parse(await readQueueFile()).length === 1
-        } catch {
-          return false
-        }
-      })
-      expect(getQueue()).toHaveLength(1)
-
-      // Restore project B (empty) — should see empty queue, not A's
-      await restoreQueue(TEST_ID_B, other.path)
-      expect(getQueue()).toEqual([])
-    } finally {
-      await other.cleanup()
-    }
+describe("ingest queue core real-disk project isolation", () => {
+  it("restores each project's own tasks with no selected-project state", async () => {
+    const a = queue("project-a", join(directory, "a"))
+    const b = queue("project-b", join(directory, "b"))
+    await enqueue(a.core, "only-a.md")
+    await enqueue(b.core, "only-b.md")
+    const restoredA = queue("project-a", join(directory, "a"))
+    const restoredB = queue("project-b", join(directory, "b"))
+    await Promise.all([restore(restoredA.core, restoredA.file), restore(restoredB.core, restoredB.file)])
+    expect(restoredA.core.snapshot().tasks).toMatchObject([{ projectId: "project-a", sourcePath: "only-a.md" }])
+    expect(restoredB.core.snapshot().tasks).toMatchObject([{ projectId: "project-b", sourcePath: "only-b.md" }])
+    expect(restoredA.core.snapshot().tasks).toHaveLength(1)
+    expect(restoredB.core.snapshot().tasks).toHaveLength(1)
   })
 })

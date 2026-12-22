@@ -88,8 +88,8 @@ def _valid_auth_state(value: Any) -> dict[str, Any] | None:
         return None
     if value.get("version") != 1:
         return None
-    for field in ("salt", "hash", "sessionKey"):
-        raw = value.get(field)
+    for field_name in ("salt", "hash", "sessionKey"):
+        raw = value.get(field_name)
         if not isinstance(raw, str) or not raw:
             return None
         try:

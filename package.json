@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --build --pretty",
-    "build": "npm run typecheck && vite build",
-    "build:no-typecheck": "vite build",
+    "build": "npm run typecheck && vite build && npm run build:worker",
+    "build:no-typecheck": "vite build && npm run build:worker",
+    "build:worker": "node scripts/audit-worker-imports.mjs && vite build --config vite.worker.config.ts",
+    "audit:worker": "node scripts/audit-worker-imports.mjs",
     "build:webui": "npm --prefix mcp-server ci && npm run mcp:build && npm run build",
     "preview": "vite preview",
     "test": "npm run test:mocks && npm run test:llm",

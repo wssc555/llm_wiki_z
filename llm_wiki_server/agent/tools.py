@@ -54,6 +54,7 @@ from typing import Any
 
 import httpx
 
+from .. import ingest_leases
 from ..commands import file_history
 from ..commands.fs import read_preprocessed_cache
 from ..wiki_pages import write_wiki_page_verified as _write_page_bytes_verified
@@ -709,6 +710,7 @@ def write_wiki_page_verified(
     }
 
 
+@ingest_leases.project_mutation
 def _write_wiki_page_with_activity(
     project_path: str,
     rel_path: str,
