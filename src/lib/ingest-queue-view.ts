@@ -98,12 +98,15 @@ export async function refreshQueueView(): Promise<void> {
 async function replayTraces(id: string): Promise<void> {
   try {
     const result = await fetchIngestResource<{ traces: Record<string, unknown>[] }>(id, "traces")
-    const live = useTaskTraceStore.getState().traces
     for (const payload of result.traces ?? []) {
-      // Live SSE events may have already delivered a newer snapshot; never
-      // regress a trace that has arrived since the view was attached.
+      // Re-check live state per payload: an SSE event may have delivered a
+      // newer snapshot while this loop was running — never regress it.
       const taskId = payload.taskId
-      if (payload.projectId === id && typeof taskId === "string" && !live[taskId]) {
+      if (
+        payload.projectId === id &&
+        typeof taskId === "string" &&
+        !useTaskTraceStore.getState().traces[taskId]
+      ) {
         replayIngestTraceEvent(payload)
       }
     }

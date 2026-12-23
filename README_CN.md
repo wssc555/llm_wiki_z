@@ -25,12 +25,24 @@
 
 ## 项目变更
 
+**2026.12.23**
+
+- **追踪快照缓存按最后更新时间淘汰** —— 每项目追踪快照缓存（上限 200 个任务）改为按最后更新顺序排列，持续推进中的长任务不会再因更新的已完成任务填满缓存而被最先淘汰。
+- **追踪回放不再覆盖更新的实时状态** —— 队列视图挂载时按每条回放数据重新检查实时追踪 store，回放循环期间经 SSE 到达的更新快照不会被旧快照覆盖。
+
 **2026.12.22**
 
+- **常驻后台摄取 Worker** —— 摄取执行改为由 Python 服务托管的常驻 Node.js Worker 进程完成，队列处理不再依赖当前浏览器视图是否打开。每个项目的命令以幂等键追加写入持久化的 `.llm-wiki/ingest-commands.jsonl` 收件箱，支持原子确认、损坏隔离与重启恢复；队列快照、任务追踪与 Worker 状态通过带鉴权的服务端接口中继。项目变更租约与文件锁避免 Worker 与 API 同时写入同一项目，定时导入同样归属 Worker。
+- **Worker 构建与运行时集成** —— 构建额外产出独立的 `dist-worker/` 产物并审计 Worker 的导入；`start.sh` 与 `start.bat` 会构建或校验 WebUI 与 Worker 两份产物，Worker 缺失时给出告警。后台摄取在运行时需要 Node.js 20+，浏览器不再作为回退执行排队的摄取任务。
 - **项目导出改为服务端写盘** —— 「设置 → 维护 → 导出项目」不再通过浏览器下载，而是由服务端把完整项目归档直接写入应用根目录下的 `export/` 文件夹，文件名带时间戳（`{项目名}.{YYYYMMDD-HHMMSS}.llmwiki.zip`），同名冲突自动追加 `-2`/`-3`，绝不覆盖旧备份。导出后提示文件绝对路径，并可一键打开导出目录（Windows / macOS / Linux 跨平台适配）。归档内容与契约不变（跳过符号链接、保留隐藏处理状态），因此仍可直接用于「导入项目」。接口变更：导出端点由 `GET /api/v1/projects/{id}/export-archive` 改为 `POST`，响应从 zip 流改为 JSON（`{ok, filename, path, directory}`）。
 - **浏览器端服务器文件夹选择器** —— 无图形界面 / 云部署等缺少 tkinter 的环境，在需要原生文件夹对话框时不再直接报错：`openDialog` 现会回退到浏览器端选择器，通过新增的 `GET /api/v1/dialog/directories` 接口浏览服务器文件系统（返回解析后的路径、用于「上一级」导航的父目录、排序后的子目录；Windows 盘符根目录可通过虚拟 `/drives` 视图访问）。该选择器也支持手动输入路径；只要 tkinter 可用，仍优先使用原生系统对话框。
 - **欢迎页导入项目** —— 欢迎页新增「导入项目」按钮：选择「设置 → 维护」导出的 `.llmwiki.zip` 归档，指定导入位置后上传并打开导入的项目。浏览器文件选择辅助函数已提取为公共模块 `src/lib/pick-local-file.ts`。
-- 同步更新多语言文案（en / zh / it / ru），并为目录列表接口新增 HTTP 契约测试。
+- **Wiki 侧边栏批量索引** —— 知识树不再为每个 markdown 页面单独请求 `/fs/text`（大项目下可达数千次）：新增 `GET /api/v1/projects/{id}/wiki/pages-index` 一次返回全部页面路径与 8 KB 头部（frontmatter + 首个标题），跳过 `index.md`、`log.md`、隐藏目录与符号链接，路径统一为正斜杠。
+- **Worker 流量豁免浏览器限流** —— 携带 Worker token 的请求不再计入 `/api/v1` 每秒 120 次的限流窗口，Worker 的文件系统扫描与流水线写入突发不再拖慢摄取任务与定时导入扫描。
+- **摄取追踪快照回填** —— `GET /api/v1/projects/{id}/ingest/traces` 返回每个任务最新的完整追踪快照（仅会话内、驻留内存、每项目上限 200 个任务、Worker 重启即清空），刷新页面即可恢复已在运行任务的步骤记录，无需等待 Worker 的下一次步骤上报。
+- **租约争用不再判定任务失败** —— 项目租约被其他写入方持有（HTTP 409）视为瞬时状态：任务 2.5 秒后重新排队，不消耗 3 次重试额度（连续瞬时重试上限 40 次）；运行中丢失租约时报告根因而非不透明的 abort；定时导入的写操作在 Worker 自己的租约下执行；同步的 `/file-sync/` 全量重扫不再阻塞摄取任务启动。
+- **剪藏桥经由主服务访问** —— 剪藏桥状态改由 `GET /api/v1/health` 上报（`clip.status`、`clip.port`），不再由浏览器探测远程 / HTTPS 部署未公开的 19827 端口；WebUI 与剪藏监听改用同源的 `GET /api/v1/clips/pending`、`POST /api/v1/clips/project`、`POST /api/v1/clips/projects`，不再直接请求 19827。Chrome 扩展本身仍向 19827 端口提交剪藏。欢迎页另新增「导入配置」按钮，复用「设置 → 维护」的配置导入流程。
+- 同步更新多语言文案（en / zh / it / ru），并为目录列表接口与 pages-index 批量接口新增 HTTP 契约测试。
 
 **2026.12.21**
 
@@ -47,7 +59,7 @@
 - **LLM 请求预览（curl）** —— LLM 提供商设置可生成可运行的 curl 命令，与实际发出的请求完全一致（URL、请求头、请求体、流式开关、推理强度与 token 预算）。支持所有 HTTP 提供商（Claude Code / Codex CLI 等本地子进程提供商除外）；提示明文密钥风险，以及开启流式时终端将看到 SSE 事件流。
 - **审核条目一键重建** —— 审核页可对未解决条目进行两阶段复核：先用确定性规则筛除前提已消失的条目（如页面已存在的「缺失页」条目），再用 LLM 对照当前页面内容复核幸存的矛盾 / 重复 / 确认 / 建议条目，并按需更新描述。已解决条目不受影响；支持进度显示、取消、并发与单条失败上报。
 - **任务追踪子步骤** —— 写入阶段细分为带计时的子步骤（旧版摘要检查、逐文件写入、截断文件修复、索引与概览更新、日志更新、来源摘要补写、图片注入、文件树刷新），并在任务面板中以「步骤明细」展示。
-- **start.sh / stop.sh 改进** —— `./start.sh --bg` 通过 nohup 后台运行服务（日志写入 `wiki.log`、PID 写入 `wiki.pid`）；WebUI 仅在源码新于 `dist/` 时重建（`LLM_WIKI_FORCE_BUILD=1` 可强制重建）；新增 `./stop.sh`，支持按 PID、进程名或端口停止服务。
+- **start.sh / stop.sh 改进** —— `./start.sh --bg` 通过 nohup 后台运行服务（日志写入 `wiki.log`、PID 写入 `wiki.pid`）；新增 `./stop.sh`，支持按 PID、进程名或端口停止服务。WebUI 现改为每次启动都重建且跳过类型检查（`LLM_WIKI_SKIP_BUILD=1` 可复用现有 `dist/` 与 `dist-worker/`）；此前「仅在源码新于 `dist/` 时重建」的策略与 `LLM_WIKI_FORCE_BUILD` 已移除。
 - 同步更新多语言文案（en / zh / it / ru），并为以上功能补充大量单元测试。
 
 **2026.12.14**
@@ -84,7 +96,7 @@
 - **Louvain 社区检测** — 自动发现知识聚类，内聚度评分
 - **图谱洞察** — 惊奇连接与知识空白检测，一键触发 Deep Research
 - **向量语义搜索** — 可选的 embedding 检索，基于 LanceDB，支持任意 OpenAI 兼容端点
-- **持久化摄入队列** — 串行处理，崩溃恢复，取消/重试，进度可视化
+- **持久摄取队列** —— 串行处理、崩溃恢复、取消/重试与进度可视化，由常驻后台 Worker 执行，关闭浏览器标签页后仍继续运行
 - **文件夹导入** — 递归导入保留目录结构，文件夹路径作为 LLM 分类上下文
 - **Source 文件夹自动监听** — 检测 `raw/sources/` 的外部变更，并同步触发摄入或删除清理
 - **深度研究** — LLM 智能生成搜索主题，通过 Tavily、SerpApi 或 SearXNG 进行多查询网络搜索，研究结果自动摄入 Wiki
@@ -356,7 +368,7 @@ LLM Wiki 是一个本地服务 + 浏览器 WebUI 的应用，能将你的文档�
 - **Mozilla Readability.js** 精确提取文章内容（去除广告、导航、侧边栏）
 - **Turndown.js** 将 HTML 转换为 Markdown，支持表格
 - **项目选择器** —— 选择剪藏到哪个 Wiki（支持多项目）
-- **本地 HTTP API**（端口 19827，tiny_http）—— 扩展 ↔ 应用通信
+- **本地 HTTP API**（端口 19827，tiny_http）—— 扩展 ↔ 应用通信；WebUI 从 `/api/v1/health` 读取剪藏桥状态，并通过同源的 `/api/v1/clips/*` 接口轮询与配置剪藏桥，因此只有扩展需要能访问 19827 端口
 - **自动摄入** —— 剪藏内容自动触发两步摄入流程
 - **剪藏监听** —— 每 3 秒轮询新剪藏，自动处理
 - **离线预览** —— 即使应用未运行也能显示提取的内容
@@ -474,7 +486,9 @@ uv sync
 start.bat     # Windows —— 关闭控制台窗口停止
 ```
 
-两个脚本都会先执行 `npm run build`（缺少 `node_modules/` 时自动安装依赖），确保首次启动即可使用 WebUI。设置 `LLM_WIKI_SKIP_BUILD=1` 可跳过构建、复用现有 `dist/`。
+两个脚本都会先执行 `npm run build:no-typecheck`（缺少 `node_modules/` 时自动安装依赖），同时构建 WebUI 与后台摄取 Worker。设置 `LLM_WIKI_SKIP_BUILD=1` 可跳过构建、复用现有 `dist/` 与 `dist-worker/`。
+
+Python 服务会托管 `node dist-worker/index.mjs`；因此 Node.js 需在运行时保持安装，而不仅用于构建。Worker 离线期间摄取命令会落盘排队，WebUI 不会作为回退执行这些命令。仅重建 Worker 可执行 `npm run build:worker`。研究、去重以及浏览器端的资料源 / 剪藏监听未迁移到 Worker。
 
 ### Docker 部署
 
@@ -504,9 +518,12 @@ start.bat     # Windows —— 关闭控制台窗口停止
 
 LLM Wiki 内置一个本地 HTTP API（监听 `http://127.0.0.1:19828`，Token 鉴权，仅本机可达），任何外部工具——包括 **Claude Code**、**Codex** 这类 AI Agent，或者任意能发 HTTP 请求的脚本——都可以直接查询你的知识库：
 
-- `GET /api/v1/health` —— 服务状态（无需鉴权）
+- `GET /api/v1/health` —— 服务状态（无需鉴权）；同时以 `clip.status` / `clip.port` 上报网页剪藏桥状态
 - `GET /api/v1/projects` —— 项目列表
 - `GET /api/v1/projects/{id}/files` / `files/content` —— 读取文件树与内容
+- `GET /api/v1/projects/{id}/wiki/pages-index` —— 批量读取全部 Wiki 页面的路径与 8 KB 头部（frontmatter + 首个标题），供侧边栏目录树使用；跳过 `index.md`、`log.md`、隐藏目录与符号链接
+- `GET /api/v1/projects/{id}/ingest/traces` —— 每个任务最新的完整摄取追踪快照，用于会话回填
+- `GET /api/v1/clips/pending`、`POST /api/v1/clips/project`、`POST /api/v1/clips/projects` —— 以同源方式访问网页剪藏桥的待处理队列与项目选择
 - `POST /api/v1/projects/{id}/search` —— **Hybrid 混合检索**（关键词 + 向量），返回 `mode`、`tokenHits`、`vectorHits`，每条结果带 `vectorScore`
 - `POST /api/v1/projects/{id}/chat` —— 非流式 Rust 后端 Agent 聊天接口，返回助手消息、引用、用量和工具事件；支持 Wiki/Source/Web/AnyTXT 检索，`mode: "deep"` 会扩展证据收集范围
 - `GET /api/v1/projects/{id}/graph` —— Wikilinks 知识图谱

@@ -315,6 +315,10 @@ class IngestWorkerManager:
             if isinstance(project_id, str) and isinstance(task_id, str):
                 with self._lock:
                     bucket = self._trace_cache.setdefault(project_id, {})
+                    # Re-insert (pop first) so the dict keeps insertion order by
+                    # last update; plain assignment on an existing key would leave
+                    # an actively-updating trace at the head and get evicted first.
+                    bucket.pop(task_id, None)
                     bucket[task_id] = body
                     # Bound memory across long sessions; keep the newest entries.
                     if len(bucket) > TRACE_CACHE_MAX_TASKS:

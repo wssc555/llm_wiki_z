@@ -249,6 +249,37 @@ def test_trace_snapshots_cached_for_session_rehydration(backend):
     assert client.get("/api/v1/projects/other/ingest/traces", headers=auth).status_code == 404
 
 
+def test_trace_cache_evicts_oldest_updated_not_stale_active_traces(backend):
+    """Re-emit must move a trace to the eviction tail, or a long-running task
+    would be dropped first once newer finished tasks fill the cache."""
+    client, _, _, worker = backend
+    url = "/api/v1/projects/p/ingest/worker-events"
+
+    def emit(task_id: str) -> None:
+        resp = client.post(url, headers=worker, json={
+            "name": "ingest://trace",
+            "payload": {"projectId": "p", "taskId": task_id,
+                        "trace": {"taskId": task_id, "steps": []}},
+        })
+        assert resp.status_code == 200
+
+    # Active task first, then 200 filler tasks; re-emit the active task once.
+    emit("active")
+    for i in range(200):
+        emit(f"filler-{i}")
+    emit("active")
+    # Two more fillers push past the 200 cap: "active" was re-emit-last, so
+    # the two oldest fillers must be evicted and "active" must survive.
+    emit("filler-201")
+    emit("filler-202")
+    auth = {"x-llm-wiki-token": "ordinary-api-token"}
+    ids = {item["taskId"] for item in
+           client.get("/api/v1/projects/p/ingest/traces", headers=auth).json()["traces"]}
+    assert "active" in ids
+    assert "filler-0" not in ids and "filler-1" not in ids
+    assert "filler-202" in ids
+
+
 def test_lease_fences_http_and_direct_agent_writes(backend):
     client, root, _, worker = backend
     auth = {"x-llm-wiki-token": "ordinary-api-token"}

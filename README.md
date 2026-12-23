@@ -25,6 +25,11 @@
 
 ## Project Changes
 
+**2026.12.23**
+
+- **Ingest trace cache evicts by last update** — the per-project trace snapshot cache (200 tasks) now orders entries by their last update, so a long-running task that keeps emitting steps is no longer the first one dropped when newer finished tasks fill the cache.
+- **Trace replay never regresses live state** — attaching the queue view re-checks the live trace store per replayed payload, so a snapshot delivered over SSE while the replay loop is running is never overwritten by an older one.
+
 **2026.12.22**
 
 - **Persistent background ingest worker** — ingest execution now runs in a supervised Node.js worker owned by the Python service, so queue processing continues independently of the active browser view. Per-project commands are appended to a durable `.llm-wiki/ingest-commands.jsonl` inbox with idempotency keys, atomic acknowledgements, corruption quarantine, and restart recovery; queue snapshots, task traces, and worker status are relayed through authenticated server endpoints. Project mutation leases and file locks prevent the worker and API from writing the same project concurrently, while scheduled imports are also owned by the worker.
@@ -32,7 +37,12 @@
 - **Project export now writes to disk server-side** — "Settings → Maintenance → Export Project" no longer triggers a browser download. The server writes the complete project archive directly into an `export/` folder at the application root, with a timestamped name (`{project}.{YYYYMMDD-HHMMSS}.llmwiki.zip`); same-second collisions get a `-2`/`-3` suffix so prior backups are never overwritten. The UI shows the absolute path and offers a button to open the export folder (cross-platform: Windows / macOS / Linux). Archive contents and contract are unchanged (symlinks skipped, hidden processing state preserved), so the file remains directly importable via "Import Project". API change: the export endpoint is now `POST /api/v1/projects/{id}/export-archive` and returns JSON (`{ok, filename, path, directory}`) instead of a zip stream.
 - **Browser-side server folder picker** — headless / cloud installs without tkinter no longer dead-end when a native folder dialog is requested: `openDialog` now falls back to a browser-side picker that navigates the server filesystem through a new `GET /api/v1/dialog/directories` endpoint (resolved path, parent for "up" navigation, sorted subdirectories; Windows drive roots reachable via a virtual `/drives` view). The picker also accepts a manually typed path; the native OS picker still wins whenever tkinter is available.
 - **Project import from the welcome screen** — the welcome screen gains an "Import Project" button that takes a `.llmwiki.zip` archive exported from Settings → Maintenance, asks for a destination folder, uploads it, and opens the imported project. The shared browser file-picker helper was extracted into `src/lib/pick-local-file.ts`.
-- i18n updates (en / zh / it / ru) and new HTTP contract tests for the directory-listing endpoint.
+- **Batched wiki sidebar index** — the knowledge tree no longer issues one `/fs/text` request per markdown page (thousands on large projects): a new `GET /api/v1/projects/{id}/wiki/pages-index` returns every page's path plus an 8 KB head (frontmatter + first heading) in a single response, skipping `index.md`, `log.md`, hidden directories and symlinks, and normalizing paths to forward slashes.
+- **Worker traffic exempt from the browser rate limit** — requests carrying the worker token bypass the 120 req/s `/api/v1` limiter, so worker filesystem scans and pipeline write bursts no longer throttle ingest runs or scheduled-import scans.
+- **Ingest trace rehydration** — `GET /api/v1/projects/{id}/ingest/traces` returns the latest full trace snapshot per task (session-scoped, in memory, capped at 200 tasks per project, cleared on worker restart), so a page refresh restores step records for tasks that are already running instead of waiting for the worker's next step mark.
+- **Lease contention no longer fails tasks** — a project lease held by another writer (HTTP 409) is treated as transient: the task requeues after 2.5 s without consuming its 3-retry budget (40 consecutive transient retries at most), a lease lost mid-run reports its root cause instead of an opaque abort, scheduled-import writes run under the worker's own lease, and synchronous `/file-sync/` rescans no longer fence ingest task starts.
+- **Remote clip bridge through the main service** — clip bridge state is now reported by `GET /api/v1/health` (`clip.status`, `clip.port`) instead of a browser probe of port 19827, which remote / HTTPS deployments do not publish; the WebUI and the clip watcher use the same-origin `GET /api/v1/clips/pending`, `POST /api/v1/clips/project` and `POST /api/v1/clips/projects` endpoints instead of fetching port 19827 directly. The Chrome extension itself still posts to port 19827. The welcome screen also gains an "Import Config" button that reuses the Settings → Maintenance flow.
+- i18n updates (en / zh / it / ru) and new HTTP contract tests for the directory-listing endpoint and the pages-index batch endpoint.
 
 **2026.12.21**
 
@@ -49,7 +59,7 @@
 - **LLM request preview (curl)** — the LLM provider settings can generate a runnable curl command that mirrors the exact request the runtime would send (URL, headers, body, streaming mode, reasoning and token budget). Works for all HTTP providers (local-subprocess providers like Claude Code / Codex CLI are excluded); warns about plaintext credentials and about SSE output when streaming is on.
 - **One-click review rebuild** — the review page can re-audit pending items in two stages: deterministic rules first prune items whose premise has disappeared (e.g. a missing-page item whose page now exists), then an LLM audits the surviving contradiction / duplicate / confirm / suggestion items against current page contents and updates descriptions where needed. Resolved items are left untouched; supports progress, cancellation, concurrency and per-item failure reporting.
 - **Task trace sub-steps** — the write phase is broken into timed sub-steps (legacy-summary migration, per-file writes, truncated-file repair, index / overview updates, log update, source summaries, image injection, file-tree refresh), shown as a step-detail list in the task panel.
-- **start.sh / stop.sh improvements** — `./start.sh --bg` runs the service in the background via nohup (logs to `wiki.log`, PID to `wiki.pid`); the WebUI is rebuilt only when sources are newer than `dist/` (`LLM_WIKI_FORCE_BUILD=1` forces a rebuild); a new `./stop.sh` stops the service by PID, process name or port.
+- **start.sh / stop.sh improvements** — `./start.sh --bg` runs the service in the background via nohup (logs to `wiki.log`, PID to `wiki.pid`); a new `./stop.sh` stops the service by PID, process name or port. The WebUI is now rebuilt on every start without a typecheck pass (`LLM_WIKI_SKIP_BUILD=1` reuses an existing `dist/` and `dist-worker/`); the earlier "rebuild only when sources are newer than `dist/`" policy and `LLM_WIKI_FORCE_BUILD` are gone.
 - i18n updates (en / zh / it / ru) and extensive new unit tests for the above.
 
 **2026.12.14**
@@ -86,7 +96,7 @@
 - **Louvain Community Detection** — automatic knowledge cluster discovery with cohesion scoring
 - **Graph Insights** — surprising connections and knowledge gaps with one-click Deep Research
 - **Vector Semantic Search** — optional embedding-based retrieval via LanceDB, supports any OpenAI-compatible endpoint
-- **Persistent Ingest Queue** — serial processing with crash recovery, cancel, retry, and progress visualization
+- **Persistent Ingest Queue** — serial processing with crash recovery, cancel, retry, and progress visualization, executed by a supervised background worker that keeps running when the browser tab is closed
 - **Folder Import** — recursive folder import preserving directory structure, folder context as LLM classification hint
 - **Source Folder Auto-Watch** — detects external changes in `raw/sources/` and keeps ingest/delete cleanup in sync
 - **Deep Research** — LLM-optimized search topics, multi-query web search via Tavily, SerpApi, or SearXNG, auto-ingest results into wiki
@@ -358,7 +368,7 @@ The original mentions Obsidian Web Clipper. We built a **dedicated Chrome Extens
 - **Mozilla Readability.js** for accurate article extraction (strips ads, nav, sidebars)
 - **Turndown.js** for HTML → Markdown conversion with table support
 - **Project picker** — choose which wiki to clip into (supports multi-project)
-- **Local HTTP API** (port 19827, tiny_http) — Extension ↔ App communication
+- **Local HTTP API** (port 19827, tiny_http) — Extension ↔ App communication; the WebUI reads bridge state from `/api/v1/health` and polls / configures the bridge through the same-origin `/api/v1/clips/*` endpoints, so only the extension needs port 19827 reachable
 - **Auto-ingest** — clipped content automatically triggers the two-step ingest pipeline
 - **Clip watcher** — polls every 3 seconds for new clips, processes automatically
 - **Offline preview** — shows extracted content even when app is not running
@@ -504,9 +514,12 @@ The Python service supervises `node dist-worker/index.mjs`; keep Node.js install
 
 LLM Wiki ships a built-in local HTTP API at `http://127.0.0.1:19828` (token-protected, `127.0.0.1`-only) so external tools — including AI agents like **Claude Code**, **Codex**, or any HTTP-capable script — can query your wiki:
 
-- `GET /api/v1/health` — server status (no auth)
+- `GET /api/v1/health` — server status (no auth); also reports the Web Clipper bridge as `clip.status` / `clip.port`
 - `GET /api/v1/projects` — list projects
 - `GET /api/v1/projects/{id}/files` / `files/content` — read files and content
+- `GET /api/v1/projects/{id}/wiki/pages-index` — batch-read every wiki page's path and an 8 KB head (frontmatter + first heading) for the sidebar tree; skips `index.md`, `log.md`, hidden directories and symlinks
+- `GET /api/v1/projects/{id}/ingest/traces` — latest full ingest trace snapshot per task for session rehydration
+- `GET /api/v1/clips/pending`, `POST /api/v1/clips/project`, `POST /api/v1/clips/projects` — same-origin access to the Web Clipper bridge's pending queue and project selection
 - `GET /api/v1/projects/{id}/reviews?status=unresolved` — export Review tab items for wiki maintenance (`status`: `unresolved`, `resolved`, or `all`; optional `type` and `limit`)
 - `PATCH /api/v1/projects/{id}/reviews/{reviewId}` — update one Review item (JSON body `{ "resolved": true, "action": "label" }`; `resolved` defaults to true, pass false to reopen)
 - `POST /api/v1/projects/{id}/reviews/resolve` — bulk-resolve Review items (JSON body `{ "ids": [...], "action": "label" }`), returns `{ resolved, notFound, count }`; the Review tab's Refresh button re-reads the result from disk

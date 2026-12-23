@@ -25,6 +25,27 @@
 
 ## 프로젝트 변경 사항
 
+**2026.12.23**
+
+- **트레이스 스냅샷 캐시를 마지막 갱신 순서로 퇴거** — 프로젝트별 트레이스 스냅샷 캐시(최대 200개 작업)가 마지막 갱신 순서로 정렬되어, 계속 갱신되는 장시간 작업이 최신 완료 작업으로 캐시가 가득 찼을 때 가장 먼저 삭제되지 않습니다.
+- **트레이스 재생이 최신 실시간 상태를 덮어쓰지 않음** — 큐 뷰를 다시 연결할 때 재생되는 페이로드마다 실시간 트레이스 스토어를 다시 확인하므로, 재생 루프 도중 SSE로 도착한 최신 스냅샷이 오래된 값으로 덮어써지지 않습니다.
+
+**2026.12.22**
+
+- **상주 백그라운드 인제스트 Worker** — 인제스트 실행이 Python 서비스가 관리하는 상주 Node.js Worker로 이동하여, 브라우저 화면과 무관하게 큐 처리가 계속됩니다. 프로젝트별 명령은 멱등 키와 함께 영속적인 `.llm-wiki/ingest-commands.jsonl` 인박스에 추가되며, 원자적 ack, 손상 격리, 재시작 복구를 지원합니다. 큐 스냅샷, 작업 트레이스, Worker 상태는 인증된 서버 엔드포인트를 통해 중계됩니다. 프로젝트 변경 리스와 파일 잠금으로 Worker와 API의 동시 쓰기를 방지하며, 예약 가져오기도 Worker가 담당합니다.
+- **Worker 빌드 및 런타임 통합** — 빌드가 별도의 `dist-worker/` 번들을 생성하고 Worker 임포트를 감사합니다. `start.sh`와 `start.bat`은 WebUI와 Worker 산출물을 모두 빌드/검증하며 Worker가 없으면 경고합니다. 백그라운드 인제스트에는 런타임에도 Node.js 20+가 필요하며, 브라우저는 폴백으로 대기 중인 인제스트 작업을 실행하지 않습니다.
+- **프로젝트 내보내기를 서버 측 디스크 기록으로 변경** — "설정 → 유지 관리 → 프로젝트 내보내기"가 더 이상 브라우저 다운로드를 사용하지 않고, 서버가 전체 프로젝트 아카이브를 앱 루트의 `export/` 폴더에 직접 기록합니다(파일명 `{project}.{YYYYMMDD-HHMMSS}.llmwiki.zip`, 같은 초 충돌 시 `-2`/`-3` 접미사로 기존 백업을 덮어쓰지 않음). UI는 절대 경로를 표시하고 폴더 열기 버튼을 제공합니다(Windows / macOS / Linux). 아카이브 내용과 계약은 그대로이며(심볼릭 링크 건너뜀, 숨김 처리 상태 보존) "프로젝트 가져오기"로 바로 사용할 수 있습니다. API 변경: 내보내기 엔드포인트는 `POST /api/v1/projects/{id}/export-archive`이며 zip 스트림 대신 JSON(`{ok, filename, path, directory}`)을 반환합니다.
+- **브라우저 측 서버 폴더 선택기** — tkinter가 없는 헤드리스/클라우드 환경에서도 네이티브 폴더 대화상자 요청이 막히지 않습니다: `openDialog`가 새 `GET /api/v1/dialog/directories` 엔드포인트로 서버 파일 시스템을 탐색하는 브라우저 측 선택기로 폴백합니다(해석된 경로, "위로" 이동용 상위 디렉터리, 정렬된 하위 디렉터리 반환; Windows 드라이브 루트는 가상 `/drives` 뷰로 접근). 경로 직접 입력도 지원하며, tkinter를 사용할 수 있으면 네이티브 대화상자가 우선합니다.
+- **환영 화면에서 프로젝트 가져오기** — 환영 화면에 "프로젝트 가져오기" 버튼이 추가되어, "설정 → 유지 관리"에서 내보낸 `.llmwiki.zip` 아카이브를 선택하고 대상 폴더를 지정해 업로드하면 가져온 프로젝트를 엽니다. 공용 파일 선택 헬퍼는 `src/lib/pick-local-file.ts`로 분리했습니다.
+- **Wiki 사이드바 배치 인덱스** — 지식 트리가 markdown 페이지마다 `/fs/text` 요청을 보내지 않고(대규모 프로젝트에서는 수천 건), 새 `GET /api/v1/projects/{id}/wiki/pages-index`가 모든 페이지의 경로와 8KB 앞부분(frontmatter + 첫 제목)을 한 번에 반환합니다. `index.md`, `log.md`, 숨김 디렉터리, 심볼릭 링크는 제외하고 경로는 슬래시로 정규화합니다.
+- **Worker 트래픽 레이트 리밋 면제** — Worker 토큰을 가진 요청은 `/api/v1`의 초당 120회 제한에서 제외되어, Worker의 파일 시스템 스캔과 파이프라인 쓰기 버스트가 인제스트 실행과 예약 가져오기 스캔을 늦추지 않습니다.
+- **인제스트 트레이스 복원** — `GET /api/v1/projects/{id}/ingest/traces`가 작업별 최신 전체 트레이스 스냅샷을 반환합니다(세션 한정, 메모리 보관, 프로젝트당 최대 200개 작업, Worker 재시작 시 초기화). 페이지를 새로고침해도 Worker의 다음 단계 보고를 기다리지 않고 실행 중 작업의 단계 기록을 복원합니다.
+- **리스 경합으로 작업이 실패하지 않음** — 다른 쓰기 주체가 프로젝트 리스를 보유한 상태(HTTP 409)는 일시적 오류로 취급되어, 작업은 2.5초 후 재큐잉되고 3회 재시도 예산을 소모하지 않습니다(연속 일시적 재시도 최대 40회). 실행 중 리스를 잃으면 불투명한 abort 대신 근본 원인을 보고하고, 예약 가져오기 쓰기는 Worker 자신의 리스에서 실행되며, 동기식 `/file-sync/` 재스캔이 인제스트 작업 시작을 막지 않습니다.
+- **메인 서비스를 통한 원격 클립 브리지** — 클립 브리지 상태를 `GET /api/v1/health`(`clip.status`, `clip.port`)가 보고하며, 원격/HTTPS 배포에서 공개되지 않는 포트 19827을 브라우저가 직접 탐색하지 않습니다. WebUI와 클립 워처는 동일 출처의 `GET /api/v1/clips/pending`, `POST /api/v1/clips/project`, `POST /api/v1/clips/projects`를 사용합니다(Chrome 확장 자체는 여전히 포트 19827로 전송). 환영 화면에는 "설정 가져오기" 버튼도 추가되어 "설정 → 유지 관리" 흐름을 재사용합니다.
+- i18n 업데이트(en / zh / it / ru) 및 디렉터리 목록·pages-index 배치 엔드포인트 HTTP 계약 테스트 추가.
+
+**2026.12.12**
+
 - **Tauri 데스크톱 앱 제거** — 데스크톱 설치 프로그램은 더 이상 제공하지 않습니다. `start.bat`(Windows) 또는 `start.sh`(macOS/Linux)로 로컬 서비스를 실행한 뒤 브라우저에서 WebUI를 엽니다.
 - **멀티 엔진 PDF 파싱** — 기존의 "MinerU PDF" 설정이 통합된 **"PDF 파싱 엔진"** 셀렉터로 업그레이드되었습니다: Docling, Marker, PaddleOCR(PP-StructureV3), PyMuPDF, pdfmux 5가지 엔진이 추가되어 내장 pdfium 및 MinerU와 함께 총 7가지를 선택할 수 있습니다. 모델 원클릭 다운로드(중국 미러 또는 공식 소스)와 엔진별 인제스트 캐시를 지원합니다. 기본 엔진은 여전히 **pdfium**입니다.
 - 그 외 변경 사항은 모두 버그 수정과 UI 개선입니다.
@@ -327,7 +348,7 @@ LLM Wiki는 문서를 자동으로 정리되고 서로 연결된 지식 베이�
 - **Mozilla Readability.js**로 정확한 article extraction 수행(광고, nav, sidebar 제거)
 - table 지원이 있는 **Turndown.js**로 HTML → Markdown 변환
 - **Project picker** — clip할 Wiki 프로젝트 선택(다중 프로젝트 지원)
-- **Local HTTP API**(port 19827, tiny_http) — Extension ↔ App 통신
+- **Local HTTP API**(port 19827, tiny_http) — Extension ↔ App 통신. WebUI는 브리지 상태를 `/api/v1/health`에서 읽고 동일 출처의 `/api/v1/clips/*`로 폴링과 설정을 하므로, 포트 19827에 접근할 수 있어야 하는 것은 확장뿐입니다
 - **자동 인제스트** — clip된 콘텐츠가 자동으로 2단계 인제스트 파이프라인을 실행합니다
 - **Clip watcher** — 3초마다 새 clip을 polling하고 자동 처리합니다
 - **Offline preview** — 앱이 실행 중이 아니어도 추출된 콘텐츠를 표시합니다
@@ -444,7 +465,9 @@ uv sync
 start.bat     # Windows — 콘솔 창을 닫으면 종료
 ```
 
-두 스크립트 모두 먼저 `npm run build`를 실행합니다(`node_modules/`가 없으면 의존성을 자동 설치하므로 첫 실행부터 WebUI를 사용할 수 있습니다). 기존 `dist/`를 재사용하려면 `LLM_WIKI_SKIP_BUILD=1`을 설정하세요.
+두 스크립트 모두 먼저 `npm run build:no-typecheck`를 실행합니다(`node_modules/`가 없으면 의존성을 자동 설치). WebUI와 백그라운드 인제스트 Worker를 모두 빌드합니다. 기존 `dist/`와 `dist-worker/`를 재사용하려면 `LLM_WIKI_SKIP_BUILD=1`을 설정하세요.
+
+Python 서비스가 `node dist-worker/index.mjs`를 관리하므로, Node.js는 빌드뿐 아니라 런타임에도 설치되어 있어야 합니다. Worker가 오프라인인 동안 인제스트 명령은 디스크에 보관되며, WebUI는 폴백으로 실행하지 않습니다. Worker만 다시 빌드하려면 `npm run build:worker`를 실행하세요. 리서치, 중복 제거, 브라우저 측 소스/클립 감시는 Worker로 이동하지 않았습니다.
 
 ### Chrome Extension
 
