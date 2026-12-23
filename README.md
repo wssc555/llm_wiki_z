@@ -27,6 +27,14 @@
 
 **2026.12.23**
 
+- **Proxy SSRF guard hardened** — `/api/v1/proxy` now resolves the upstream host and rejects loopback, private, reserved, link-local and multicast addresses (previously only link-local was blocked), allows only http/https, and disables redirects so they cannot bypass the check; a new `proxyAllowPrivate` setting (hand-edited in apiConfig) opts in for local LLM endpoints, and the trusted background worker keeps its access.
+- **Stricter anonymous access** — with "allow unauthenticated reads" enabled, `GET /state` no longer exposes the API token, and every write request (PUT/POST/DELETE except a small set of read POSTs) now requires the token.
+- **State API: explicit deletes** — `PUT /state` no longer honors a whole-document `replace` flag; deletions travel as a `deletes` key list, so concurrent tabs can never clobber each other with a stale snapshot.
+- **Body-size limits for every request** — all endpoints read request bodies through a shared limited reader, so an oversized upload is rejected with 413 before being buffered.
+- **Blocking work off the event loop** — chat preparation/persistence, page writes, graph loading, review updates, PDF/embedding status polling and file-sync status now run in worker threads, so the UI stays responsive during big reads; code that mutates a project on the event loop logs a warning.
+- **Scheduled import no longer deletes on uncertainty** — a source that becomes excluded or oversized keeps its imported mirror (with a status warning); the mirror is deleted only after the source is confirmed gone (404). A 401/auth hiccup or stat failure keeps the record, and transport errors now carry their HTTP status so 404s are told apart from auth failures.
+- **SSE listener leak fixes** — re-attaching to the same event name no longer stacks duplicate handlers, listeners are removed when the last subscriber leaves, and agent streams always release the reader.
+- **Frontend test suite & CI** — new component/store tests run with happy-dom via `npm run test:mocks`; CI builds the background worker and runs the worker e2e suite, failing when artifacts are missing instead of silently skipping.
 - **Atomic model downloads** — local embedding models download into a temporary directory and swap into place atomically under a lock; failures and cancellations clean up the temp files and roll back, leaving no half-written model directories.
 - **transformers v5 compatibility fix** — re-adds the `get_extended_attention_mask` helper removed in transformers 5 for nomic-embed-text's remote modeling code, fixing the "test connection" error; missing-dependency errors from custom modeling code now point at `uv sync`, and `einops` was added as a dependency.
 - **Cancellable PDF engine downloads** — a watchdog thread terminates the download subprocess as soon as cancel is requested, and PaddleOCR / Docling check at phase boundaries, so cancelled downloads no longer silently finish writing to disk.
