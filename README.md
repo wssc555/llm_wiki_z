@@ -27,55 +27,50 @@
 
 **2026.12.23**
 
-- **Ingest trace cache evicts by last update** — the per-project trace snapshot cache (200 tasks) now orders entries by their last update, so a long-running task that keeps emitting steps is no longer the first one dropped when newer finished tasks fill the cache.
-- **Trace replay never regresses live state** — attaching the queue view re-checks the live trace store per replayed payload, so a snapshot delivered over SSE while the replay loop is running is never overwritten by an older one.
+- **Ingest trace fixes** — cached trace snapshots are evicted by last update, and replaying them never overwrites newer live state.
 
 **2026.12.22**
 
-- **Persistent background ingest worker** — ingest execution now runs in a supervised Node.js worker owned by the Python service, so queue processing continues independently of the active browser view. Per-project commands are appended to a durable `.llm-wiki/ingest-commands.jsonl` inbox with idempotency keys, atomic acknowledgements, corruption quarantine, and restart recovery; queue snapshots, task traces, and worker status are relayed through authenticated server endpoints. Project mutation leases and file locks prevent the worker and API from writing the same project concurrently, while scheduled imports are also owned by the worker.
-- **Worker build and runtime integration** — the build now produces a separate `dist-worker/` bundle and audits worker imports; `start.sh` and `start.bat` build or validate both WebUI and worker artifacts and warn when the worker is unavailable. Node.js 20+ is required at runtime for background ingest, and the browser no longer executes queued ingest tasks as a fallback.
-- **Project export now writes to disk server-side** — "Settings → Maintenance → Export Project" no longer triggers a browser download. The server writes the complete project archive directly into an `export/` folder at the application root, with a timestamped name (`{project}.{YYYYMMDD-HHMMSS}.llmwiki.zip`); same-second collisions get a `-2`/`-3` suffix so prior backups are never overwritten. The UI shows the absolute path and offers a button to open the export folder (cross-platform: Windows / macOS / Linux). Archive contents and contract are unchanged (symlinks skipped, hidden processing state preserved), so the file remains directly importable via "Import Project". API change: the export endpoint is now `POST /api/v1/projects/{id}/export-archive` and returns JSON (`{ok, filename, path, directory}`) instead of a zip stream.
-- **Browser-side server folder picker** — headless / cloud installs without tkinter no longer dead-end when a native folder dialog is requested: `openDialog` now falls back to a browser-side picker that navigates the server filesystem through a new `GET /api/v1/dialog/directories` endpoint (resolved path, parent for "up" navigation, sorted subdirectories; Windows drive roots reachable via a virtual `/drives` view). The picker also accepts a manually typed path; the native OS picker still wins whenever tkinter is available.
-- **Project import from the welcome screen** — the welcome screen gains an "Import Project" button that takes a `.llmwiki.zip` archive exported from Settings → Maintenance, asks for a destination folder, uploads it, and opens the imported project. The shared browser file-picker helper was extracted into `src/lib/pick-local-file.ts`.
-- **Batched wiki sidebar index** — the knowledge tree no longer issues one `/fs/text` request per markdown page (thousands on large projects): a new `GET /api/v1/projects/{id}/wiki/pages-index` returns every page's path plus an 8 KB head (frontmatter + first heading) in a single response, skipping `index.md`, `log.md`, hidden directories and symlinks, and normalizing paths to forward slashes.
-- **Worker traffic exempt from the browser rate limit** — requests carrying the worker token bypass the 120 req/s `/api/v1` limiter, so worker filesystem scans and pipeline write bursts no longer throttle ingest runs or scheduled-import scans.
-- **Ingest trace rehydration** — `GET /api/v1/projects/{id}/ingest/traces` returns the latest full trace snapshot per task (session-scoped, in memory, capped at 200 tasks per project, cleared on worker restart), so a page refresh restores step records for tasks that are already running instead of waiting for the worker's next step mark.
-- **Lease contention no longer fails tasks** — a project lease held by another writer (HTTP 409) is treated as transient: the task requeues after 2.5 s without consuming its 3-retry budget (40 consecutive transient retries at most), a lease lost mid-run reports its root cause instead of an opaque abort, scheduled-import writes run under the worker's own lease, and synchronous `/file-sync/` rescans no longer fence ingest task starts.
-- **Remote clip bridge through the main service** — clip bridge state is now reported by `GET /api/v1/health` (`clip.status`, `clip.port`) instead of a browser probe of port 19827, which remote / HTTPS deployments do not publish; the WebUI and the clip watcher use the same-origin `GET /api/v1/clips/pending`, `POST /api/v1/clips/project` and `POST /api/v1/clips/projects` endpoints instead of fetching port 19827 directly. The Chrome extension itself still posts to port 19827. The welcome screen also gains an "Import Config" button that reuses the Settings → Maintenance flow.
-- i18n updates (en / zh / it / ru) and new HTTP contract tests for the directory-listing endpoint and the pages-index batch endpoint.
+- **Persistent background ingest worker** — ingest runs in a supervised Node.js worker, so the queue keeps processing with the browser closed.
+- **Worker build and runtime** — the build ships a separate `dist-worker/` bundle that the Python service supervises, making Node.js 20+ a runtime requirement.
+- **Server-side project export** — project archives are written to `export/` at the app root instead of downloaded through the browser.
+- **Browser-side server folder picker** — folder dialogs fall back to a browser picker that browses the server filesystem when tkinter is unavailable.
+- **Welcome-screen import** — the welcome screen can import a project archive or an app config file.
+- **Batched wiki sidebar index** — the sidebar tree loads page metadata in one request instead of one per markdown file.
+- **Worker traffic exempt from rate limiting** — worker requests bypass the browser's 120 req/s limiter.
+- **Ingest trace rehydration** — refreshing the page restores step records for tasks that are already running.
+- **Lease contention retries** — a project lease held by another writer requeues the task instead of failing it.
+- **Remote clip bridge through the main service** — the WebUI talks to the clip bridge over same-origin endpoints, so only the Chrome extension needs port 19827.
 
 **2026.12.21**
 
-- **Remote-access deployment** — `start.sh` now binds to `0.0.0.0:19828` by default (override with `LLM_WIKI_BIND_HOST=127.0.0.1`) so the WebUI can be reached from another machine. First-run password setup and the bootstrap payload are no longer loopback-only; the clip bridge on port 19827 follows the WebUI host, accepts password-gate session tokens, and reflects same-host CORS origins. Set `LLM_WIKI_IMPORT_ROOTS` (an `os.pathsep`-separated list of absolute directories) to restrict external folder-import endpoints when exposing the service.
-- **Password login gate** — the WebUI now requires a password: set one on first launch, then log in on subsequent visits, with sessions remembered for 7 days. Passwords are stored only as scrypt hashes in a standalone `auth.json` (never plaintext), paired with stateless HMAC-signed session tokens that survive restarts. The gate covers every entry point — local UI, LAN WebUI and all `/api/v1/*` endpoints — and closes the bypass paths (web-token injection is disabled once a password is set, and "allow anonymous read" no longer bypasses it). Three failed logins from one IP lock it for 60 seconds. To reset, delete `auth.json` and restart; the clip server's own auth and MCP token auth are unchanged.
-- **LLM usage log** — a new "Usage Log" view records every LLM call across the app (agent chat, direct API proxy, and embeddings) in an isolated SQLite database: timestamp, provider, model, status, wall-clock duration, time-to-first-token, and input / output token counts. Entries can be filtered by date range, source, provider, model and status, opened for request details (raw and formatted response, copyable), and the header shows rolling 60-second RPM / TPM. Token counts come from provider APIs when available, with a local estimate otherwise (marked `~`); secrets and inline data URIs are redacted, and records are kept for 30 days with automatic cleanup.
-- **Local embedding models** — Settings → Vector Embedding can now run embedding models in-process: **nomic-embed-text** (default), **bge-m3**, and **EmbeddingGemma 2**, downloadable in-app from the China mirror or HuggingFace with progress and cancellation. New installs are preconfigured for local + nomic-embed-text but vector search stays **off** until enabled; cloud / OpenAI-compatible endpoints are unchanged. Query and document encoding use role-specific prefixes or prompts, MRL models support smaller output dimensions with re-normalization, and a persisted config fingerprint flags the index as stale after any mode / model / dimension / chunking change (survives restarts).
-- **Vector index rebuild & clear** — enabling vector search exposes two confirmed operations: **Rebuild now** clears chunks and re-embeds every page, and **Clear all data** drops all vector chunks plus the legacy table (retrieval falls back to keyword / graph). Embedding calls are now handled server-side, so the WebUI no longer silently skips embeddings; the local model must be downloaded before use.
-- i18n updates (en / zh / it / ru) and extensive new unit tests for the above.
+- **Remote-access deployment** — `start.sh` binds `0.0.0.0:19828` by default, so the WebUI is reachable from other machines.
+- **Password login gate** — the WebUI requires a password, with 7-day sessions and a 60-second lockout after three failed logins.
+- **LLM usage log** — a new view records every LLM call with provider, model, status, duration and token counts.
+- **Local embedding models** — Settings → Vector Embedding can run nomic-embed-text, bge-m3 or EmbeddingGemma 2 in-process, with in-app download.
+- **Vector index rebuild & clear** — enabling vector search exposes one-click rebuild and clear operations, with embeddings handled server-side.
 
 **2026.12.20**
 
-- **Application config export / import** — Settings → General can export app configuration to a JSON file and import it back: LLM providers & presets, task model routing, project overrides, search / embedding, parsing (multimodal / MinerU / PDF engine), network / proxy / API and general settings. Exports are whitelisted full snapshots with schema versioning; imports confirm the affected groups key by key, handle partial failures, and warn that the file contains plaintext API keys.
-- **LLM request preview (curl)** — the LLM provider settings can generate a runnable curl command that mirrors the exact request the runtime would send (URL, headers, body, streaming mode, reasoning and token budget). Works for all HTTP providers (local-subprocess providers like Claude Code / Codex CLI are excluded); warns about plaintext credentials and about SSE output when streaming is on.
-- **One-click review rebuild** — the review page can re-audit pending items in two stages: deterministic rules first prune items whose premise has disappeared (e.g. a missing-page item whose page now exists), then an LLM audits the surviving contradiction / duplicate / confirm / suggestion items against current page contents and updates descriptions where needed. Resolved items are left untouched; supports progress, cancellation, concurrency and per-item failure reporting.
-- **Task trace sub-steps** — the write phase is broken into timed sub-steps (legacy-summary migration, per-file writes, truncated-file repair, index / overview updates, log update, source summaries, image injection, file-tree refresh), shown as a step-detail list in the task panel.
-- **start.sh / stop.sh improvements** — `./start.sh --bg` runs the service in the background via nohup (logs to `wiki.log`, PID to `wiki.pid`); a new `./stop.sh` stops the service by PID, process name or port. The WebUI is now rebuilt on every start without a typecheck pass (`LLM_WIKI_SKIP_BUILD=1` reuses an existing `dist/` and `dist-worker/`); the earlier "rebuild only when sources are newer than `dist/`" policy and `LLM_WIKI_FORCE_BUILD` are gone.
-- i18n updates (en / zh / it / ru) and extensive new unit tests for the above.
+- **Application config export / import** — Settings → General can export the app configuration to JSON and import it back.
+- **LLM request preview (curl)** — provider settings can generate a runnable curl command matching the real request.
+- **One-click review rebuild** — the review page re-audits pending items with deterministic rules first, then an LLM pass.
+- **Task trace sub-steps** — the write phase reports timed sub-steps in the task panel.
+- **start.sh / stop.sh improvements** — `./start.sh --bg` runs in the background, `./stop.sh` stops it, and the WebUI is rebuilt on every start.
 
 **2026.12.14**
 
-- **Global task dock & per-task trace panel** — the sidebar-attached activity panel is replaced by a global task dock that stays visible across all views (minimized capsule with a pending/processing badge, rows kept in enqueue order), plus a task detail panel that traces the full ingest pipeline — read → parse → images → analyze → generate → write → review → cache → embed — with per-step wall-clock timing.
-- **Source batch operations** — multi-select sources in the library for batch actions: batch ingest splits the selection automatically into plain ingest vs. overwrite (overwrite requires explicit confirmation, wipes derived data, then re-ingests); batch removal keeps files on disk via a persisted "removed sources" exclusion list (`.llm-wiki/removed-sources.json`) that hides them from the tree, the watcher, and ingest candidates, and allows later restore.
-- **"Clear all data" wiki reset** — one-click full reset deletes every wiki page, media, chunk embeddings and caches, then rebuilds `wiki/index.md`, while keeping raw sources, project settings, and the append-only `wiki/log.md`.
-- **Import sources from any folder** — the "Import folder" flow now reads any folder picked via the native directory dialog: new backend endpoints (`GET /api/v1/import-source/tree` for a read-only tree with file sizes, `POST /api/v1/projects/{id}/sources/import-folder` for guarded copying into `raw/sources/`) with path validation (no traversal, no project/source overlap).
-- **Global concurrency settings** — Settings → General adds live parsing / ingest concurrency inputs that persist on their own and take effect without Save (defaults: parsing 2, ingest 1).
-- **Auto-expand fix** — the task panel no longer force-opens on every queue tick; manual collapse is respected until genuinely new work arrives or everything drains.
-- i18n updates (en / zh / it / ru) and extensive new unit tests for the above.
+- **Global task dock & per-task trace panel** — a dock visible in every view, plus a detail panel tracing each ingest step with timings.
+- **Source batch operations** — multi-select sources for batch ingest, overwrite, or removal that keeps files on disk and can be restored.
+- **"Clear all data" wiki reset** — one click deletes all wiki pages, media, embeddings and caches while keeping raw sources.
+- **Import sources from any folder** — the import flow accepts any folder picked through the directory dialog.
+- **Global concurrency settings** — Settings → General has live parsing and ingest concurrency inputs.
+- **Auto-expand fix** — the task panel respects manual collapse.
 
 **2026.12.12**
 
-- **Removed the Tauri desktop app** — desktop installers are no longer shipped. Run `start.bat` (Windows) or `start.sh` (macOS / Linux) to start the local service, then open the WebUI in your browser.
-- **Multi-engine PDF parsing** — the MinerU-only setting became a unified **PDF Parsing Engine** selector: Docling, Marker, PaddleOCR (PP-StructureV3), PyMuPDF, and pdfmux join the built-in pdfium and MinerU — seven engines in total. Adds one-click model download (China mirror or official source) and per-engine ingest caching. The default stays **pdfium**.
+- **Removed the Tauri desktop app** — run `start.bat` (Windows) or `start.sh` (macOS / Linux) and open the WebUI in your browser.
+- **Multi-engine PDF parsing** — seven selectable PDF engines with one-click model download; the default stays **pdfium**.
 - All other changes are bug fixes and UI improvements.
 
 ---
