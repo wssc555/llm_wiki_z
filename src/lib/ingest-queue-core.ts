@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { resolve, relative, isAbsolute } from "node:path"
 import { IngestCommitCoordinator } from "./ingest-commit-coordinator"
+import { isLlmBlockedError } from "./ingest-llm-banner"
 import type { IngestCommand, InboxCommandRecord } from "./ingest-worker/protocol"
 
 export interface IngestTask {
@@ -219,6 +220,20 @@ export class IngestQueueCore {
     })
   }
 
+  /** Clears the legacy per-task LLM banner on every pending row. Returns
+   *  whether anything changed. Only `error` is touched: retry budget, backoff
+   *  deadline and queue order all stay as they are. */
+  private sweepLlmBanners(): boolean {
+    let changed = false
+    for (const task of this.tasks) {
+      if (task.status === "pending" && isLlmBlockedError(task.error)) {
+        task.error = null
+        changed = true
+      }
+    }
+    return changed
+  }
+
   private resetTask(task: IngestTask): void {
     task.status = "pending"
     task.error = null
@@ -274,8 +289,14 @@ export class IngestQueueCore {
         break
       }
       case "retry":
-        selected(command.taskIds).filter((task) => ["failed", "cancelled"].includes(task.status))
-          .forEach((task) => this.resetTask(task))
+        selected(command.taskIds).forEach((task) => {
+          if (task.status === "failed" || task.status === "cancelled") {
+            this.resetTask(task)
+          } else if (task.status === "pending" && isLlmBlockedError(task.error)) {
+            // Legacy banner: clear only the error so retryCount/retryAt survive.
+            task.error = null
+          }
+        })
         break
       case "retryAllFailed":
         this.tasks.filter((task) => task.status === "failed").forEach((task) => this.resetTask(task))
@@ -333,20 +354,30 @@ export class IngestQueueCore {
       this.drain.controller.abort()
       await this.drain.completion
     }
+    let ready: boolean | undefined
     while (!this.stopping && !this.paused && this.active.size < this.limit) {
       if (this.tasks.some((task) => task.status === "pending" && (task.retryAt ?? 0) > this.now())) break
       const task = this.tasks.find((candidate) => candidate.status === "pending"
         && !this.active.has(candidate.id) && (candidate.retryAt ?? 0) <= this.now()
         && ![...this.active.values()].some((run) => this.sameSource(run.sourcePath, candidate.sourcePath)))
       if (!task) break
-      const ready = await this.dependencies.canExecute()
+      ready = await this.dependencies.canExecute()
       await this.serialize(async () => {
-        if (this.blocked !== !ready) { this.blocked = !ready; await this.save() }
-        if (!ready || this.stopping || this.paused || task.status !== "pending" || !this.tasks.includes(task) || this.active.size >= this.limit) return
-        task.status = "processing"
-        task.error = null
-        delete task.retryAt
-        await this.save()
+        let changed = false
+        if (this.blocked !== !ready) { this.blocked = !ready; changed = true }
+        // The worker never writes the legacy per-task banner; drop any left by
+        // old snapshots once an LLM is available, keeping the retry budget.
+        if (ready && this.sweepLlmBanners()) changed = true
+        const dispatch = ready && !this.stopping && !this.paused && task.status === "pending"
+          && this.tasks.includes(task) && this.active.size < this.limit
+        if (dispatch) {
+          task.status = "processing"
+          task.error = null
+          delete task.retryAt
+          changed = true
+        }
+        if (changed) await this.save()
+        if (!dispatch) return
         const controller = new AbortController()
         const reservation = this.commits.reserve()
         const run: ActiveRun = { sourcePath: task.sourcePath, controller, release: reservation.release, completion: Promise.resolve() }
@@ -354,6 +385,19 @@ export class IngestQueueCore {
         run.completion = this.run(task, run, reservation.runCommit)
       })
       if (!ready) break
+    }
+    // A queue whose only pending rows are backing off never reaches the config
+    // check above, yet those rows can still carry legacy banners. Judge once
+    // more only in that case, so a pass never calls canExecute() twice.
+    if (ready === undefined && !this.stopping && !this.paused
+      && this.tasks.some((task) => task.status === "pending" && isLlmBlockedError(task.error))) {
+      const available = await this.dependencies.canExecute()
+      await this.serialize(async () => {
+        let changed = false
+        if (this.blocked !== !available) { this.blocked = !available; changed = true }
+        if (available && this.sweepLlmBanners()) changed = true
+        if (changed) await this.save()
+      })
     }
     const retryAt = this.tasks.filter((task) => task.status === "pending" && !this.active.has(task.id))
       .map((task) => task.retryAt ?? 0).filter((at) => at > this.now())

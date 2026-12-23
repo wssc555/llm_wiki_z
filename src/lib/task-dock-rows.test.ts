@@ -1,16 +1,20 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   dockBadgeCount,
   dockTailActivity,
   ingestProgressByTitle,
   canRestartSelected,
+  isRestartableRow,
   rerunState,
   rerunTitleKey,
   showsDetailButton,
   showsRowRerun,
+  restartWithFeedback,
   retryCountdownSeconds,
+  retryFeedbackKey,
   type DockActivityLike,
 } from "./task-dock-rows"
+import { LLM_BLOCKED_BANNER, isLlmBlockedError } from "./ingest-llm-banner"
 
 describe("dockBadgeCount", () => {
   it("counts pending + processing work only", () => {
@@ -166,8 +170,11 @@ describe("canRestartSelected", () => {
     const banner = "LLM not configured — set an ingest model in Settings, then resume"
     expect(canRestartSelected([row("pending", banner)])).toBe(true)
     expect(canRestartSelected([row("failed"), row("pending", banner)])).toBe(true)
-    // Short variant also matches (the banner may be embedded in a longer text).
-    expect(canRestartSelected([row("pending", "LLM not configured")])).toBe(true)
+    // Banner text embedded in a longer message still matches.
+    expect(canRestartSelected([row("pending", `prefix: ${banner} (retry)`)])).toBe(true)
+    // Dedup queue banner is a different error and must not count as restartable.
+    expect(canRestartSelected([row("pending", "LLM not configured — set API key in Settings")])).toBe(false)
+    expect(canRestartSelected([row("pending", "LLM not configured")])).toBe(false)
   })
 
   it("hides it as soon as one selected task is still queued or running", () => {
@@ -180,5 +187,79 @@ describe("canRestartSelected", () => {
     // A pending row with an ordinary error is NOT restartable — retryTasks
     // skips plain pending rows, so the button must not offer a partial restart.
     expect(canRestartSelected([row("pending", "network timeout")])).toBe(false)
+  })
+
+  it("classifies a single row consistently with the batch predicate", () => {
+    expect(isRestartableRow(row("failed"))).toBe(true)
+    expect(isRestartableRow(row("cancelled"))).toBe(true)
+    expect(isRestartableRow(row("pending", LLM_BLOCKED_BANNER))).toBe(true)
+    expect(isRestartableRow(row("pending", "network timeout"))).toBe(false)
+    expect(isRestartableRow(row("pending"))).toBe(false)
+    expect(isRestartableRow(row("processing"))).toBe(false)
+  })
+})
+
+describe("isLlmBlockedError", () => {
+  it("matches only the ingest banner text", () => {
+    expect(isLlmBlockedError(LLM_BLOCKED_BANNER)).toBe(true)
+    expect(isLlmBlockedError("wrapped: LLM not configured — set an ingest model in Settings, then resume")).toBe(true)
+    expect(isLlmBlockedError("LLM not configured — set API key in Settings")).toBe(false)
+    expect(isLlmBlockedError("LLM not configured")).toBe(false)
+    expect(isLlmBlockedError("set an ingest model")).toBe(false)
+    expect(isLlmBlockedError(null)).toBe(false)
+    expect(isLlmBlockedError(undefined)).toBe(false)
+  })
+})
+
+describe("retryFeedbackKey", () => {
+  it("reports zero restarts, LLM block, or requeued count", () => {
+    // A zero count names the right subject: the selection, or the whole queue.
+    expect(retryFeedbackKey(0, false, "selected")).toBe("activity.retryNone")
+    expect(retryFeedbackKey(0, true, "selected")).toBe("activity.retryNone")
+    expect(retryFeedbackKey(0, false, "all")).toBe("activity.retryNoneAll")
+    expect(retryFeedbackKey(0, true, "all")).toBe("activity.retryNoneAll")
+    expect(retryFeedbackKey(3, true, "all")).toBe("activity.retryBlockedByLlm")
+    expect(retryFeedbackKey(3, false, "selected")).toBe("activity.retryRequeued")
+  })
+})
+
+describe("restartWithFeedback", () => {
+  const run = async (requeued: number, blocked: boolean, scope: "all" | "selected") => {
+    const alert = vi.fn()
+    const t = vi.fn((key: string, options?: Record<string, unknown>) => `${key}|${JSON.stringify(options ?? {})}`)
+    const count = await restartWithFeedback({
+      restart: async () => requeued,
+      blockedOnLlmConfig: () => blocked,
+      scope,
+      alert,
+      t,
+    })
+    return { count, alert, t }
+  }
+
+  it.each([
+    [0, false, "all", "activity.retryNoneAll"],
+    [0, false, "selected", "activity.retryNone"],
+    [1, false, "selected", "activity.retryRequeued"],
+    [2, false, "all", "activity.retryRequeued"],
+    [2, true, "all", "activity.retryBlockedByLlm"],
+  ] as const)("alerts %s for count=%s blocked=%s scope=%s", async (requeued, blocked, scope, key) => {
+    const { count, alert, t } = await run(requeued, blocked, scope)
+    expect(count).toBe(requeued)
+    expect(t).toHaveBeenCalledWith(key, { count: requeued })
+    expect(alert).toHaveBeenCalledTimes(1)
+    expect(alert).toHaveBeenCalledWith(`${key}|{"count":${requeued}}`)
+  })
+
+  it("does not alert when the restart command itself fails", async () => {
+    const alert = vi.fn()
+    await expect(restartWithFeedback({
+      restart: async () => { throw new Error("inbox unavailable") },
+      blockedOnLlmConfig: () => false,
+      scope: "all",
+      alert,
+      t: (key) => key,
+    })).rejects.toThrow("inbox unavailable")
+    expect(alert).not.toHaveBeenCalled()
   })
 })

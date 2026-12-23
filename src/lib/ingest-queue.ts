@@ -1,5 +1,6 @@
 /** Browser compatibility facade. Execution and queue persistence belong to Node. */
 import { sendIngestCommand } from "./ingest-queue-commands"
+import { isLlmBlockedError } from "./ingest-llm-banner"
 import type { IngestCommand, IngestTaskInput } from "./ingest-worker/protocol"
 import {
   attachQueueView, clearQueueView, getQueueSnapshot, getViewedProjectId,
@@ -115,9 +116,14 @@ export async function enqueueInactiveProjectBatch(projectId: string, _projectPat
   return enqueue(projectId, files)
 }
 
+function isRestartable(task: IngestTask): boolean {
+  return task.status === "failed" || task.status === "cancelled"
+    || (task.status === "pending" && isLlmBlockedError(task.error))
+}
+
 export async function retryTask(taskId: string): Promise<void> { await retryTasks([taskId]) }
 export async function retryTasks(taskIds: readonly string[]): Promise<number> {
-  const ids = eligible(taskIds, (task) => task.status === "failed" || task.status === "cancelled")
+  const ids = eligible(taskIds, isRestartable)
   if (ids.length) await command({ type: "retry", taskIds: ids })
   return ids.length
 }
@@ -127,7 +133,7 @@ export async function retryAllFailedTasks(): Promise<number> {
   return count
 }
 export async function retryAllStoppedTasks(): Promise<number> {
-  return retryTasks(getQueue().filter((task) => task.status === "failed" || task.status === "cancelled").map((task) => task.id))
+  return retryTasks(getQueue().filter(isRestartable).map((task) => task.id))
 }
 export async function reingestTask(taskId: string): Promise<boolean> {
   if (!getQueue().some((task) => task.id === taskId && ["done", "failed", "cancelled"].includes(task.status))) return false

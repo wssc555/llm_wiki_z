@@ -44,7 +44,9 @@ import {
   dockBadgeCount,
   dockTailActivity,
   ingestProgressByTitle,
+  isRestartableRow,
   rerunTitleKey,
+  restartWithFeedback,
   retryCountdownSeconds,
   showsDetailButton,
   showsRowRerun,
@@ -190,12 +192,7 @@ export function TaskDock() {
    *  latter read as stopped by users even though the scheduler counts them
    *  as queued. Without this the button disappears exactly when a restored
    *  queue is full of stale-banner rows, making the restart look broken. */
-  const restartableCount =
-    queueSummary.failed +
-    queueSummary.cancelled +
-    queueTasks.filter(
-      (task) => task.status === "pending" && (task.error ?? "").includes("LLM not configured"),
-    ).length
+  const restartableCount = queueTasks.filter(isRestartableRow).length
   /**
    * Batch "restart selected" is offered only for a selection made entirely of
    * stopped tasks (需求 4) — see canRestartSelected for why `every`. Pending
@@ -290,13 +287,13 @@ export function TaskDock() {
   }, [appDialog])
   const handleRetryAllFailed = useCallback(() => {
     if (!project) return
-    void retryAllStoppedTasks()
-      .then((requeued) => {
-        setQueueTasks([...getQueue()])
-        if (requeued > 0 && getQueueSummary().blockedOnLlmConfig) {
-          void appDialog.alert({ message: t("activity.retryBlockedByLlm") })
-        }
-      })
+    void restartWithFeedback({
+      restart: retryAllStoppedTasks,
+      blockedOnLlmConfig: () => getQueueSummary().blockedOnLlmConfig,
+      scope: "all",
+      alert: (message) => appDialog.alert({ message }),
+      t,
+    }).then(() => setQueueTasks([...getQueue()]))
       .catch((err) => {
         console.error("[task-dock] failed to retry failed ingest tasks:", err)
         reportQueueFailure(err)
@@ -305,12 +302,15 @@ export function TaskDock() {
 
   const handleRetrySelected = useCallback(() => {
     if (!project) return
-    void retryTasks([...selectedTaskIds]).then((requeued) => {
+    void restartWithFeedback({
+      restart: () => retryTasks([...selectedTaskIds]),
+      blockedOnLlmConfig: () => getQueueSummary().blockedOnLlmConfig,
+      scope: "selected",
+      alert: (message) => appDialog.alert({ message }),
+      t,
+    }).then(() => {
       setSelectedTaskIds(new Set())
       setQueueTasks([...getQueue()])
-      if (requeued > 0 && getQueueSummary().blockedOnLlmConfig) {
-        void appDialog.alert({ message: t("activity.retryBlockedByLlm") })
-      }
     }).catch(reportQueueFailure)
   }, [appDialog, project, reportQueueFailure, selectedTaskIds, t])
 

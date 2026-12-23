@@ -6,6 +6,7 @@
  * sorted or grouped by status. Done rows live inside the queue itself (see
  * ingest-queue.ts), so no merging is needed here: display order IS the array.
  */
+import { isLlmBlockedError } from "./ingest-llm-banner"
 
 /** Inputs for {@link dockBadgeCount} — the summary fields that drive the
  *  minimized capsule. */
@@ -142,6 +143,18 @@ export function showsDetailButton(status: DockTaskStatus): boolean {
 }
 
 /**
+ * A single row is restartable when it is failed/cancelled, or pending with the
+ * legacy LLM banner (the restart only clears that banner and keeps retry
+ * budget). Pending rows with ordinary errors stay excluded so a restart cannot
+ * bypass backoff.
+ */
+export function isRestartableRow(row: { status: DockTaskStatus; error?: string | null }): boolean {
+  return row.status === "failed"
+    || row.status === "cancelled"
+    || (row.status === "pending" && isLlmBlockedError(row.error))
+}
+
+/**
  * Whether the batch bar offers "restart selected" (design doc 需求 4).
  *
  * `every`, not `some`: a selection that mixes a stopped task with a running
@@ -157,10 +170,37 @@ export function showsDetailButton(status: DockTaskStatus): boolean {
 export function canRestartSelected(
   rows: ReadonlyArray<{ status: DockTaskStatus; error?: string | null }>,
 ): boolean {
-  return rows.length > 0
-    && rows.every((row) =>
-      row.status === "failed" ||
-      row.status === "cancelled" ||
-      (row.status === "pending" && !!row.error && row.error.includes("LLM not configured")),
-    )
+  return rows.length > 0 && rows.every(isRestartableRow)
+}
+
+/** Dialog message for a restart action: nothing to restart, still blocked on
+ *  LLM config, or the number of rows requeued. `scope` picks the wording for
+ *  "nothing restarted": a selection that has nothing restartable in it, or a
+ *  whole queue with no stopped rows left. */
+export function retryFeedbackKey(
+  requeued: number,
+  blockedOnLlmConfig: boolean,
+  scope: "all" | "selected",
+): "activity.retryNone" | "activity.retryNoneAll" | "activity.retryBlockedByLlm" | "activity.retryRequeued" {
+  if (requeued === 0) return scope === "all" ? "activity.retryNoneAll" : "activity.retryNone"
+  if (blockedOnLlmConfig) return "activity.retryBlockedByLlm"
+  return "activity.retryRequeued"
+}
+
+/**
+ * Runs a restart action and always reports its outcome. The count comes from
+ * the facade synchronously (commands are accepted without a worker receipt),
+ * so feedback never depends on the worker being online.
+ */
+export async function restartWithFeedback(deps: {
+  restart: () => Promise<number>
+  blockedOnLlmConfig: () => boolean
+  scope: "all" | "selected"
+  alert: (message: string) => unknown
+  t: (key: string, options?: Record<string, unknown>) => string
+}): Promise<number> {
+  const requeued = await deps.restart()
+  const key = retryFeedbackKey(requeued, deps.blockedOnLlmConfig(), deps.scope)
+  deps.alert(deps.t(key, { count: requeued }))
+  return requeued
 }

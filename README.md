@@ -28,6 +28,7 @@
 **2026.12.23**
 
 - **Ingest trace fixes** — cached trace snapshots are evicted by last update, and replaying them never overwrites newer live state.
+- **Restart stopped ingest tasks** — "Restart stopped" now also revives pending tasks stuck on a stale "LLM not configured" message, which also clear on their own once an ingest model is set; every restart reports how many tasks it requeued.
 
 **2026.12.22**
 

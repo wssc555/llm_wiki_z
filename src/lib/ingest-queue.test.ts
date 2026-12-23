@@ -32,6 +32,7 @@ vi.mock("./ingest-queue-view", () => ({
 vi.mock("./wiki-page-delete", () => ({ cascadeDeleteWikiPage: browser.cascade }))
 
 import * as facade from "./ingest-queue"
+import { isRestartableRow } from "./task-dock-rows"
 
 let commandId = 0
 const cores: IngestQueueCore[] = []
@@ -315,6 +316,104 @@ describe("ingest queue migrated retry contracts", () => {
     await h.core.applyCommand(record({ type: "resume" }))
     await start(h.core)
     expect(h.execute.mock.calls.map(([execution]) => execution.task.id)).toEqual(["a", "c"])
+  })
+
+  it("retry clears a pending LLM banner without resetting its retry budget", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    const retryAt = Date.now() + 60_000
+    const h = harness()
+    h.core.restore([
+      task("banner", "pending", { error: banner, retryCount: 2, retryAt }),
+      task("plain", "pending", { error: "network timeout", retryCount: 1 }),
+    ])
+    await h.core.applyCommand(record({ type: "retry", taskIds: ["banner", "plain"] }))
+    expect(h.core.snapshot().tasks).toMatchObject([
+      { id: "banner", status: "pending", error: null, retryCount: 2, retryAt },
+      { id: "plain", status: "pending", error: "network timeout", retryCount: 1 },
+    ])
+  })
+
+  it("schedule clears leftover LLM banners once ready while keeping backoff, order and a single save", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    const running = gate()
+    const canExecute = vi.fn(async () => true)
+    const h = harness({ execute: () => running.promise, canExecute })
+    // `first` is dispatched (limit 1); the other two keep their slot and budget.
+    h.core.restore({ blockedOnLlmConfig: true, tasks: [
+      task("first", "pending", { error: banner, retryCount: 1, addedAt: 11 }),
+      task("second", "pending", { error: banner, retryCount: 2, addedAt: 22 }),
+      task("third", "pending", { error: banner, retryCount: 3, addedAt: 33 }),
+    ] })
+    await start(h.core)
+    expect(h.core.snapshot()).toMatchObject({
+      blockedOnLlmConfig: false,
+      tasks: [
+        { id: "first", status: "processing", error: null, retryCount: 1, addedAt: 11 },
+        { id: "second", status: "pending", error: null, retryCount: 2, addedAt: 22 },
+        { id: "third", status: "pending", error: null, retryCount: 3, addedAt: 33 },
+      ],
+    })
+    expect(canExecute).toHaveBeenCalledTimes(1)
+    // Unblocked flip, banner sweep and the dispatch share one persist.
+    expect(h.persist).toHaveBeenCalledTimes(1)
+    expect(h.saved[0].tasks.map(({ id, status }) => [id, status])).toEqual([["first", "processing"], ["second", "pending"], ["third", "pending"]])
+    expect(h.saved[0]).toMatchObject({ blockedOnLlmConfig: false })
+  })
+
+  it("schedule sweeps banners on rows that are still backing off", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    const retryAt = Date.now() + 60_000
+    const h = harness({ canExecute: vi.fn(async () => true) })
+    h.core.restore({ blockedOnLlmConfig: true, tasks: [
+      task("backoff", "pending", { error: banner, retryCount: 2, retryAt, addedAt: 5 }),
+      task("later", "pending", { error: banner, retryCount: 0, addedAt: 6 }),
+    ] })
+    await start(h.core)
+    // No row is dispatched while one is backing off, but both banners go.
+    expect(h.execute).not.toHaveBeenCalled()
+    expect(h.core.snapshot()).toMatchObject({
+      blockedOnLlmConfig: false,
+      tasks: [
+        { id: "backoff", status: "pending", error: null, retryCount: 2, retryAt, addedAt: 5 },
+        { id: "later", status: "pending", error: null, retryCount: 0, addedAt: 6 },
+      ],
+    })
+    expect(h.persist).toHaveBeenCalledTimes(1)
+  })
+
+  it("schedule leaves pending LLM banners untouched while configuration is blocked", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    const h = harness({ canExecute: async () => false })
+    h.core.restore([task("banner", "pending", { error: banner, retryCount: 1 })])
+    await start(h.core)
+    expect(h.core.snapshot().tasks[0]).toMatchObject({ status: "pending", error: banner, retryCount: 1 })
+    expect(h.core.snapshot().blockedOnLlmConfig).toBe(true)
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it("schedule keeps banners on backing-off rows while configuration is blocked", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    const h = harness({ canExecute: async () => false })
+    h.core.restore([task("backoff", "pending", { error: banner, retryAt: Date.now() + 60_000 })])
+    await start(h.core)
+    expect(h.core.snapshot()).toMatchObject({
+      blockedOnLlmConfig: true,
+      tasks: [{ status: "pending", error: banner }],
+    })
+  })
+
+  it("re-applying a banner-clearing retry is a no-op", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    const retryAt = Date.now() + 60_000
+    const h = harness()
+    h.core.restore([task("banner", "pending", { error: banner, retryCount: 2, retryAt, addedAt: 7 })])
+    const retry = record({ type: "retry", taskIds: ["banner"] })
+    await h.core.applyCommand(retry)
+    await h.core.applyCommand(retry)
+    await h.core.applyCommand(record({ type: "retry", taskIds: ["banner"] }))
+    expect(h.core.snapshot().tasks).toEqual([
+      { id: "banner", projectId: "project-a", sourcePath: "banner.md", folderContext: "", status: "pending", addedAt: 7, error: null, retryCount: 2, retryAt },
+    ])
   })
 
   it.each([false, true])("honors restored retryAt with expired=%s", async (expired) => {
@@ -676,6 +775,36 @@ describe("ingest queue retained facade and explicit page cleanup contracts", () 
     expect(browser.send).toHaveBeenLastCalledWith("project-a", { type: "retry", taskIds: ["b", "c"] })
     expect(await facade.removeTask("a")).toBe(false)
     expect(await facade.removeTasks([])).toBe(0)
+  })
+
+  it("includes pending LLM-banner rows in retry selections", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    browser.tasks = [
+      task("banner", "pending", { error: banner }),
+      task("plain", "pending", { error: "network timeout" }),
+      task("dedup", "pending", { error: "LLM not configured — set API key in Settings" }),
+      task("failed", "failed"),
+    ]
+    expect(await facade.retryAllStoppedTasks()).toBe(2)
+    expect(browser.send).toHaveBeenLastCalledWith("project-a", { type: "retry", taskIds: ["banner", "failed"] })
+    expect(await facade.retryTasks(["banner", "plain", "dedup"])).toBe(1)
+    expect(browser.send).toHaveBeenLastCalledWith("project-a", { type: "retry", taskIds: ["banner"] })
+    expect(await facade.retryTasks(["plain", "dedup"])).toBe(0)
+    expect(browser.send).toHaveBeenCalledTimes(2)
+  })
+
+  it("keeps the dock count equal to the facade count on the same queue", async () => {
+    const banner = "LLM not configured — set an ingest model in Settings, then resume"
+    browser.tasks = [
+      task("banner", "pending", { error: banner }),
+      task("plain", "pending", { error: "network timeout" }),
+      task("queued", "pending"),
+      task("failed", "failed"),
+      task("cancelled", "cancelled"),
+      task("active", "processing"),
+    ]
+    expect(await facade.retryAllStoppedTasks()).toBe(3)
+    expect(browser.tasks.filter((task) => isRestartableRow(task))).toHaveLength(3)
   })
 
   it("keeps retained rows selected and preserves Set identity for unchanged membership", () => {
