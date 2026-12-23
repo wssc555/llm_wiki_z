@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -48,7 +48,6 @@ export function PdfEngineSection({ draft, setDraft }: Props) {
   const [testError, setTestError] = useState("")
   const [statuses, setStatuses] = useState<PdfEngineStatus[]>([])
   const [statusError, setStatusError] = useState("")
-  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const engine = draft.pdfEngine
 
@@ -64,21 +63,18 @@ export function PdfEngineSection({ draft, setDraft }: Props) {
     }
   }, [])
 
-  // Poll while a download is running so the badge stays live.
+  // Poll sequentially so a download started after mount also receives
+  // progress updates and a delayed response cannot overwrite a newer one.
   useEffect(() => {
     let cancelled = false
     const tick = async () => {
       if (cancelled) return
-      const next = await refreshStatus()
-      const running = next.some((item) => item.downloading)
-      if (!cancelled && running) {
-        pollTimer.current = setTimeout(tick, POLL_INTERVAL_MS)
-      }
+      await refreshStatus()
+      if (!cancelled) window.setTimeout(() => void tick(), POLL_INTERVAL_MS)
     }
     void tick()
     return () => {
       cancelled = true
-      if (pollTimer.current) clearTimeout(pollTimer.current)
     }
   }, [refreshStatus])
 
@@ -756,8 +752,31 @@ function ModelStatusPanel({
           </p>
         </div>
       )}
+      {status?.modelUrls && status.modelUrls.length > 0 && (
+        <div className="space-y-1 text-xs text-muted-foreground">
+          {status.modelUrls.map((item) => (
+            <p key={item.url} className="break-all">
+              {item.label}:{" "}
+              <a
+                className="text-primary underline underline-offset-2"
+                href={item.url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {item.url}
+              </a>
+            </p>
+          ))}
+        </div>
+      )}
       {!isDownloading && downloadTask?.state === "failed" && downloadTask.error && (
         <p className="text-xs text-red-600 dark:text-red-400">{downloadTask.error}</p>
+      )}
+      {!isDownloading && downloadTask?.state === "cancelled" && (
+        <p className="text-xs text-muted-foreground">
+          {downloadTask.error
+            || t("settings.sections.pdfEngine.modelCancelled", { defaultValue: "下载已取消" })}
+        </p>
       )}
     </div>
   )

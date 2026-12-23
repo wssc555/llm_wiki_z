@@ -29,6 +29,7 @@ dependencies = [
   "paddleocr>=3",             # PP-StructureV3
   "sentence-transformers>=5", # in-process local embedding models (lazy import)
   "transformers>=5",          # EmbeddingGemma 2 is based on Gemma 4
+  "einops>=0.8",              # nomic-embed-text-v1.5 custom modeling code imports it
 ]
 
 [dependency-groups]

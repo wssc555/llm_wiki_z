@@ -14,9 +14,12 @@ Mirrors :mod:`llm_wiki_server.commands.pdf_models`:
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from . import local_embedding
@@ -40,6 +43,7 @@ class DownloadTask:
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    transition_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -148,13 +152,22 @@ def _download_worker(task: DownloadTask) -> None:
         return
 
     target_dir = local_embedding.model_dir(task.model_id)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    temporary_dir: Path | None = None
+    backup_dir: Path | None = None
     tqdm_class = _make_tqdm_class(tracker)
     try:
+        models_root = local_embedding.models_root_dir()
+        models_root.mkdir(parents=True, exist_ok=True)
+        temporary_dir = Path(tempfile.mkdtemp(
+            prefix=f".{task.model_id}.download-",
+            dir=str(models_root),
+        ))
         with _HEAVY_DOWNLOAD_LOCK, apply_download_env(task.source):
+            if task.cancel_event.is_set():
+                raise _DownloadCancelled("cancelled")
             kwargs: dict[str, Any] = {
                 "repo_id": spec.repo_id,
-                "local_dir": str(target_dir),
+                "local_dir": str(temporary_dir),
             }
             if tqdm_class is not None:
                 kwargs["tqdm_class"] = tqdm_class
@@ -164,7 +177,41 @@ def _download_worker(task: DownloadTask) -> None:
                 # Older huggingface_hub without tqdm_class support.
                 kwargs.pop("tqdm_class", None)
                 snapshot_download(**kwargs)
+            with task.transition_lock:
+                if task.cancel_event.is_set():
+                    raise _DownloadCancelled("cancelled")
+                with local_embedding.MODEL_FILES_LOCK:
+                    if target_dir.exists():
+                        backup_dir = target_dir.with_name(
+                            f".{target_dir.name}.previous-{task.started_at:.6f}"
+                        )
+                        if backup_dir.exists():
+                            shutil.rmtree(backup_dir, ignore_errors=True)
+                        target_dir.replace(backup_dir)
+                    try:
+                        temporary_dir.replace(target_dir)
+                    except Exception:
+                        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                            backup_dir.replace(target_dir)
+                            backup_dir = None
+                        raise
+                    if backup_dir is not None:
+                        shutil.rmtree(backup_dir, ignore_errors=True)
+                        backup_dir = None
+                    local_embedding.mark_model_ready(task.model_id, True)
+                    _update(
+                        task,
+                        state="done",
+                        percent=100,
+                        message="The model is ready.",
+                        finished_at=time.time(),
+                    )
+                return
     except _DownloadCancelled:
+        if temporary_dir is not None:
+            shutil.rmtree(temporary_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            backup_dir.replace(target_dir)
         _update(
             task,
             state="cancelled",
@@ -173,6 +220,10 @@ def _download_worker(task: DownloadTask) -> None:
         )
         return
     except Exception as err:  # noqa: BLE001 - a background thread must not die silently
+        if temporary_dir is not None:
+            shutil.rmtree(temporary_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            backup_dir.replace(target_dir)
         if task.cancel_event.is_set():
             _update(
                 task,
@@ -185,22 +236,6 @@ def _download_worker(task: DownloadTask) -> None:
         logger.warning("[embedding-models] %s download failed: %s", task.model_id, err)
         return
 
-    if task.cancel_event.is_set():
-        _update(
-            task,
-            state="cancelled",
-            error="The model download was cancelled",
-            finished_at=time.time(),
-        )
-        return
-    local_embedding.mark_model_ready(task.model_id, True)
-    _update(
-        task,
-        state="done",
-        percent=100,
-        message="The model is ready.",
-        finished_at=time.time(),
-    )
 
 
 def start_download(model_id: str, source: str = "cn-mirror") -> dict[str, Any]:
@@ -236,11 +271,12 @@ def cancel_download(model_id: str) -> dict[str, Any]:
         raise local_embedding.LocalEmbeddingError(
             f"No model download is running for the '{model_id}' model"
         )
-    if task.state not in ("pending", "running"):
+    with task.transition_lock:
+        if task.state not in ("pending", "running"):
+            return task.snapshot()
+        task.cancel_event.set()
+        _update(task, message="Cancelling the model download...")
         return task.snapshot()
-    task.cancel_event.set()
-    _update(task, message="Cancelling the model download...")
-    return task.snapshot()
 
 
 def model_status(model_id: str) -> dict[str, Any]:

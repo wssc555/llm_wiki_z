@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -170,6 +173,33 @@ def test_data_uri_images_are_extracted() -> None:
     assert images[0].name in cleaned
 
 
+def test_marker_checkpoints_read_from_the_settings_instance() -> None:
+    """surya 3.x keeps the checkpoints on the Settings object, not the module."""
+    repos = pdf_parse._marker_checkpoint_repos()
+    assert repos, "surya settings must expose at least one checkpoint repo"
+    assert any(repo.startswith("datalab-to/") for repo in repos)
+
+
+def test_download_command_cancel_terminates_the_subprocess() -> None:
+    cancel_event = threading.Event()
+
+    def cancel_later() -> None:
+        time.sleep(0.5)
+        cancel_event.set()
+
+    threading.Thread(target=cancel_later, daemon=True).start()
+    started = time.monotonic()
+    with pytest.raises(pdf_parse.PdfEngineError) as exc:
+        pdf_parse._run_download_command(
+            [sys.executable, "-c", "print('started', flush=True); import time; time.sleep(60)"],
+            "official",
+            lambda _message: None,
+            cancel_event=cancel_event,
+        )
+    assert "cancelled" in str(exc.value)
+    assert time.monotonic() - started < 20
+
+
 def test_download_env_only_mirrors_when_asked() -> None:
     assert pdf_parse._download_env("official") == {}
     mirror = pdf_parse._download_env("cn-mirror")
@@ -193,6 +223,22 @@ def test_status_reports_availability() -> None:
     assert status["id"] == "pdfium"
     assert status["requiresModels"] is False
     assert status["modelsReady"] is True
+    assert status["modelUrls"] == []
+
+
+def test_status_exposes_model_urls() -> None:
+    marker = pdf_models.engine_status("marker")
+    marker_urls = [item["url"] for item in marker["modelUrls"]]
+    assert any(url.startswith("https://huggingface.co/datalab-to/") for url in marker_urls)
+    assert any(url.startswith("https://hf-mirror.com/datalab-to/") for url in marker_urls)
+
+    docling = pdf_models.engine_status("docling")
+    assert any("docling-project" in item["url"] for item in docling["modelUrls"])
+
+    paddle = pdf_models.engine_status("paddleocr")
+    paddle_urls = [item["url"] for item in paddle["modelUrls"]]
+    assert any("huggingface.co" in url for url in paddle_urls)
+    assert any("bcebos.com" in url for url in paddle_urls)
 
 
 def test_downloading_models_for_an_engine_that_needs_none_fails() -> None:

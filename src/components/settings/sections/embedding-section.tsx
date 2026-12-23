@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -136,7 +136,6 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
   // ── Local model download status ──────────────────────────────────────
   const [modelStatuses, setModelStatuses] = useState<EmbeddingModelStatus[]>([])
   const [statusError, setStatusError] = useState("")
-  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const staleState = useSyncExternalStore(subscribeEmbeddingStale, getEmbeddingStaleState)
   // Server-derived staleness (config fingerprint vs stored vector table) —
@@ -162,21 +161,17 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
     }
   }, [])
 
-  // Poll while any download is running so the badge/progress stays live.
+  // Poll sequentially so a delayed response cannot overwrite a newer status.
   useEffect(() => {
     let cancelled = false
     const tick = async () => {
       if (cancelled) return
-      const next = await refreshStatus()
-      const running = next.some((item) => item.downloading)
-      if (!cancelled && running) {
-        pollTimer.current = setTimeout(tick, POLL_INTERVAL_MS)
-      }
+      await refreshStatus()
+      if (!cancelled) window.setTimeout(() => void tick(), POLL_INTERVAL_MS)
     }
     void tick()
     return () => {
       cancelled = true
-      if (pollTimer.current) clearTimeout(pollTimer.current)
     }
   }, [refreshStatus])
 
@@ -625,6 +620,11 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
             {!isDownloading && downloadTask?.state === "failed" && downloadTask.error && (
               <p className="text-xs text-red-600 dark:text-red-400">{downloadTask.error}</p>
             )}
+            {!isDownloading && downloadTask?.state === "cancelled" && (
+              <p className="text-xs text-muted-foreground">
+                {downloadTask.error || t("settings.sections.embedding.modelCancelled")}
+              </p>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -650,6 +650,30 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
             <p className="text-xs text-muted-foreground">
               {t("settings.sections.embedding.downloadSourceHint")}
             </p>
+            <div className="space-y-1 text-xs text-muted-foreground">
+              <p>
+                {t("settings.sections.embedding.modelDownloadUrl")}: {" "}
+                <a
+                  className="break-all text-primary underline underline-offset-2"
+                  href={localSource === "cn-mirror" ? localSpec.mirrorUrl : localSpec.repoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {localSource === "cn-mirror" ? localSpec.mirrorUrl : localSpec.repoUrl}
+                </a>
+              </p>
+              <p>
+                {t("settings.sections.embedding.modelOfficialUrl")}: {" "}
+                <a
+                  className="break-all text-primary underline underline-offset-2"
+                  href={localSpec.repoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {localSpec.repoUrl}
+                </a>
+              </p>
+            </div>
           </div>
 
           <div className="space-y-3 rounded-md border p-3">

@@ -129,6 +129,8 @@ def model_spec_dict(spec: LocalEmbeddingModel) -> dict[str, Any]:
         "id": spec.id,
         "label": spec.label,
         "repoId": spec.repo_id,
+        "repoUrl": f"https://huggingface.co/{spec.repo_id}",
+        "mirrorUrl": f"https://hf-mirror.com/{spec.repo_id}",
         "nativeDim": spec.native_dim,
         "mrlDims": list(spec.mrl_dims),
         "dimensionOptions": list(spec.dimension_options),
@@ -221,22 +223,25 @@ def mark_model_ready(model_id: str, ready: bool = True) -> None:
 
 def is_model_installed(model_id: str) -> bool:
     """Marker file + non-empty model directory double check."""
-    if model_id not in MODEL_REGISTRY:
-        return False
-    if not read_models_marker().get(model_id):
-        return False
-    directory = model_dir(model_id)
-    try:
-        if not directory.is_dir():
+    with MODEL_FILES_LOCK:
+        if model_id not in MODEL_REGISTRY:
             return False
-        return any(directory.iterdir())
-    except OSError:
-        return False
+        if not read_models_marker().get(model_id):
+            return False
+        directory = model_dir(model_id)
+        try:
+            if not directory.is_dir():
+                return False
+            return any(directory.iterdir())
+        except OSError:
+            return False
 
 
 # ── model cache + inference ──────────────────────────────────────────────
 
 _MODELS: dict[str, Any] = {}
+#: Serialises model-directory publication with readiness checks and cold loads.
+MODEL_FILES_LOCK = threading.RLock()
 #: Guards ``_MODELS`` and ``_LOADING``.
 _MODEL_LOCK = threading.Lock()
 #: One event per in-flight load: concurrent cold-start callers wait for the
@@ -252,26 +257,81 @@ _LOAD_WAIT_TIMEOUT_SECONDS = 600.0
 _ENCODE_LOCK = threading.Lock()
 
 
+def _attach_v5_attention_mask_compat(st_model: Any) -> None:
+    """Re-add ``get_extended_attention_mask`` removed in transformers v5.
+
+    nomic-embed-text-v1.5 routes through remote modelling code
+    (``nomic-ai/nomic-bert-2048``) that still calls this legacy
+    ``PreTrainedModel`` helper; transformers v5 dropped it. Attach the
+    transformers 4.x implementation (same math) to any loaded module's
+    auto-model class that lacks it. Native transformers-v5 models keep
+    their own implementations, so this is a no-op for them.
+    """
+    for module in getattr(st_model, "_modules", {}).values():
+        auto_model = getattr(module, "auto_model", None)
+        if auto_model is None or hasattr(type(auto_model), "get_extended_attention_mask"):
+            continue
+        if getattr(getattr(auto_model, "config", None), "is_decoder", False):
+            continue  # encoder-only models here; decoder masks never apply
+
+        def _get_extended_attention_mask(
+            self: Any,
+            attention_mask: Any,
+            input_shape: Any,
+            device: Any = None,
+            dtype: Any = None,
+        ) -> Any:
+            import torch
+
+            if dtype is None:
+                dtype = self.dtype
+            if attention_mask.dim() == 3:
+                extended = attention_mask[:, None, :, :]
+            elif attention_mask.dim() == 2:
+                extended = attention_mask[:, None, None, :]
+            else:
+                raise ValueError(
+                    f"Wrong shape for attention_mask: {tuple(attention_mask.shape)}"
+                )
+            extended = extended.to(dtype=dtype)
+            return (1.0 - extended) * torch.finfo(dtype).min
+
+        type(auto_model).get_extended_attention_mask = _get_extended_attention_mask
+
+
 def _load_sentence_transformer(model_id: str) -> Any:
-    get_model_spec(model_id)
-    directory = model_dir(model_id)
-    if not is_model_installed(model_id):
-        raise ModelNotInstalledError(
-            f"Local embedding model '{model_id}' is not downloaded yet. "
-            "Open Settings -> Embedding and download the model first."
-        )
-    try:
-        from sentence_transformers import SentenceTransformer
-    except ImportError as err:  # pragma: no cover - optional dependency
-        raise LocalEmbeddingDependencyError(
-            "sentence-transformers is not installed. Run `uv sync` to install the "
-            "local embedding dependencies."
-        ) from err
-    kwargs: dict[str, Any] = {}
-    if model_id == "nomic-embed-text":
-        # nomic-embed-text-v1.5 ships custom modelling code.
-        kwargs["trust_remote_code"] = True
-    return SentenceTransformer(str(directory), **kwargs)
+    with MODEL_FILES_LOCK:
+        get_model_spec(model_id)
+        directory = model_dir(model_id)
+        if not is_model_installed(model_id):
+            raise ModelNotInstalledError(
+                f"Local embedding model '{model_id}' is not downloaded yet. "
+                "Open Settings -> Embedding and download the model first."
+            )
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as err:  # pragma: no cover - optional dependency
+            raise LocalEmbeddingDependencyError(
+                "sentence-transformers is not installed. Run `uv sync` to install the "
+                "local embedding dependencies."
+            ) from err
+        kwargs: dict[str, Any] = {}
+        if model_id == "nomic-embed-text":
+            # nomic-embed-text-v1.5 ships custom modelling code.
+            kwargs["trust_remote_code"] = True
+        try:
+            model = SentenceTransformer(str(directory), **kwargs)
+        except ImportError as err:
+            # Custom modelling code inside the model repo imports its own
+            # dependencies at load time (e.g. nomic's einops). Wrap it with
+            # the project's install hint; the raw message names `pip`, not uv.
+            raise LocalEmbeddingDependencyError(
+                f"Failed to load local embedding model '{model_id}': {err} "
+                "Install the missing package (with the same Python the server "
+                "runs on) — e.g. `uv sync` for a uv checkout."
+            ) from err
+        _attach_v5_attention_mask_compat(model)
+        return model
 
 
 def get_model(model_id: str) -> Any:

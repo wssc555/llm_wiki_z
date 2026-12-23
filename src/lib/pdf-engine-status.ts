@@ -34,6 +34,8 @@ export interface PdfEngineStatus {
   downloading: boolean
   download: PdfDownloadTask | null
   error: string
+  /** Where the engine's model weights come from, per download source. */
+  modelUrls?: { label: string; url: string }[]
 }
 
 interface StatusResponse {

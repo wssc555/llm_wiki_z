@@ -27,6 +27,11 @@
 
 **2026.12.23**
 
+- **Atomic model downloads** — local embedding models download into a temporary directory and swap into place atomically under a lock; failures and cancellations clean up the temp files and roll back, leaving no half-written model directories.
+- **transformers v5 compatibility fix** — re-adds the `get_extended_attention_mask` helper removed in transformers 5 for nomic-embed-text's remote modeling code, fixing the "test connection" error; missing-dependency errors from custom modeling code now point at `uv sync`, and `einops` was added as a dependency.
+- **Cancellable PDF engine downloads** — a watchdog thread terminates the download subprocess as soon as cancel is requested, and PaddleOCR / Docling check at phase boundaries, so cancelled downloads no longer silently finish writing to disk.
+- **Model download URLs shown** — the Embedding and PDF engine settings pages display model download URLs (official Hugging Face and the Chinese mirror), with Marker's URLs read from the surya 3.x settings object.
+- **Cancelled-state hint** — the UI now shows "download cancelled" after a cancel; settings status polling runs sequentially so a delayed response cannot overwrite a newer status.
 - **Ingest trace fixes** — cached trace snapshots are evicted by last update, and replaying them never overwrites newer live state.
 - **Restart stopped ingest tasks** — "Restart stopped" now also revives pending tasks stuck on a stale "LLM not configured" message, which also clear on their own once an ingest model is set; every restart reports how many tasks it requeued.
 

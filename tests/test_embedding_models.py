@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -405,6 +406,74 @@ def test_fetch_embedding_batch_routes_local_and_passes_role(
     assert installed_model.calls[-1]["texts"] == ["search_query: q"]
 
 
+def test_v5_attention_mask_compat_patches_missing_helper() -> None:
+    """The transformers-v5 shim matches the 4.x mask math for encoder masks."""
+    import torch
+
+    class _AutoModel:
+        def __init__(self) -> None:
+            self.config = type("Config", (), {"is_decoder": False})()
+            self.dtype = torch.float32
+
+    class _TransformerModule:
+        def __init__(self) -> None:
+            self.auto_model = _AutoModel()
+
+    class _StubST:
+        _modules = {"0": _TransformerModule()}
+
+    st_model = _StubST()
+    local_embedding._attach_v5_attention_mask_compat(st_model)
+    model = st_model._modules["0"].auto_model
+    assert hasattr(type(model), "get_extended_attention_mask")
+
+    mask_2d = torch.tensor([[1, 1, 0]], dtype=torch.float32)
+    extended = model.get_extended_attention_mask(mask_2d, (1, 3))
+    assert extended.shape == (1, 1, 1, 3)
+    assert (extended[..., 2] == torch.finfo(torch.float32).min).all()
+    assert extended[..., :2].sum() == 0
+
+    mask_3d = torch.ones(1, 2, 3, dtype=torch.float32)
+    extended3 = model.get_extended_attention_mask(mask_3d, (1, 2, 3))
+    assert extended3.shape == (1, 1, 2, 3)
+    # all-ones 3D mask → every position attended → 0 everywhere.
+    assert (extended3 == 0).all()
+
+    # Idempotent: already-patched classes are not re-wrapped.
+    patch = type(model).get_extended_attention_mask
+    local_embedding._attach_v5_attention_mask_compat(st_model)
+    assert type(model).get_extended_attention_mask is patch
+
+
+def test_missing_model_dependency_is_wrapped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A custom-code ImportError surfaces as LocalEmbeddingDependencyError."""
+    monkeypatch.setenv("LLM_WIKI_DATA_DIR", str(tmp_path / "data"))
+    target = local_embedding.model_dir("nomic-embed-text")
+    target.mkdir(parents=True)
+    (target / "config.json").write_text("{}", encoding="utf-8")
+    local_embedding.mark_model_ready("nomic-embed-text", True)
+    local_embedding.clear_model_cache()
+
+    class _BrokenModel:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            raise ImportError(
+                "This modeling file requires the following packages that were "
+                "not found in your environment: einops. Run `pip install einops`"
+            )
+
+    import sentence_transformers
+
+    monkeypatch.setattr(sentence_transformers, "SentenceTransformer", _BrokenModel)
+    try:
+        with pytest.raises(local_embedding.LocalEmbeddingDependencyError) as exc:
+            local_embedding.get_model("nomic-embed-text")
+    finally:
+        local_embedding.clear_model_cache()
+    assert "einops" in str(exc.value)
+
+
 def test_fetch_embedding_local_failure_is_wrapped(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -495,11 +564,52 @@ def test_download_task_marks_model_ready(
     assert status["modelsReady"] is True
     assert status["spec"]["nativeDim"] == 768
     assert status["spec"]["dimensionOptions"] == [256, 512, 768]
+    assert status["spec"]["repoUrl"] == "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5"
+    assert status["spec"]["mirrorUrl"] == "https://hf-mirror.com/nomic-ai/nomic-embed-text-v1.5"
+    assert Path(captured["local_dir"]).name.startswith(".nomic-embed-text.download-")
+    assert not Path(captured["local_dir"]).exists()
 
 
 def test_cancel_without_task_is_rejected() -> None:
     with pytest.raises(local_embedding.LocalEmbeddingError):
         embedding_models.cancel_download("bge-m3")
+
+
+def test_cancel_download_cleans_temporary_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LLM_WIKI_DATA_DIR", str(tmp_path / "data"))
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_snapshot_download(**kwargs: Any) -> str:
+        target = Path(kwargs["local_dir"])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "partial.bin").write_bytes(b"partial")
+        started.set()
+        release.wait(timeout=5)
+        return str(target)
+
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    embedding_models.start_download("bge-m3", "official")
+    assert started.wait(timeout=5)
+    task = embedding_models.get_task("bge-m3")
+    assert task is not None
+    assert embedding_models.cancel_download("bge-m3")["state"] in ("pending", "running")
+    release.set()
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        task = embedding_models.get_task("bge-m3")
+        if task is not None and task.state not in ("pending", "running"):
+            break
+        time.sleep(0.02)
+    assert task is not None
+    assert task.state == "cancelled"
+    assert not local_embedding.model_dir("bge-m3").exists()
+    assert not list(local_embedding.models_root_dir().glob(".bge-m3.download-*"))
 
 
 def test_all_model_status_lists_specs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -512,6 +622,8 @@ def test_all_model_status_lists_specs(monkeypatch: pytest.MonkeyPatch, tmp_path:
         assert model["installed"] is False
         assert "nativeDim" in model["spec"]
         assert model["spec"]["maxChunkTokens"] == 8192
+        assert model["spec"]["repoUrl"].startswith("https://huggingface.co/")
+        assert model["spec"]["mirrorUrl"].startswith("https://hf-mirror.com/")
 
 
 # ── HTTP surface ──────────────────────────────────────────────────────────

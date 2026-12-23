@@ -29,6 +29,8 @@ export interface LocalEmbeddingModelSpec {
   id: LocalEmbeddingModelId
   label: string
   repoId: string
+  repoUrl: string
+  mirrorUrl: string
   nativeDim: number
   /** MRL dimensions selectable in the UI; bge-m3 has none (fixed nativeDim). */
   dimensionOptions: number[]
@@ -44,6 +46,8 @@ export const LOCAL_EMBEDDING_MODEL_SPECS: Record<LocalEmbeddingModelId, LocalEmb
     id: "nomic-embed-text",
     label: "nomic-embed-text",
     repoId: "nomic-ai/nomic-embed-text-v1.5",
+    repoUrl: "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5",
+    mirrorUrl: "https://hf-mirror.com/nomic-ai/nomic-embed-text-v1.5",
     nativeDim: 768,
     dimensionOptions: [256, 512, 768],
     maxChunkTokens: 8192,
@@ -55,6 +59,8 @@ export const LOCAL_EMBEDDING_MODEL_SPECS: Record<LocalEmbeddingModelId, LocalEmb
     id: "bge-m3",
     label: "bge-m3",
     repoId: "BAAI/bge-m3",
+    repoUrl: "https://huggingface.co/BAAI/bge-m3",
+    mirrorUrl: "https://hf-mirror.com/BAAI/bge-m3",
     nativeDim: 1024,
     dimensionOptions: [1024],
     maxChunkTokens: 8192,
@@ -66,6 +72,8 @@ export const LOCAL_EMBEDDING_MODEL_SPECS: Record<LocalEmbeddingModelId, LocalEmb
     id: "embeddinggemma-2",
     label: "EmbeddingGemma 2",
     repoId: "google/embeddinggemma-2",
+    repoUrl: "https://huggingface.co/google/embeddinggemma-2",
+    mirrorUrl: "https://hf-mirror.com/google/embeddinggemma-2",
     nativeDim: 768,
     dimensionOptions: [128, 256, 512, 768],
     maxChunkTokens: 8192,

@@ -140,11 +140,19 @@ class PdfEngineAdapter(Protocol):
         """Are the model weights present in the engine's cache directory?"""
         raise NotImplementedError
 
-    def download_models(self, progress_cb: ProgressCb, source: str = "official") -> None:
+    def download_models(
+        self,
+        progress_cb: ProgressCb,
+        source: str = "official",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Download the model weights. Blocking; runs off the event loop.
 
         ``source`` is ``"official"`` or ``"cn-mirror"`` and selects the
         mirror used for the download (see the design doc §5.2).
+        ``cancel_event`` ends the download as soon as it is observed —
+        subprocess-based engines are terminated, in-process engines check
+        at the boundaries they can.
         """
         raise NotImplementedError
 
@@ -332,8 +340,14 @@ def _run_download_command(
     source: str,
     progress_cb: ProgressCb,
     env_extra: dict[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
-    """Run a model-download command in a subprocess and stream its output."""
+    """Run a model-download command in a subprocess and stream its output.
+
+    ``cancel_event`` is watched by a watchdog thread: as soon as it is set
+    the subprocess is terminated, so a cancelled download stops writing to
+    disk instead of silently running to completion in the background.
+    """
     env = dict(os.environ)
     env.update(_download_env(source))
     if env_extra:
@@ -352,11 +366,31 @@ def _run_download_command(
     except OSError as err:
         raise PdfEngineError(f"Failed to start the model download: {err}") from err
     assert process.stdout is not None
+    if cancel_event is not None:
+
+        def _watchdog() -> None:
+            while not cancel_event.is_set():
+                if process.poll() is not None:
+                    return
+                time.sleep(0.25)
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+        threading.Thread(
+            target=_watchdog,
+            name="pdf-model-download-cancel",
+            daemon=True,
+        ).start()
     for line in process.stdout:
         stripped = line.strip()
         if stripped:
             progress_cb(stripped)
     code = process.wait()
+    if cancel_event is not None and cancel_event.is_set():
+        raise PdfEngineError("The model download was cancelled")
     if code != 0:
         raise PdfEngineError(f"Model download failed with exit code {code}")
 
@@ -530,7 +564,12 @@ class PdfmuxAdapter:
 
         return read_models_marker(models_marker_path()).get("pdfmux", False) is True
 
-    def download_models(self, progress_cb: ProgressCb, source: str = "official") -> None:
+    def download_models(
+        self,
+        progress_cb: ProgressCb,
+        source: str = "official",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         try:
             importlib.import_module("pdfmux.tables")
         except ImportError as err:
@@ -542,6 +581,7 @@ class PdfmuxAdapter:
             [sys.executable, "-c", "from pdfmux.tables import warm; warm()"],
             source,
             progress_cb,
+            cancel_event=cancel_event,
         )
 
     def parse(
@@ -692,7 +732,12 @@ class DoclingAdapter:
         default_dir = Path.home() / ".cache" / "docling" / "models"
         return _cache_dir_has_content(default_dir)
 
-    def download_models(self, progress_cb: ProgressCb, source: str = "official") -> None:
+    def download_models(
+        self,
+        progress_cb: ProgressCb,
+        source: str = "official",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         from .pdf_models import docling_artifacts_dir
 
         target = docling_artifacts_dir()
@@ -703,6 +748,7 @@ class DoclingAdapter:
                 source,
                 progress_cb,
                 env_extra={"DOCLING_ARTIFACTS_PATH": str(target)},
+                cancel_event=cancel_event,
             )
             return
         progress_cb("docling-tools CLI not found, falling back to the Python API...")
@@ -713,7 +759,11 @@ class DoclingAdapter:
                 "Docling is installed but its model downloader could not be imported"
             ) from err
         progress_cb(f"Downloading Docling models into {target}...")
+        if cancel_event is not None and cancel_event.is_set():
+            raise PdfEngineError("The model download was cancelled")
         api_download(output_dir=target)
+        if cancel_event is not None and cancel_event.is_set():
+            raise PdfEngineError("The model download was cancelled")
 
     def parse(
         self,
@@ -1029,28 +1079,37 @@ def _marker_checkpoint_repos() -> list[str]:
     """Read the checkpoint repositories Marker declares for this version.
 
     The list is version specific, so it is read from the installed package
-    instead of being hard-coded.
+    instead of being hard-coded. surya 3.x keeps the values on its
+    ``settings`` object (``settings.settings``), older releases on the
+    module itself — both are scanned.
     """
     repos: list[str] = []
     try:
         from surya import settings as surya_settings
     except ImportError:
         return repos
-    candidates = [
-        getattr(surya_settings, "MODEL_CHECKPOINT", None),
-        getattr(surya_settings, "CHECKPOINT", None),
-    ]
-    for candidate in candidates:
-        if isinstance(candidate, str) and candidate:
-            repos.append(candidate)
-        elif isinstance(candidate, dict):
-            repos.extend(str(key) for key in candidate)
-    for name in dir(surya_settings):
-        if not name.isupper():
-            continue
-        value = getattr(surya_settings, name, None)
-        if isinstance(value, str) and value.startswith(("datalab-to/", "org/")):
-            repos.append(value)
+
+    def _collect(obj: Any) -> None:
+        if obj is None:
+            return
+        candidates = [
+            getattr(obj, "MODEL_CHECKPOINT", None),
+            getattr(obj, "CHECKPOINT", None),
+        ]
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate:
+                repos.append(candidate)
+            elif isinstance(candidate, dict):
+                repos.extend(str(key) for key in candidate)
+        for name in dir(obj):
+            if not name.isupper():
+                continue
+            value = getattr(obj, name, None)
+            if isinstance(value, str) and value.startswith(("datalab-to/", "org/")):
+                repos.append(value)
+
+    _collect(surya_settings)
+    _collect(getattr(surya_settings, "settings", None))
     seen: set[str] = set()
     unique: list[str] = []
     for repo in repos:
@@ -1058,6 +1117,31 @@ def _marker_checkpoint_repos() -> list[str]:
             seen.add(repo)
             unique.append(repo)
     return unique
+
+
+def _engine_model_urls(engine_id: str) -> list[dict[str, str]]:
+    """The model source URLs of ``engine_id`` for the settings page.
+
+    Both download sources are listed so users can reach the same weights
+    from either the official host or the Chinese mirror.
+    """
+    if engine_id == "docling":
+        return [
+            {"label": "官方源: docling-project (Hugging Face)", "url": "https://huggingface.co/docling-project"},
+            {"label": "国内镜像: docling-project (hf-mirror.com)", "url": "https://hf-mirror.com/docling-project"},
+        ]
+    if engine_id == "marker":
+        urls: list[dict[str, str]] = []
+        for repo_id in _marker_checkpoint_repos():
+            urls.append({"label": f"官方源: {repo_id}", "url": f"https://huggingface.co/{repo_id}"})
+            urls.append({"label": f"国内镜像: {repo_id}", "url": f"https://hf-mirror.com/{repo_id}"})
+        return urls
+    if engine_id == "paddleocr":
+        return [
+            {"label": "官方源: paddlepaddle (Hugging Face)", "url": "https://huggingface.co/paddlepaddle"},
+            {"label": "国内镜像: paddle 模型源 (百度 BOS)", "url": "https://paddle-model-ecology.bj.bcebos.com"},
+        ]
+    return []
 
 
 # ── PaddleOCR ────────────────────────────────────────────────────────────
@@ -1079,7 +1163,12 @@ class PaddleOCRAdapter:
             return True
         return _cache_dir_has_content(_paddlex_cache_dir())
 
-    def download_models(self, progress_cb: ProgressCb, source: str = "official") -> None:
+    def download_models(
+        self,
+        progress_cb: ProgressCb,
+        source: str = "official",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         try:
             from paddleocr import PPStructureV3
         except ImportError as err:
@@ -1088,6 +1177,8 @@ class PaddleOCRAdapter:
                 "PaddleOCR is not installed in this environment",
                 _install_hint(self.id),
             ) from err
+        if cancel_event is not None and cancel_event.is_set():
+            raise PdfEngineError("The model download was cancelled")
         progress_cb("Instantiating PP-StructureV3 — this downloads every sub-model...")
         pipeline: Any = None
         try:
@@ -1097,6 +1188,8 @@ class PaddleOCRAdapter:
             raise PdfEngineError(f"Failed to download the PaddleOCR models: {err}") from err
         finally:
             del pipeline
+        if cancel_event is not None and cancel_event.is_set():
+            raise PdfEngineError("The model download was cancelled")
 
     def parse(
         self,

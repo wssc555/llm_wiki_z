@@ -184,7 +184,7 @@ def _download_worker(task: DownloadTask) -> None:
 
     try:
         with _HEAVY_DOWNLOAD_LOCK:
-            adapter.download_models(progress, source=task.source)
+            adapter.download_models(progress, source=task.source, cancel_event=task.cancel_event)
     except PdfEngineError as err:
         if task.cancel_event.is_set():
             _update(
@@ -275,6 +275,8 @@ def engine_status(engine_id: str) -> dict[str, Any]:
     task = get_task(engine_id)
     downloading = bool(task and task.state in ("pending", "running"))
     models_ready = adapter.models_ready()
+    from .pdf_parse import _engine_model_urls
+
     return {
         "id": adapter.id,
         "available": adapter.is_available(),
@@ -283,6 +285,7 @@ def engine_status(engine_id: str) -> dict[str, Any]:
         "downloading": downloading,
         "download": task.snapshot() if task else None,
         "error": (task.error if task and task.state == "failed" else ""),
+        "modelUrls": _engine_model_urls(adapter.id),
     }
 
 
