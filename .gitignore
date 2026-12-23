@@ -49,8 +49,9 @@ tests/*
 *.sln
 *.sw?
 
-# Logs
+# Logs and runtime PID
 *.log
+wiki.pid
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
