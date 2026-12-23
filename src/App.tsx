@@ -472,6 +472,7 @@ function App() {
               typeof savedApi.mcpEnabled === "boolean"
                 ? savedApi.mcpEnabled
                 : false,
+            proxyAllowPrivate: savedApi.proxyAllowPrivate === true,
             token: typeof savedApi.token === "string" ? savedApi.token : "",
           })
         }

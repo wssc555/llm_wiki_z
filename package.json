@@ -63,6 +63,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "fast-check": "^4.11.0",
     "graphology-types": "^0.24.8",
+    "happy-dom": "^21.0.4",
     "typescript": "^5.9.3",
     "vite": "^8.4.2",
     "vitest": "^4.1.12"

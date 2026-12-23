@@ -260,7 +260,9 @@ def _sanitize_relative(raw: str) -> str:
 async def _read_body(request: Request) -> dict:
     import json
 
-    raw = await request.body()
+    from .body import read_body_limited
+
+    raw = await read_body_limited(request)
     if not raw:
         raise ApiError(400, "Request body is required")
     try:

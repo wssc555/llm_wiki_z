@@ -62,16 +62,27 @@ def test_error_envelope_shapes() -> None:
     assert r.json() == {"ok": False, "error": "Unauthorized"}
 
 
-def test_state_put_shallow_merge_and_replace() -> None:
+def test_state_put_shallow_merge_and_deletes() -> None:
     client, settings = _client()
     auth = {"x-llm-wiki-token": settings.web_token}
     assert client.put("/api/v1/state", json={"a": {"x": 1}, "b": 1}, headers=auth).status_code == 200
     merged = client.put("/api/v1/state", json={"a": {"y": 2}}, headers=auth).json()["state"]
     assert merged == {"a": {"y": 2}, "b": 1}
-    replaced = client.put(
-        "/api/v1/state", json={"replace": True, "state": {"c": 3}}, headers=auth
+    deleted = client.put(
+        "/api/v1/state", json={"state": {"c": 3}, "deletes": ["b"]}, headers=auth
     ).json()["state"]
-    assert replaced == {"c": 3}
+    assert deleted == {"a": {"y": 2}, "c": 3}
+    # `replace` is no longer a protocol: it merges like any other state map.
+    merged_again = client.put(
+        "/api/v1/state", json={"replace": True, "state": {"d": 4}}, headers=auth
+    ).json()["state"]
+    assert merged_again == {"a": {"y": 2}, "c": 3, "d": 4}
+    assert client.put(
+        "/api/v1/state", json={"state": {}, "deletes": "b"}, headers=auth
+    ).status_code == 400
+    assert client.put(
+        "/api/v1/state", json={"state": {}, "deletes": [1]}, headers=auth
+    ).status_code == 400
 
 
 # ── raw query parsing (Rust percent_decode parity) ───────────────────────
@@ -96,17 +107,62 @@ def test_fs_path_plus_not_turned_into_space() -> None:
 
 
 def test_allow_unauthenticated_relaxes_only_reads() -> None:
-    client, _ = _client(state={"apiConfig": {"allowUnauthenticated": True}})
-    assert client.get("/api/v1/state").status_code == 200
+    secret = "state-secret-token"
+    client, settings = _client(
+        state={"apiConfig": {"allowUnauthenticated": True, "token": secret}}
+    )
+    auth = {"x-llm-wiki-token": secret}
+    assert settings.data_dir is not None
+    project_dir = settings.data_dir / "project"
+    (project_dir / "wiki").mkdir(parents=True)
+    (settings.data_dir / "app-state.json").write_text(
+        json.dumps(
+            {
+                "apiConfig": {"allowUnauthenticated": True, "token": secret},
+                "projectRegistry": {
+                    "p": {"name": "demo", "path": str(project_dir)},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config.invalidate_app_state_cache()
+    project_id = "p"
+
+    assert client.get("/api/v1/projects").status_code == 200
+    searched = client.post(
+        f"/api/v1/projects/{project_id}/search", json={"query": "hello"}
+    )
+    assert searched.status_code == 200, searched.text
+
     forced = [
-        client.post("/api/v1/projects/current/pages/write", json={"path": "wiki/x.md", "content": "hi"}),
-        client.post("/api/v1/projects/current/pages/embed", json={"path": "wiki/x.md"}),
-        client.post("/api/v1/projects/current/chat", json={"message": "hi"}),
+        client.put("/api/v1/state", json={"state": {"x": 1}}),
+        client.post("/api/v1/projects/open", json={"path": str(project_dir)}),
+        client.post(
+            f"/api/v1/projects/{project_id}/pages/write",
+            json={"path": "wiki/x.md", "content": "hi"},
+        ),
+        client.post(f"/api/v1/projects/{project_id}/pages/embed", json={"path": "wiki/x.md"}),
+        client.post(f"/api/v1/projects/{project_id}/chat", json={"message": "hi"}),
         client.get("/api/v1/fs"),
         client.get("/api/v1/events"),
         client.post("/api/v1/proxy", json={"url": "http://x"}),
     ]
     assert all(r.status_code == 401 for r in forced)
+
+    anonymous_state = client.get("/api/v1/state")
+    assert anonymous_state.status_code == 200
+    assert secret not in anonymous_state.text
+    anonymous_config = anonymous_state.json()["state"]["apiConfig"]
+    assert anonymous_config.get("token") is None
+    assert anonymous_config.get("allowUnauthenticated") is True
+
+    authorized_state = client.get("/api/v1/state", headers=auth)
+    assert authorized_state.status_code == 200
+    assert authorized_state.json()["state"]["apiConfig"]["token"] == secret
+    assert client.put(
+        "/api/v1/state", json={"state": {"ok": True}}, headers=auth
+    ).status_code == 200
 
 
 def test_proxy_405_envelope_for_get() -> None:

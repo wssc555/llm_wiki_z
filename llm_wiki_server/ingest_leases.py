@@ -8,8 +8,10 @@ background ingest worker design.
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
+import logging
 import math
 import os
 import time
@@ -23,6 +25,8 @@ from typing import Any
 
 from .process_locks import file_lock
 
+logger = logging.getLogger(__name__)
+
 LEASE_FILENAME = "project-lease.json"
 DEFAULT_LEASE_TTL_S = 30.0
 
@@ -34,6 +38,17 @@ def project_mutation[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     """Protect a synchronous operation whose first argument is its project root."""
     @wraps(function)
     def guarded(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            # File locks are blocking; calling this on the event-loop thread
+            # would stall every request. Warn (do not fail) to catch drift.
+            logger.warning(
+                "project_mutation %s ran on the event loop; offload with asyncio.to_thread",
+                getattr(function, "__qualname__", function),
+            )
         root = args[0] if args else kwargs["project_path"]
         with mutation_guard(Path(str(root))):
             return function(*args, **kwargs)

@@ -47,6 +47,7 @@ Known deviations from the Rust behaviour
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -60,6 +61,7 @@ from fastapi.responses import JSONResponse
 
 from .. import ingest_leases
 from ..errors import ApiError
+from .body import read_body_limited
 
 logger = logging.getLogger(__name__)
 
@@ -524,7 +526,7 @@ async def list_reviews(request: Request, project_id: str) -> JSONResponse:
 
     project = _resolve(request, project_id)
     query = parse_review_query(request.url.query)
-    reviews = load_review_items(Path(project["path"]), query)
+    reviews = await asyncio.to_thread(load_review_items, Path(project["path"]), query)
     return ok(
         {
             "projectId": project["id"],
@@ -552,7 +554,7 @@ async def patch_review(request: Request, project_id: str, review_id: str) -> JSO
     from .api import ok
 
     project = _resolve(request, project_id)
-    body = _read_patch_body(await request.body())
+    body = _read_patch_body(await read_body_limited(request))
 
     resolved = body.get("resolved")
     if resolved is not None and not isinstance(resolved, bool):
@@ -563,7 +565,9 @@ async def patch_review(request: Request, project_id: str, review_id: str) -> JSO
     if action is not None and not isinstance(action, str):
         raise ApiError(400, "Invalid request body: 'action' must be a string")
 
-    if not patch_review_item(Path(project["path"]), review_id, target_resolved, action):
+    if not await asyncio.to_thread(
+        patch_review_item, Path(project["path"]), review_id, target_resolved, action
+    ):
         raise ApiError(404, f"Review item '{review_id}' not found")
     return ok(
         {
@@ -579,7 +583,9 @@ async def delete_review(request: Request, project_id: str, review_id: str) -> JS
     from .api import ok
 
     project = _resolve(request, project_id)
-    if not delete_review_item(Path(project["path"]), review_id):
+    if not await asyncio.to_thread(
+        delete_review_item, Path(project["path"]), review_id
+    ):
         raise ApiError(404, f"Review item '{review_id}' not found")
     return ok(
         {
@@ -611,7 +617,7 @@ async def resolve_reviews(request: Request, project_id: str) -> JSONResponse:
     from .api import ok
 
     project = _resolve(request, project_id)
-    raw = await request.body()
+    raw = await read_body_limited(request)
     try:
         body = json.loads(raw)
     except json.JSONDecodeError as err:
@@ -624,7 +630,9 @@ async def resolve_reviews(request: Request, project_id: str) -> JSONResponse:
     if action is not None and not isinstance(action, str):
         raise ApiError(400, "Invalid request body: 'action' must be a string")
 
-    resolved, not_found = resolve_review_items(Path(project["path"]), ids, action)
+    resolved, not_found = await asyncio.to_thread(
+        resolve_review_items, Path(project["path"]), ids, action
+    )
     return ok(
         {
             "projectId": project["id"],

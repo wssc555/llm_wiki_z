@@ -15,6 +15,7 @@ import { acquireProjectLease, isLeaseBusy } from "./lease"
 import { pipelineContext } from "./context"
 import { withProjectLock } from "@/lib/project-mutex"
 import { createScheduledImportScheduler } from "./scheduled-import"
+import { isNotFound } from "@/lib/http-errors"
 import type { InboxCommandRecord, WorkerEvent, IngestCommand } from "./protocol"
 
 export interface WorkerRuntimeDependencies {
@@ -282,7 +283,7 @@ export class IngestWorkerRuntime {
       ),
       fileExists: async (path) => {
         try { await stat(path); return true }
-        catch (error) { if (error instanceof Error && /^HTTP 404:/.test(error.message)) return false; throw error }
+        catch (error) { if (isNotFound(error)) return false; throw error }
       },
       getFileMd5: async (path) => (await stat(path)).md5,
       getFileModifiedTime: async (path) => (await stat(path)).modified,

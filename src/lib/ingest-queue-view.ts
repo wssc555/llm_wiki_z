@@ -154,13 +154,17 @@ export async function attachQueueView(id: string): Promise<void> {
       if (started !== epoch) { unlisten(); return }
       unlisteners.push(unlisten)
     }
-  } finally {
-    if (started === epoch) timer = setInterval(refresh, 5_000)
+  } catch (error) {
+    if (started === epoch) {
+      for (const unlisten of unlisteners) unlisten()
+      unlisteners = []
+    }
+    throw error
   }
-  if (started === epoch) {
-    await refreshQueueView()
-    if (started === epoch) await replayTraces(id)
-  }
+  if (started !== epoch) return
+  timer = setInterval(refresh, 5_000)
+  await refreshQueueView()
+  if (started === epoch) await replayTraces(id)
 }
 
 /** Wait for worker application, rather than an optimistic local edit. */

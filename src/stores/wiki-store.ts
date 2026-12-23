@@ -255,6 +255,8 @@ interface ApiConfig {
   allowUnauthenticated: boolean
   allowLanAccess: boolean
   mcpEnabled: boolean
+  /** Explicit opt-in for /proxy to reach loopback/private targets. */
+  proxyAllowPrivate?: boolean
   token: string
 }
 
@@ -828,6 +830,7 @@ export const useWikiStore = create<WikiState>((set) => ({
     allowUnauthenticated: false,
     allowLanAccess: false,
     mcpEnabled: false,
+    proxyAllowPrivate: false,
     token: "",
   },
 

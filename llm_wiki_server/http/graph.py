@@ -48,6 +48,7 @@ Known deviations from the Rust behaviour
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import threading
@@ -428,7 +429,7 @@ async def project_graph(request: Request, project_id: str) -> JSONResponse:
             raise ApiError(400, "limit must be a positive integer")
         limit = min(parsed_limit, HARD_GRAPH_LIMIT)
 
-    graph = _load_graph(Path(project["path"]))
+    graph = await asyncio.to_thread(_load_graph, Path(project["path"]))
     page = select_graph_page(graph.nodes, graph.edges, q, node_type, offset, limit, paged_edges)
     return ok(
         {

@@ -1,3 +1,4 @@
+import { isNotFound } from "@/lib/http-errors"
 import { deleteFile, listDirectory, readFile, writeFile } from "@/commands/fs"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import { sourceIdentityForPath, sourceReferenceIdentity } from "@/lib/source-identity"
@@ -14,7 +15,7 @@ function markdownFiles(nodes: FileNode[]): FileNode[] {
 async function deleteIfPresent(path: string): Promise<void> {
   try { await deleteFile(path) }
   catch (error) {
-    if (!(error instanceof Error) || !/^HTTP 404:/.test(error.message)) throw error
+    if (!isNotFound(error)) throw error
   }
 }
 
@@ -33,7 +34,7 @@ export async function cleanupSource(projectPath: string, sourcePath: string, fil
   let nodes: FileNode[]
   try { nodes = await listDirectory(`${root}/wiki`) }
   catch (error) {
-    if (error instanceof Error && /^HTTP 404:/.test(error.message)) return
+    if (isNotFound(error)) return
     throw error
   }
   const pagesToDelete: string[] = []

@@ -22,6 +22,10 @@ export interface PdfDownloadTask {
   finishedAt: number | null
 }
 
+export type PdfModelUrlLabelKey =
+  | "pdfEngine.modelSourceOfficial"
+  | "pdfEngine.modelSourceMirror"
+
 export interface PdfEngineStatus {
   id: PdfEngineId
   /** Is the engine's Python package installed? */
@@ -35,7 +39,7 @@ export interface PdfEngineStatus {
   download: PdfDownloadTask | null
   error: string
   /** Where the engine's model weights come from, per download source. */
-  modelUrls?: { label: string; url: string }[]
+  modelUrls?: { labelKey: PdfModelUrlLabelKey; param: string; url: string }[]
 }
 
 interface StatusResponse {

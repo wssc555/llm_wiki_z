@@ -8,6 +8,7 @@ is covered by the engines that ship without models.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import shutil
 import sys
 import tempfile
@@ -96,6 +97,14 @@ def test_adapters_satisfy_the_contract(engine: str) -> None:
     assert isinstance(adapter.models_ready(), bool)
     assert callable(adapter.download_models)
     assert callable(adapter.parse)
+
+
+def test_every_downloadable_adapter_accepts_cancel_event() -> None:
+    for adapter in pdf_parse.list_adapters():
+        if not adapter.requires_models:
+            continue
+        signature = inspect.signature(adapter.download_models)
+        assert "cancel_event" in signature.parameters, adapter.id
 
 
 def test_engines_without_models_report_ready() -> None:

@@ -39,6 +39,7 @@ from ..events import (
     wait_sse_item,
 )
 from . import security
+from .body import read_body_limited
 
 MAX_IN_FLIGHT_CHAT_STREAMS = 8
 
@@ -304,7 +305,7 @@ async def run_turn(
 
         event = "cancelled" if isinstance(err, AgentTurnCancelled) else "error"
         return {"event": event, "data": {"ok": False, "error": str(err)}}
-    persist_chat_response(app, prepared, response)
+    await asyncio.to_thread(persist_chat_response, app, prepared, response)
     return {"event": "done", "data": external_chat_response(response)}
 
 
@@ -319,7 +320,11 @@ async def chat(request: Request, project_id: str) -> Response:
 
     body = await _read_body(request)
     streaming = wants_streaming(body, request)
-    prepared = prepare_chat(request.app, settings, project_id, body)
+    # Lazy app-state init must stay on the loop so concurrent requests cannot
+    # each create their own session store / cancellation registry.
+    session_store(request.app)
+    cancel_registry(request.app)
+    prepared = await asyncio.to_thread(prepare_chat, request.app, settings, project_id, body)
     app = request.app
 
     def finish() -> None:
@@ -338,7 +343,7 @@ async def chat(request: Request, project_id: str) -> Response:
                 raise ApiError(499, str(err)) from err
             raise ApiError(502, str(err)) from err
         finish()
-        persist_chat_response(app, prepared, response)
+        await asyncio.to_thread(persist_chat_response, app, prepared, response)
         return JSONResponse(external_chat_response(response))
 
     if not await _acquire_slot():
@@ -419,7 +424,7 @@ async def cancel_chat(request: Request, project_id: str, session_id: str) -> JSO
 
 
 async def _read_body(request: Request) -> dict[str, Any]:
-    raw = await request.body()
+    raw = await read_body_limited(request)
     if not raw:
         return {}
     try:

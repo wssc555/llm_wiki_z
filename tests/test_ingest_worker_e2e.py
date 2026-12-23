@@ -144,10 +144,17 @@ class _Backend:
 
 @pytest.fixture
 def worker_backend(tmp_path: Path):
+    require_e2e = os.environ.get("REQUIRE_WORKER_E2E") == "1"
     if not (ROOT / "dist-worker/index.mjs").is_file():
-        pytest.skip("Build the real Node worker first: npm run build:worker")
+        message = "Build the real Node worker first: npm run build:worker"
+        if require_e2e:
+            pytest.fail(f"worker e2e artifacts missing in CI: {message}")
+        pytest.skip(message)
     if shutil.which("node") is None:
-        pytest.skip("Real worker integration requires Node on PATH")
+        message = "Real worker integration requires Node on PATH"
+        if require_e2e:
+            pytest.fail(f"worker e2e prerequisites missing in CI: {message}")
+        pytest.skip(message)
 
     fake = _FakeLlm()
     fake_thread = threading.Thread(target=fake.serve_forever, daemon=True)

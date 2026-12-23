@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from collections.abc import Callable
 from typing import Any, Final
 from urllib.parse import unquote
 
@@ -47,6 +48,14 @@ _TOKEN_ALWAYS_POST_SUFFIXES: Final = (
     "/pages/embed",
     "/chat",
     "/chat/cancel",
+)
+
+#: Read semantics POSTs that stay relaxed under ``allowUnauthenticated``;
+#: every other non-safe method needs the token.
+_UNAUTHED_READ_POST: Final = (
+    "/search",  # POST /api/v1/projects/{id}/search
+    "/vector/search",  # POST /api/v1/projects/{id}/vector/search
+    "/embedding/fetch",  # POST /api/v1/embedding/fetch
 )
 
 _ALLOWED_ORIGIN_PREFIXES: Final = (
@@ -192,11 +201,17 @@ def is_token_authorized(settings: config.Settings, request: Request) -> bool:
 def token_always_required(method: str, path: str) -> bool:
     if any(path == prefix or path.startswith(f"{prefix}/") for prefix in _TOKEN_ALWAYS_REQUIRED):
         return True
-    return (
+    if (
         method.upper() == "POST"
         and path.startswith(f"{API_PREFIX}/projects/")
         and path.rstrip("/").endswith(_TOKEN_ALWAYS_POST_SUFFIXES)
-    )
+    ):
+        return True
+    if method.upper() in ("GET", "HEAD"):
+        return False
+    # Every other POST/PUT/PATCH/DELETE needs a token even when anonymous
+    # read access is enabled: writes could otherwise replace apiConfig.token.
+    return not any(path.rstrip("/").endswith(suffix) for suffix in _UNAUTHED_READ_POST)
 
 
 def is_authorized(settings: config.Settings, request: Request) -> bool:
@@ -216,9 +231,11 @@ class RateLimiter:
         self,
         window: float = RATE_LIMIT_WINDOW,
         limit: int = RATE_LIMIT_MAX_REQUESTS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._window = window
         self._limit = limit
+        self._clock = clock
         self._hits: deque[float] = deque()
 
     def should_limit(self, path: str) -> bool:
@@ -228,7 +245,7 @@ class RateLimiter:
         return path.startswith("/api/v1")
 
     def allow(self) -> bool:
-        now = time.monotonic()
+        now = self._clock()
         while self._hits and now - self._hits[0] > self._window:
             self._hits.popleft()
         if len(self._hits) >= self._limit:

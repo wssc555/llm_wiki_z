@@ -78,7 +78,7 @@ def test_unauthorized_body_keeps_error_envelope(client: TestClient) -> None:
 # ── state ────────────────────────────────────────────────────────────────
 
 
-def test_state_shallow_merge_and_replace(client: TestClient) -> None:
+def test_state_shallow_merge_and_deletes(client: TestClient) -> None:
     payload = {"a": 1, "nested": {"b": 2}}
     assert client.put("/api/v1/state", json=payload, headers=TOKEN_HEADERS).json()["ok"]
 
@@ -88,11 +88,14 @@ def test_state_shallow_merge_and_replace(client: TestClient) -> None:
     assert merged["a"] == 1
     assert merged["nested"] == {"c": 3}
 
-    replaced = client.put(
-        "/api/v1/state", json={"only": True, "replace": True}, headers=TOKEN_HEADERS
+    deleted = client.put(
+        "/api/v1/state",
+        json={"only": True, "deletes": ["a", "nested"]},
+        headers=TOKEN_HEADERS,
     ).json()["state"]
-    assert replaced["only"] is True
-    assert "a" not in replaced
+    assert deleted["only"] is True
+    assert "a" not in deleted
+    assert "nested" not in deleted
 
 
 # ── envelope shapes ──────────────────────────────────────────────────────

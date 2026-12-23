@@ -652,7 +652,12 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
             </p>
             <div className="space-y-1 text-xs text-muted-foreground">
               <p>
-                {t("settings.sections.embedding.modelDownloadUrl")}: {" "}
+                {t(
+                  `settings.sections.pdfEngine.${
+                    localSource === "cn-mirror" ? "modelSourceMirror" : "modelSourceOfficial"
+                  }`,
+                  { param: localSpec.repoId },
+                )}{" "}
                 <a
                   className="break-all text-primary underline underline-offset-2"
                   href={localSource === "cn-mirror" ? localSpec.mirrorUrl : localSpec.repoUrl}
@@ -663,7 +668,7 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
                 </a>
               </p>
               <p>
-                {t("settings.sections.embedding.modelOfficialUrl")}: {" "}
+                {t("settings.sections.pdfEngine.modelSourceOfficial", { param: localSpec.repoId })}{" "}
                 <a
                   className="break-all text-primary underline underline-offset-2"
                   href={localSpec.repoUrl}

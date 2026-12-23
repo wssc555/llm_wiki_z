@@ -1279,7 +1279,7 @@ class FileSyncService:
         await asyncio.to_thread(self._stop_sync)
 
     async def status(self) -> dict[str, Any]:
-        queue_state = self._read_queue_locked()
+        queue_state = await asyncio.to_thread(self._read_queue_locked)
         tasks = queue_state.tasks
         observer = self._observer
         watching = bool(observer is not None and observer.is_alive())
@@ -1311,7 +1311,7 @@ class FileSyncService:
         )
 
     async def take_changes(self) -> dict[str, Any]:
-        return self._read_queue_locked().to_dict()
+        return (await asyncio.to_thread(self._read_queue_locked)).to_dict()
 
     async def enqueue(self, paths: Sequence[str | Path]) -> dict[str, Any]:
         return await asyncio.to_thread(self._enqueue_sync, paths)

@@ -8,14 +8,22 @@ event ordering, cancellation, and the iteration-limit answer.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from llm_wiki_server.agent import runtime as runtime_module
+from llm_wiki_server.agent import tools
 from llm_wiki_server.agent.cancel import AgentCancellationRegistry, AgentTurnCancelled
-from llm_wiki_server.agent.provider import LlmConfig
+from llm_wiki_server.agent.provider import (
+    EMPTY_CONTENT_MESSAGE,
+    LlmConfig,
+    ProviderError,
+    ProviderErrorKind,
+)
 from llm_wiki_server.agent.runtime import AgentRuntime
 from llm_wiki_server.agent.types import AgentChatRequest, AgentMode, AgentToolOptions
 
@@ -105,11 +113,13 @@ def install_client(monkeypatch: pytest.MonkeyPatch, replies: Sequence[str]) -> l
     return created
 
 
-def request(message: str = "agent runtime") -> AgentChatRequest:
+def request(
+    message: str = "agent runtime", mode: AgentMode = AgentMode.STANDARD
+) -> AgentChatRequest:
     return AgentChatRequest(
         message=message,
         session_id="loop-session",
-        mode=AgentMode.STANDARD,
+        mode=mode,
         tools=AgentToolOptions(wiki=True, web=False, anytxt=False),
     )
 
@@ -232,3 +242,152 @@ async def test_iteration_limit_reports_generated_files(
 
     assert "Generated files:" in response["message"]
     assert "agent-workspace/deck/index.html" in response["message"]
+
+
+async def test_tool_failure_becomes_observation_and_loop_continues(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    clients = install_client(
+        monkeypatch,
+        [
+            '{"action":"tool","tool":"wiki.read_page","path":"wiki/missing-page.md"}',
+            '{"action":"final","answer":"recovered after tool failure"}',
+        ],
+    )
+    runtime = AgentRuntime("p1", str(project), None, ollama_config(), None, None)
+
+    response = await runtime.run_once(request())
+
+    assert response["message"] == "recovered after tool failure"
+    failed = [
+        event
+        for event in response["toolEvents"]
+        if event["tool"] == "wiki.read_page" and event["status"] == "failed"
+    ]
+    assert failed
+    assert "Failed to read page metadata" in failed[0]["detail"]
+    assert any(
+        event["type"] == "toolEnd"
+        and event["tool"] == "wiki.read_page"
+        and str(event.get("output", "")).startswith("failed:")
+        for event in response["events"]
+    )
+    assert len(clients[0].calls) == 2
+    second_prompt = clients[0].calls[1][1]
+    assert "Tool observations so far:" in second_prompt
+    assert "wiki.read_page" in second_prompt
+    assert "failed:" in second_prompt
+
+
+async def test_tool_failure_terminates_at_configured_iteration_budget(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    failing_action = (
+        '{"action":"tool","tool":"workspace.write_file",'
+        '"path":"../escape.md","content":"x"}'
+    )
+    clients = install_client(monkeypatch, [failing_action, failing_action, failing_action, failing_action])
+    runtime = AgentRuntime("p1", str(project), None, ollama_config(), None, None)
+
+    response = await runtime.run_once(request(mode=AgentMode.FAST))
+
+    assert "tool-iteration limit after 4 step(s)" in response["message"]
+    assert "4 tool observation(s)" in response["message"]
+    failed = [
+        event
+        for event in response["toolEvents"]
+        if event["tool"] == "workspace.write_file" and event["status"] == "failed"
+    ]
+    assert len(failed) == 4
+    assert len(clients[0].calls) == 4
+    assert not (project / "escape.md").exists()
+
+
+async def test_cancel_during_tool_execution_ends_without_later_tools(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    clients = install_client(
+        monkeypatch,
+        ['{"action":"tool","tool":"wiki.search","query":"agent runtime"}'],
+    )
+    started = asyncio.Event()
+    aborted = asyncio.Event()
+
+    async def slow_tool(name: str, tool_input: dict[str, Any], context: Any) -> Any:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            aborted.set()
+
+    monkeypatch.setattr(tools, "execute_tool", slow_tool)
+    runtime = AgentRuntime("p1", str(project), None, ollama_config(), None, None)
+    registry = AgentCancellationRegistry()
+    token = registry.start("p1", "loop-session", "r1")
+    events: list[dict[str, Any]] = []
+
+    task = asyncio.create_task(runtime.run_once(request(), token, events.append))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert registry.cancel("p1", "loop-session", "r1") is True
+        with pytest.raises(AgentTurnCancelled):
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+    assert aborted.is_set()
+    assert len(clients[0].calls) == 1
+    assert not any(
+        event["type"] in {"toolEnd", "done", "referenceAdded"} for event in events
+    )
+    assert [event["type"] for event in events].count("toolStart") == 1
+
+
+class FailingClient(ScriptedClient):
+    """Raises a canned transport error instead of returning a reply."""
+
+    def __init__(self, config: LlmConfig, error: ProviderError) -> None:
+        super().__init__(config, [])
+        self._error = error
+
+    def _next(self, system: str, user: str) -> str:
+        self.calls.append((system, user))
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        EMPTY_CONTENT_MESSAGE,
+        "Invalid LLM JSON: expected a JSON object",
+    ],
+)
+async def test_provider_error_emits_error_event_and_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+    project: Path,
+    message: str,
+) -> None:
+    created: list[FailingClient] = []
+
+    def factory(config: LlmConfig) -> FailingClient:
+        client = FailingClient(
+            config, ProviderError(message, kind=ProviderErrorKind.PROVIDER)
+        )
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(runtime_module, "LlmClient", factory)
+    runtime = AgentRuntime("p1", str(project), None, ollama_config(), None, None)
+    events: list[dict[str, Any]] = []
+
+    with pytest.raises(ProviderError, match=message):
+        await runtime.run_once(request(), None, events.append)
+
+    errors = [event for event in events if event["type"] == "error"]
+    assert errors and errors[-1]["message"] == message
+    assert not any(event["type"] == "done" for event in events)
+    assert len(created) == 1
+    assert len(created[0].calls) == 1

@@ -80,14 +80,15 @@ describe("headless scheduled import", () => {
     expect(JSON.parse(files.get(dbPath)!).directories["/inbox"].files).toEqual({ "/inbox/paper.pdf": "old-hash" })
   })
 
-  it("cleans previously imported sources after project watch exclusions change", async () => {
+  it("retains previously imported sources when project watch exclusions change", async () => {
     const { deps, files, scheduler } = setup()
+    files.set("/inbox/paper.pdf", "content")
     await scheduler.scan(project, config)
     vi.mocked(deps.loadSourceWatchConfig).mockResolvedValue(normalizeSourceWatchConfig({ excludeGlobs: ["*.pdf"] }))
     await scheduler.scan(project, config)
-    expect(deps.discardTasksForSources).toHaveBeenCalledWith(project, ["/projects/one/raw/sources/scheduled-import/paper.pdf"])
-    expect(deps.deleteSourceFile).toHaveBeenCalledWith(project, "/projects/one/raw/sources/scheduled-import/paper.pdf", true)
-    expect(files.get("/projects/one/.llm-wiki/scheduled-import-db.json")).not.toContain("paper.pdf")
+    expect(deps.discardTasksForSources).not.toHaveBeenCalled()
+    expect(deps.deleteSourceFile).not.toHaveBeenCalled()
+    expect(files.get("/projects/one/.llm-wiki/scheduled-import-db.json")).toContain("paper.pdf")
   })
 
   it("applies each project's persisted directory and glob exclusions", async () => {
@@ -348,5 +349,45 @@ describe("headless scheduled import", () => {
     expect(deps.getFileMd5).not.toHaveBeenCalled()
     expect(deps.copyFile).not.toHaveBeenCalled()
     expect(deps.enqueue).not.toHaveBeenCalled()
+  })
+
+  it("keeps the mirror and wiki page when a previously imported file now exceeds the limit", async () => {
+    const { deps, files, scheduler } = setup()
+    files.set("/inbox/paper.pdf", "content")
+    await scheduler.scan(project, config)
+    vi.mocked(deps.getFileSize).mockResolvedValue(101 * 1024 * 1024)
+    await scheduler.scan(project, config)
+    expect(deps.deleteSourceFile).not.toHaveBeenCalled()
+    const db = JSON.parse(files.get("/projects/one/.llm-wiki/scheduled-import-db.json")!)
+    expect(db.directories["/inbox"].files["/inbox/paper.pdf"]).toBe("content-hash")
+    expect(scheduler.getStatus(project.id)?.warnings?.[0]).toContain("exceeds")
+  })
+
+  it("deletes the mirror and wiki page only after the source file is really gone", async () => {
+    const { deps, files, scheduler } = setup()
+    files.set("/inbox/paper.pdf", "content")
+    await scheduler.scan(project, config)
+    files.delete("/inbox/paper.pdf")
+    vi.mocked(deps.listDirectory).mockResolvedValue([])
+    await scheduler.scan(project, config)
+    const destination = "/projects/one/raw/sources/scheduled-import/paper.pdf"
+    expect(deps.discardTasksForSources).toHaveBeenCalledWith(project, [destination])
+    expect(deps.deleteSourceFile).toHaveBeenCalledWith(project, destination, true)
+  })
+
+  it("does not delete a mirror when source stat fails with 401", async () => {
+    const { deps, files, scheduler } = setup()
+    files.set("/inbox/paper.pdf", "content")
+    await scheduler.scan(project, config)
+    vi.mocked(deps.listDirectory).mockResolvedValue([])
+    vi.mocked(deps.fileExists).mockImplementation(async (path) => {
+      if (path === "/inbox/paper.pdf") throw new Error("HTTP 401: Unauthorized")
+      return files.has(path)
+    })
+    await scheduler.scan(project, config)
+    expect(deps.deleteSourceFile).not.toHaveBeenCalled()
+    const db = JSON.parse(files.get("/projects/one/.llm-wiki/scheduled-import-db.json")!)
+    expect(db.directories["/inbox"].files["/inbox/paper.pdf"]).toBe("content-hash")
+    expect(scheduler.getStatus(project.id)?.lastError).toContain("HTTP 401")
   })
 })

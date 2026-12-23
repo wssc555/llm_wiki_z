@@ -9,6 +9,7 @@
 import { apiBase, apiPath, apiToken, apiUrl, authHeaders, WebUiUnsupportedError } from "./runtime"
 import { notifyAuthRecheck, notifyUnauthorized } from "@/stores/auth-store"
 import { requestServerFolderPicker } from "@/lib/server-folder-picker"
+import { isNotFound } from "@/lib/http-errors"
 
 type Args = Record<string, unknown> | undefined
 
@@ -27,7 +28,9 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
   }
   if (!response.ok) {
     const message = await readErrorMessage(response)
-    throw new Error(message)
+    // Carry the HTTP status on the error so callers (e.g. `isNotFound`) can
+    // distinguish e.g. a 404 from a 401 without parsing the message text.
+    throw Object.assign(new Error(message), { status: response.status })
   }
   return response
 }
@@ -177,8 +180,9 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
       try {
         await requestJson(apiPath("/fs/stat", { path: String(params.path) }))
         return true as T
-      } catch {
-        return false as T
+      } catch (err) {
+        if (isNotFound(err)) return false as T
+        throw err
       }
     }
     case "get_file_size":
@@ -511,6 +515,7 @@ type Handler = (event: { payload: unknown }) => void
 
 const listeners = new Map<string, Set<Handler>>()
 const attachedNames = new Set<string>()
+const attachedHandlers = new Map<string, EventListener>()
 let eventSource: EventSource | null = null
 
 function dispatch(event: string, payload: unknown): void {
@@ -545,14 +550,18 @@ function ensureEventSource(): void {
 
 function attachEventName(name: string): void {
   if (!eventSource) return
-  eventSource.addEventListener(name, (event) => {
+  const previous = attachedHandlers.get(name)
+  if (previous) eventSource.removeEventListener(name, previous)
+  const listener: EventListener = (event) => {
     const message = event as MessageEvent<string>
     try {
       dispatch(name, JSON.parse(message.data))
     } catch {
       dispatch(name, message.data)
     }
-  })
+  }
+  attachedHandlers.set(name, listener)
+  eventSource.addEventListener(name, listener)
 }
 
 /**
@@ -566,6 +575,7 @@ export function resetEventSource(): void {
     eventSource.close()
     eventSource = null
   }
+  attachedHandlers.clear()
 }
 
 export async function listen<T>(
@@ -585,6 +595,12 @@ export async function listen<T>(
   ensureEventSource()
   return () => {
     handlers.delete(wrapped)
+    if (handlers.size > 0) return
+    listeners.delete(event)
+    attachedNames.delete(event)
+    const attached = attachedHandlers.get(event)
+    if (attached && eventSource) eventSource.removeEventListener(event, attached)
+    attachedHandlers.delete(event)
   }
 }
 
@@ -648,20 +664,25 @@ async function streamAgentTurn(projectId: string, args: Args): Promise<string> {
     dispatch(AGENT_EVENT, { sessionId, runId, event: payload, terminal: name })
   }
 
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let boundary = buffer.indexOf("\n\n")
-    while (boundary >= 0) {
-      const frame = buffer.slice(0, boundary)
-      buffer = buffer.slice(boundary + 2)
-      handleFrame(frame)
-      boundary = buffer.indexOf("\n\n")
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let boundary = buffer.indexOf("\n\n")
+      while (boundary >= 0) {
+        const frame = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        handleFrame(frame)
+        boundary = buffer.indexOf("\n\n")
+      }
     }
+    if (buffer.trim()) handleFrame(buffer)
+    return sessionId
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
-  if (buffer.trim()) handleFrame(buffer)
-  return sessionId
 }
 
 // ── Asset URLs ────────────────────────────────────────────────────────────
@@ -798,12 +819,12 @@ export interface StoreLike {
   clear(): Promise<void>
 }
 
-class HttpStore implements StoreLike {
+export class HttpStore implements StoreLike {
   private data: Record<string, unknown> = {}
   private readonly ready: Promise<void>
   private timer: ReturnType<typeof setTimeout> | null = null
   private flushing: Promise<void> | null = null
-  /** Keys removed locally since the last flush; drives `replace` semantics. */
+  /** Keys removed locally since the last flush; sent as `deletes`. */
   private pendingDeletes = new Set<string>()
 
   constructor() {
@@ -857,7 +878,9 @@ class HttpStore implements StoreLike {
 
   async clear(): Promise<void> {
     await this.ready
-    this.pendingDeletes = new Set(Object.keys(this.data))
+    // Union, not replace: deletes queued since the last flush (keys already
+    // gone from `data`) must still reach the server.
+    for (const key of Object.keys(this.data)) this.pendingDeletes.add(key)
     this.data = {}
     this.scheduleSave()
   }
@@ -871,21 +894,21 @@ class HttpStore implements StoreLike {
   }
 
   /**
-   * Flushes as a shallow merge by default so concurrent tabs (and Rust-side
-   * writers) never clobber each other's keys. `replace` is only sent when
-   * deletions must propagate — that is the one case a merge cannot express.
+   * Flushes as a shallow merge plus an explicit delete list so concurrent tabs
+   * (and Rust-side writers) never clobber each other's keys. The server never
+   * replaces the whole document from a client snapshot.
    */
   private async flush(): Promise<void> {
     if (this.flushing) return this.flushing
-    const replace = this.pendingDeletes.size > 0
-    const payload = { state: this.data, replace }
+    const deletes = [...this.pendingDeletes]
+    const payload = { state: this.data, deletes }
     this.flushing = request(`/state`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     })
       .then(() => {
-        this.pendingDeletes.clear()
+        for (const key of deletes) this.pendingDeletes.delete(key)
       })
       .catch((err) => {
         console.error("[transport] failed to persist app state:", err)

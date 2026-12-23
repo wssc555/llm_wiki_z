@@ -504,6 +504,9 @@ export function SettingsView() {
       pdfmux: { quality: draft.pdfPdfmuxQuality },
     }
     const newApiConfig = {
+      // Preserve hand-configured options (e.g. proxyAllowPrivate) that have no
+      // dedicated settings control.
+      ...apiConfig,
       enabled: draft.apiEnabled,
       allowUnauthenticated: draft.apiAllowUnauthenticated,
       allowLanAccess: draft.apiAllowLanAccess,

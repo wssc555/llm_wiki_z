@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 
 from ..commands import project_maintenance
 from ..errors import ApiError
+from .body import read_body_limited
 
 API_PREFIX = "/api/v1"
 
@@ -98,7 +99,7 @@ def _read_import_query(request: Request) -> tuple[str, str]:
 @router.post(f"{API_PREFIX}/projects/import-archive")
 async def import_archive(request: Request) -> JSONResponse:
     name, destination = _read_import_query(request)
-    body = await request.body()
+    body = await read_body_limited(request)
     if not body:
         raise ApiError(422, "Archive upload is empty")
     if len(body) > project_maintenance.IMPORT_BODY_BYTES:

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import importlib
 import importlib.util
 import io
@@ -415,7 +416,12 @@ class PdfiumAdapter:
     def models_ready(self) -> bool:
         return True
 
-    def download_models(self, progress_cb: ProgressCb, source: str = "official") -> None:
+    def download_models(
+        self,
+        progress_cb: ProgressCb,
+        source: str = "official",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         raise PdfEngineError("The built-in pdfium engine does not need any models")
 
     def parse(
@@ -446,7 +452,12 @@ class PyMuPDFAdapter:
     def models_ready(self) -> bool:
         return True
 
-    def download_models(self, progress_cb: ProgressCb, source: str = "official") -> None:
+    def download_models(
+        self,
+        progress_cb: ProgressCb,
+        source: str = "official",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         raise PdfEngineError("PyMuPDF does not need any models")
 
     def parse(
@@ -950,7 +961,14 @@ class MarkerAdapter:
             return False
         return False
 
-    def download_models(self, progress_cb: ProgressCb, source: str = "official") -> None:
+    def download_models(
+        self,
+        progress_cb: ProgressCb,
+        source: str = "official",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PdfEngineError("The model download was cancelled")
         progress_cb("Resolving the Marker checkpoint list...")
         repos = _marker_checkpoint_repos()
         if not repos:
@@ -966,6 +984,8 @@ class MarkerAdapter:
             ) from err
         with _apply_download_env(source):
             for repo_id in repos:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise PdfEngineError("The model download was cancelled")
                 progress_cb(f"Downloading {repo_id}...")
                 try:
                     snapshot_download(repo_id=repo_id)
@@ -973,6 +993,8 @@ class MarkerAdapter:
                     raise PdfEngineError(
                         f"Failed to download the Marker checkpoint {repo_id}: {err}"
                     ) from err
+                if cancel_event is not None and cancel_event.is_set():
+                    raise PdfEngineError("The model download was cancelled")
 
     def parse(
         self,
@@ -1075,19 +1097,28 @@ class MarkerAdapter:
         )
 
 
-def _marker_checkpoint_repos() -> list[str]:
+def _marker_checkpoint_repos() -> tuple[str, ...]:
     """Read the checkpoint repositories Marker declares for this version.
 
     The list is version specific, so it is read from the installed package
     instead of being hard-coded. surya 3.x keeps the values on its
     ``settings`` object (``settings.settings``), older releases on the
     module itself — both are scanned.
+
+    Only successful reads are memoized: a transient ImportError (marker
+    installed after the first poll) must not pin an empty repo list for the
+    process lifetime.
     """
-    repos: list[str] = []
     try:
         from surya import settings as surya_settings
     except ImportError:
-        return repos
+        return ()
+    return _marker_checkpoint_repos_cached(surya_settings)
+
+
+@functools.lru_cache(maxsize=1)
+def _marker_checkpoint_repos_cached(surya_settings: Any) -> tuple[str, ...]:
+    repos: list[str] = []
 
     def _collect(obj: Any) -> None:
         if obj is None:
@@ -1116,7 +1147,7 @@ def _marker_checkpoint_repos() -> list[str]:
         if repo not in seen:
             seen.add(repo)
             unique.append(repo)
-    return unique
+    return tuple(unique)
 
 
 def _engine_model_urls(engine_id: str) -> list[dict[str, str]]:
@@ -1127,19 +1158,47 @@ def _engine_model_urls(engine_id: str) -> list[dict[str, str]]:
     """
     if engine_id == "docling":
         return [
-            {"label": "官方源: docling-project (Hugging Face)", "url": "https://huggingface.co/docling-project"},
-            {"label": "国内镜像: docling-project (hf-mirror.com)", "url": "https://hf-mirror.com/docling-project"},
+            {
+                "labelKey": "pdfEngine.modelSourceOfficial",
+                "param": "docling-project",
+                "url": "https://huggingface.co/docling-project",
+            },
+            {
+                "labelKey": "pdfEngine.modelSourceMirror",
+                "param": "docling-project",
+                "url": "https://hf-mirror.com/docling-project",
+            },
         ]
     if engine_id == "marker":
         urls: list[dict[str, str]] = []
         for repo_id in _marker_checkpoint_repos():
-            urls.append({"label": f"官方源: {repo_id}", "url": f"https://huggingface.co/{repo_id}"})
-            urls.append({"label": f"国内镜像: {repo_id}", "url": f"https://hf-mirror.com/{repo_id}"})
+            urls.append(
+                {
+                    "labelKey": "pdfEngine.modelSourceOfficial",
+                    "param": repo_id,
+                    "url": f"https://huggingface.co/{repo_id}",
+                }
+            )
+            urls.append(
+                {
+                    "labelKey": "pdfEngine.modelSourceMirror",
+                    "param": repo_id,
+                    "url": f"https://hf-mirror.com/{repo_id}",
+                }
+            )
         return urls
     if engine_id == "paddleocr":
         return [
-            {"label": "官方源: paddlepaddle (Hugging Face)", "url": "https://huggingface.co/paddlepaddle"},
-            {"label": "国内镜像: paddle 模型源 (百度 BOS)", "url": "https://paddle-model-ecology.bj.bcebos.com"},
+            {
+                "labelKey": "pdfEngine.modelSourceOfficial",
+                "param": "paddlepaddle",
+                "url": "https://huggingface.co/paddlepaddle",
+            },
+            {
+                "labelKey": "pdfEngine.modelSourceMirror",
+                "param": "paddlepaddle",
+                "url": "https://paddle-model-ecology.bj.bcebos.com",
+            },
         ]
     return []
 

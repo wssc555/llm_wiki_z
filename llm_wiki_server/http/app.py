@@ -40,29 +40,12 @@ from . import (
 from . import auth as auth_routes
 from . import ingest as ingest_routes
 from . import usage as usage_api
+from .body import body_limit
 
 API_PREFIX = api.API_PREFIX
 
 _SERVICE_PREFIX = f"{API_PREFIX}/projects/"
 _API_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
-
-#: Uploaded project archives (Settings → Maintenance → Import) — the only
-#: endpoint that legitimately carries a large binary body.
-MAX_IMPORT_ARCHIVE_BODY_BYTES = 512 * 1024 * 1024
-
-
-def _body_limit(method: str, path: str) -> int:
-    if method == "POST" and path.endswith("/chat"):
-        return api.MAX_CHAT_BODY_BYTES
-    if method == "POST" and path.endswith("/pages/write"):
-        return api.MAX_PAGE_WRITE_BODY_BYTES
-    if method in ("PUT", "POST") and path.endswith("/fs/text"):
-        return api.MAX_FILE_CONTENT_BYTES
-    if method == "POST" and path.endswith("/import-archive"):
-        return MAX_IMPORT_ARCHIVE_BODY_BYTES
-    if method == "POST" and path.endswith("/vector/upsert-chunks"):
-        return api.MAX_PAGE_WRITE_BODY_BYTES
-    return api.MAX_BODY_BYTES
 
 
 def create_app(
@@ -129,7 +112,7 @@ def create_app(
             if (
                 declared is not None
                 and declared.isdigit()
-                and int(declared) > _body_limit(method, path)
+                and int(declared) > body_limit(method, path)
             ):
                 return _error(413, "Request body is too large", origin)
 

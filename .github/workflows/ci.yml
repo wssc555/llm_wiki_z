@@ -29,8 +29,18 @@ jobs:
       - name: Type check
         run: uv run pyright llm_wiki_server
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build background worker (enables worker e2e tests)
+        run: npm ci && npm run build:worker
+
       - name: Smoke tests
         run: uv run pytest -q
+        env:
+          REQUIRE_WORKER_E2E: "1"
 
       - name: Boot the service and run the contract checklist
         run: |
@@ -79,6 +89,10 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm install
+
+      - name: Frontend tests (mocks)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: npm run test:mocks
 
       - name: Check frontend and background worker build
         run: npm run build:no-typecheck

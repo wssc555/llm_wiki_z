@@ -1,5 +1,6 @@
 import { apiPath, apiUrl, postJson, request, requestJson, WebUiUnsupportedError } from "./client"
 import { currentPipeline } from "./context"
+import { isNotFound } from "@/lib/http-errors"
 export { requestJson } from "./client"
 
 type Args = Record<string, unknown>
@@ -42,7 +43,7 @@ export async function invoke<T>(command: string, args: Args = {}): Promise<T> {
     case "file_exists": {
       try { await requestJson(apiPath("/fs/stat", { path })); return true as T }
       catch (error) {
-        if (error instanceof Error && /^HTTP 404:/.test(error.message)) return false as T
+        if (isNotFound(error)) return false as T
         throw error
       }
     }

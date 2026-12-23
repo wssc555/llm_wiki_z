@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse
 from ..commands import file_history
 from ..errors import ApiError
 from . import security
+from .body import read_body_limited
 
 API_PREFIX = "/api/v1"
 
@@ -126,7 +127,7 @@ async def restore_file_history(request: Request, project_id: str) -> JSONRespons
 
 
 async def _read_json(request: Request) -> dict:
-    raw = await request.body()
+    raw = await read_body_limited(request)
     if not raw:
         return {}
     try:

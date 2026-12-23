@@ -13,6 +13,8 @@ export interface ScheduledImportStatus {
   scanning: boolean
   lastScan: number | null
   lastError: string | null
+  /** Non-fatal notes, e.g. an already-imported source now exceeding the limit. */
+  warnings?: string[]
 }
 
 export interface ScheduledImportDependencies {
@@ -320,9 +322,30 @@ async function cleanupRemovedScheduledImports(
   nextDb: ImportDb,
   errors: string[],
 ): Promise<boolean> {
-  const removedKeys = Object.keys(db.files).filter(
+  const candidates = Object.keys(db.files).filter(
     (key) => !observedEligibleKeys.has(key) && !(key in nextDb.files),
   )
+  if (candidates.length === 0) return false
+
+  // Only a confirmed missing source (404) may delete its mirror. A transient
+  // stat/auth failure or a still-existing excluded source keeps the record.
+  const removedKeys: string[] = []
+  for (const key of candidates) {
+    let exists: boolean
+    try {
+      exists = await fileExists(key)
+    } catch (err) {
+      nextDb.files[key] = db.files[key]
+      errors.push(`Failed to verify monitored source ${key}: ${String(err)}`)
+      console.warn(`[scheduled-import] could not verify ${key}:`, err)
+      continue
+    }
+    if (exists) {
+      nextDb.files[key] = db.files[key]
+      continue
+    }
+    removedKeys.push(key)
+  }
   if (removedKeys.length === 0) return false
 
   const destinations = removedKeys.map((key) => ({
@@ -415,7 +438,7 @@ async function saveImportDb(
 async function scanAndImport(
   project: ScheduledImportProject,
   config: ScheduledImportScanConfig,
-): Promise<{ lastScan: number; lastError: string | null }> {
+): Promise<{ lastScan: number; lastError: string | null; warnings?: string[] }> {
 
   const projectPath = normalizePath(project.path)
   const importRoot = resolveImportPath(projectPath, config.path)
@@ -437,20 +460,24 @@ async function scanAndImport(
     const changedFiles: Array<{ key: string; md5: string; destPath: string }> = []
     const observedEligibleKeys = new Set<string>()
     const errors: string[] = []
+    const warnings: string[] = []
 
     for (const file of collectFiles(tree)) {
       try {
         const sourcePath = normalizePath(file.path)
+        const key = dbDirectoryKey(sourcePath)
         if (
           shouldSkipScheduledImportFile(projectPath, sourcePath) ||
           shouldSkipScheduledImportConfigFile(sourcePath) ||
           !isPathAllowedBySourceWatch(sourcePath, sourceWatchConfig) ||
           !deps.isIngestableSourcePath(sourcePath)
         ) {
+          if (db.files[key]) {
+            nextDb.files[key] = db.files[key]
+            warnings.push(`Skipped ${sourcePath}: excluded by scheduled import filters`)
+          }
           continue
         }
-
-        const key = dbDirectoryKey(sourcePath)
 
         const size = await getFileSize(sourcePath)
         if (size > Math.min(MAX_SCHEDULED_IMPORT_BYTES, maxFileSizeBytes)) {
@@ -458,6 +485,10 @@ async function scanAndImport(
           console.warn(
             `[scheduled-import] skipping ${sourcePath}: ${(size / 1024 / 1024).toFixed(1)} MB exceeds ${limitMb} MB limit`,
           )
+          if (db.files[key]) {
+            nextDb.files[key] = db.files[key]
+            warnings.push(`Skipped ${sourcePath}: exceeds ${limitMb} MB limit`)
+          }
           continue
         }
 
@@ -541,7 +572,10 @@ async function scanAndImport(
         console.warn(`[scheduled-import] queue notification failed for ${project.id}:`, err)
       })
     }
-    return { lastScan: nextDb.lastScan!, lastError: errors.length > 0 ? errors.join("\n") : null }
+    const lastError = errors.length > 0 ? errors.join("\n") : null
+    return warnings.length > 0
+      ? { lastScan: nextDb.lastScan!, lastError, warnings }
+      : { lastScan: nextDb.lastScan!, lastError }
 }
 
   async function run(project: ScheduledImportProject, config?: ScheduledImportScanConfig): Promise<void> {

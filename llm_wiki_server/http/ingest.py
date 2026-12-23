@@ -26,6 +26,7 @@ from ..errors import ApiError
 from ..events import EVENT_SCHEDULED_IMPORT_STATUS, EventBus
 from ..ingest_inbox import IngestInbox
 from ..process_locks import file_lock
+from .body import read_body_limited
 
 router = APIRouter()
 
@@ -142,7 +143,8 @@ async def protect_project_write(request: Request, call_next):
     """Hold a renewable lease until the response stream finishes (including chat)."""
     if request.url.path.endswith(("/fs/dir", "/fs/copy")) and request.method == "POST":
         try:
-            body = await request.json()
+            raw = await read_body_limited(request)
+            body = json.loads(raw) if raw else None
             if isinstance(body, dict):
                 request.state.fs_write_target = body.get("destination", body.get("path"))
         except (ValueError, UnicodeError):
@@ -221,8 +223,9 @@ def _ok(body: dict[str, Any]) -> JSONResponse:
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
+    raw = await read_body_limited(request)
     try:
-        data = await request.json()
+        data = json.loads(raw) if raw else {}
     except Exception as err:  # noqa: BLE001 - bad client JSON is a 400
         raise ApiError(400, f"Invalid JSON: {err}") from err
     if not isinstance(data, dict):

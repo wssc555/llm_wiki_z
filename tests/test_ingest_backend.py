@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from llm_wiki_server import config, ingest_leases, ingest_worker
 from llm_wiki_server.events import EventBus
-from llm_wiki_server.http import create_app
+from llm_wiki_server.http import create_app, security
 from llm_wiki_server.ingest_inbox import IngestInbox
 from llm_wiki_server.wiki_pages import write_wiki_page_verified
 
@@ -335,6 +335,13 @@ def test_worker_requests_are_exempt_from_the_rate_limiter(backend):
 
 def test_browser_requests_still_hit_the_rate_limiter(backend):
     client, _, _, _ = backend
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 0.001
+        return now[0]
+
+    client.app.state.limiter = security.RateLimiter(clock=clock)
     auth = {"x-llm-wiki-token": "ordinary-api-token"}
     codes = [client.get("/api/v1/projects", headers=auth).status_code for _ in range(121)]
     assert codes[:120] == [200] * 120

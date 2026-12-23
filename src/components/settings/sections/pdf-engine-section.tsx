@@ -756,7 +756,7 @@ function ModelStatusPanel({
         <div className="space-y-1 text-xs text-muted-foreground">
           {status.modelUrls.map((item) => (
             <p key={item.url} className="break-all">
-              {item.label}:{" "}
+              {t(`settings.sections.${item.labelKey}`, { param: item.param })}{" "}
               <a
                 className="text-primary underline underline-offset-2"
                 href={item.url}

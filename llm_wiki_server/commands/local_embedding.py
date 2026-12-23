@@ -222,19 +222,23 @@ def mark_model_ready(model_id: str, ready: bool = True) -> None:
 
 
 def is_model_installed(model_id: str) -> bool:
-    """Marker file + non-empty model directory double check."""
-    with MODEL_FILES_LOCK:
-        if model_id not in MODEL_REGISTRY:
+    """Marker file + non-empty model directory double check.
+
+    Callers that need publication atomicity take ``MODEL_FILES_LOCK``
+    themselves; status polling must stay lock-free so it never waits on a
+    multi-gigabyte cold load.
+    """
+    if model_id not in MODEL_REGISTRY:
+        return False
+    if not read_models_marker().get(model_id):
+        return False
+    directory = model_dir(model_id)
+    try:
+        if not directory.is_dir():
             return False
-        if not read_models_marker().get(model_id):
-            return False
-        directory = model_dir(model_id)
-        try:
-            if not directory.is_dir():
-                return False
-            return any(directory.iterdir())
-        except OSError:
-            return False
+        return any(directory.iterdir())
+    except OSError:
+        return False
 
 
 # ── model cache + inference ──────────────────────────────────────────────
@@ -300,38 +304,45 @@ def _attach_v5_attention_mask_compat(st_model: Any) -> None:
 
 
 def _load_sentence_transformer(model_id: str) -> Any:
+    # Only the install check is serialised with model publication; the
+    # multi-gigabyte weight load must not hold MODEL_FILES_LOCK or status
+    # polling would block for the whole cold start. Per-model single-flight
+    # in get_model() prevents duplicate loads. Residual race: the directory
+    # could be swapped after the check but before SentenceTransformer reads
+    # it; publication takes the lock, and the window is tiny. Accepted.
     with MODEL_FILES_LOCK:
         get_model_spec(model_id)
         directory = model_dir(model_id)
-        if not is_model_installed(model_id):
-            raise ModelNotInstalledError(
-                f"Local embedding model '{model_id}' is not downloaded yet. "
-                "Open Settings -> Embedding and download the model first."
-            )
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as err:  # pragma: no cover - optional dependency
-            raise LocalEmbeddingDependencyError(
-                "sentence-transformers is not installed. Run `uv sync` to install the "
-                "local embedding dependencies."
-            ) from err
-        kwargs: dict[str, Any] = {}
-        if model_id == "nomic-embed-text":
-            # nomic-embed-text-v1.5 ships custom modelling code.
-            kwargs["trust_remote_code"] = True
-        try:
-            model = SentenceTransformer(str(directory), **kwargs)
-        except ImportError as err:
-            # Custom modelling code inside the model repo imports its own
-            # dependencies at load time (e.g. nomic's einops). Wrap it with
-            # the project's install hint; the raw message names `pip`, not uv.
-            raise LocalEmbeddingDependencyError(
-                f"Failed to load local embedding model '{model_id}': {err} "
-                "Install the missing package (with the same Python the server "
-                "runs on) — e.g. `uv sync` for a uv checkout."
-            ) from err
-        _attach_v5_attention_mask_compat(model)
-        return model
+        installed = is_model_installed(model_id)
+    if not installed:
+        raise ModelNotInstalledError(
+            f"Local embedding model '{model_id}' is not downloaded yet. "
+            "Open Settings -> Embedding and download the model first."
+        )
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as err:  # pragma: no cover - optional dependency
+        raise LocalEmbeddingDependencyError(
+            "sentence-transformers is not installed. Run `uv sync` to install the "
+            "local embedding dependencies."
+        ) from err
+    kwargs: dict[str, Any] = {}
+    if model_id == "nomic-embed-text":
+        # nomic-embed-text-v1.5 ships custom modelling code.
+        kwargs["trust_remote_code"] = True
+    try:
+        model = SentenceTransformer(str(directory), **kwargs)
+    except ImportError as err:
+        # Custom modelling code inside the model repo imports its own
+        # dependencies at load time (e.g. nomic's einops). Wrap it with
+        # the project's install hint; the raw message names `pip`, not uv.
+        raise LocalEmbeddingDependencyError(
+            f"Failed to load local embedding model '{model_id}': {err} "
+            "Install the missing package (with the same Python the server "
+            "runs on) — e.g. `uv sync` for a uv checkout."
+        ) from err
+    _attach_v5_attention_mask_compat(model)
+    return model
 
 
 def get_model(model_id: str) -> Any:

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import gzip
 import ipaddress
 import json
 import logging
 import mimetypes
 import re
+import socket
 import time
 from collections import deque
 from pathlib import Path
@@ -45,14 +47,11 @@ from ..usage.redact import TRUNCATION_MARKER
 from ..wiki_pages import write_wiki_page_verified
 from . import ingest as ingest_routes
 from . import security, static_files
+from .body import MAX_FILE_CONTENT_BYTES, read_body_limited
 
 logger = logging.getLogger(__name__)
 
 API_PREFIX = "/api/v1"
-MAX_BODY_BYTES = 1024 * 1024
-MAX_CHAT_BODY_BYTES = 40 * 1024 * 1024
-MAX_PAGE_WRITE_BODY_BYTES = 6 * 2 * 1024 * 1024 + 16 * 1024
-MAX_FILE_CONTENT_BYTES = 2 * 1024 * 1024
 MAX_RAW_FILE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_FILES = 2_000
 HARD_MAX_FILES = 10_000
@@ -101,7 +100,7 @@ def not_ported(feature: str) -> ApiError:
 
 
 async def read_json(request: Request) -> dict:
-    raw = await request.body()
+    raw = await read_body_limited(request)
     if not raw:
         return {}
     try:
@@ -207,7 +206,7 @@ async def clips_set_project(request: Request) -> Response:
     """Same-origin proxy for the clip bridge's POST /project."""
     from . import clip
 
-    body = (await request.body()).decode("utf-8", errors="replace")
+    body = (await read_body_limited(request)).decode("utf-8", errors="replace")
     result = clip.handle_set_project(body)
     status = 200 if json.loads(result).get("ok") is True else 400
     return Response(content=result, media_type="application/json", status_code=status)
@@ -218,7 +217,7 @@ async def clips_set_projects(request: Request) -> JSONResponse:
     """Same-origin proxy for the clip bridge's POST /projects."""
     from . import clip
 
-    body = (await request.body()).decode("utf-8", errors="replace")
+    body = (await read_body_limited(request)).decode("utf-8", errors="replace")
     clip.handle_set_projects(body)
     return JSONResponse({"ok": True})
 
@@ -236,7 +235,16 @@ async def get_state(request: Request) -> JSONResponse:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         state = {}
-    return JSONResponse({"ok": True, "state": state if isinstance(state, dict) else {}})
+    if not isinstance(state, dict):
+        state = {}
+    # Anonymous read access needs the rest of the state (UI preferences) but
+    # must never expose the API token itself.
+    if not security.is_token_authorized(settings, request):
+        state = copy.deepcopy(state)
+        api_config = state.get("apiConfig")
+        if isinstance(api_config, dict):
+            api_config.pop("token", None)
+    return JSONResponse({"ok": True, "state": state})
 
 
 @router.put(f"{API_PREFIX}/state")
@@ -247,8 +255,15 @@ async def put_state(request: Request) -> JSONResponse:
     if path is None:
         raise ApiError(500, "App data directory is unavailable")
     incoming_doc = await read_json(request)
-    replace = incoming_doc.get("replace") is True
-    incoming = incoming_doc.get("state", incoming_doc)
+    deletes = incoming_doc.get("deletes", [])
+    if deletes is None:
+        deletes = []
+    if not isinstance(deletes, list) or not all(isinstance(key, str) for key in deletes):
+        raise ApiError(400, "deletes must be an array of strings")
+    if "state" in incoming_doc:
+        incoming = incoming_doc.get("state")
+    else:
+        incoming = {key: value for key, value in incoming_doc.items() if key != "deletes"}
     if not isinstance(incoming, dict):
         raise ApiError(400, "state must be a JSON object")
 
@@ -260,7 +275,9 @@ async def put_state(request: Request) -> JSONResponse:
                 existing = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 existing = {}
-            merged = {} if replace or not isinstance(existing, dict) else dict(existing)
+            merged = dict(existing) if isinstance(existing, dict) else {}
+            for key in deletes:
+                merged.pop(key, None)
             merged.update(incoming)
             try:
                 ingest_routes._atomic_write_json(path, merged)
@@ -799,7 +816,7 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
         if target_rel == "/text" and method in ("PUT", "POST"):
             target = query_path(True)
             ingest_routes.assert_not_lease_blocked(request, target)
-            body = (await request.body()).decode("utf-8", errors="replace")
+            body = (await read_body_limited(request)).decode("utf-8", errors="replace")
             encoding = (_param(request, "encoding", "utf8") or "utf8").lower()
             atomic = _bool_param(request, "atomic")
             if encoding == "base64":
@@ -901,8 +918,12 @@ async def write_page(request: Request, project_id: str) -> JSONResponse:
         raise ApiError(400, "path is required")
     ingest_routes.assert_not_lease_blocked(request, Path(project["path"]) / rel)
     try:
-        result = write_wiki_page_verified(
-            project["path"], rel, content, body.get("allowOverwrite") is True
+        result = await asyncio.to_thread(
+            write_wiki_page_verified,
+            project["path"],
+            rel,
+            content,
+            body.get("allowOverwrite") is True,
         )
     except FileExistsError as err:
         raise ApiError(409, str(err)) from err
@@ -1257,18 +1278,51 @@ def _record_proxy_event(
         logger.debug("[usage] failed to record proxy event", exc_info=True)
 
 
-def _is_link_local_url(url: str) -> bool:
+def _proxy_ip_disallowed(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    return bool(
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+async def _assert_proxy_target_allowed(url: str, *, allow_private: bool) -> None:
+    """Reject non-HTTP(S) and loopback/private/link-local upstream targets.
+
+    Every address returned by DNS must be public unless ``proxyAllowPrivate``
+    is explicitly enabled. Known residual risk: DNS rebinding between this
+    resolution check and httpx's own connection resolution is not eliminated;
+    closing that requires pinning the resolved address in a custom transport.
+    """
     try:
         parsed = httpx.URL(url)
-    except Exception:  # noqa: BLE001 - malformed URLs are handled by the caller
-        return False
-    host = parsed.host
-    if not host:
-        return False
+    except Exception as err:  # noqa: BLE001 - malformed URLs are caller errors
+        raise ApiError(400, f"Invalid upstream URL: {err}") from err
+    if parsed.scheme not in ("http", "https"):
+        raise ApiError(400, "Only http and https upstream URLs are allowed")
+    hostname = parsed.host
+    if not hostname:
+        raise ApiError(400, "Invalid upstream URL: missing host")
+    host = hostname.strip("[]")
+    if allow_private:
+        return
     try:
-        return ipaddress.ip_address(host.strip("[]")).is_link_local
-    except ValueError:
-        return False
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, None)
+    except (socket.gaierror, UnicodeError) as err:
+        raise ApiError(400, f"Could not resolve upstream host: {host}") from err
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        try:
+            if _proxy_ip_disallowed(str(sockaddr[0])):
+                raise ApiError(403, "Private or local upstream URLs are not allowed")
+        except ValueError:
+            continue
 
 
 @router.api_route(
@@ -1290,10 +1344,18 @@ async def upstream_proxy(request: Request) -> Response:
     url = body.get("url")
     if not isinstance(url, str):
         raise ApiError(400, "Invalid JSON: missing field `url`")
-    if not (url.startswith("http://") or url.startswith("https://")):
-        raise ApiError(400, "Only http and https upstream URLs are allowed")
-    if _is_link_local_url(url):
-        raise ApiError(400, "Link-local upstream URLs are not allowed")
+    payload = body.get("body")
+    if payload is not None and not isinstance(payload, str):
+        raise ApiError(400, "Invalid JSON: `body` must be a string")
+    # The background worker's credential is minted by this process for its own
+    # child, so its outbound calls (user-configured LLM/embedding endpoints on
+    # 127.0.0.1 or the LAN) are not an SSRF surface: no client data travels
+    # through them. Everything else keeps the private-target guard.
+    worker_trusted = ingest_routes.worker_token_valid(request)
+    await _assert_proxy_target_allowed(
+        url,
+        allow_private=config.api_proxy_allow_private(settings) or worker_trusted,
+    )
 
     upstream_method = str(body.get("method") or "GET").strip().upper()
     headers = {
@@ -1301,7 +1363,6 @@ async def upstream_proxy(request: Request) -> Response:
         for key, value in (body.get("headers") or {}).items()
         if key.lower() not in _HOP_BY_HOP
     }
-    payload = body.get("body")
 
     started_at_ms = int(time.time() * 1000)
     t0 = time.monotonic()
@@ -1312,6 +1373,9 @@ async def upstream_proxy(request: Request) -> Response:
         # Mirror Rust `configure_http_client`: accept invalid certificates only
         # while an active proxy requested it.
         verify=proxy.tls_verify(),
+        # Redirects stay disabled so downstream redirects cannot bypass the
+        # private-target check above.
+        follow_redirects=False,
     )
     try:
         upstream = await client.send(
@@ -1333,6 +1397,9 @@ async def upstream_proxy(request: Request) -> Response:
                 completion_text=None,
             )
         raise ApiError(502, f"Upstream request failed: {err}") from err
+    except BaseException:
+        await client.aclose()
+        raise
 
     response_encoding = (upstream.headers.get("content-encoding") or "").strip().lower()
     collector = usage_tokens.SseUsageCollector() if llm_info is not None else None
@@ -1543,7 +1610,7 @@ async def pdf_parse_document(request: Request, project_id: str) -> JSONResponse:
 @router.get(f"{API_PREFIX}/pdf-engines/status")
 async def pdf_engines_status(request: Request) -> JSONResponse:
     """Availability + model readiness of every PDF engine."""
-    return ok(pdf_models.all_engine_status())
+    return ok(await asyncio.to_thread(pdf_models.all_engine_status))
 
 
 @router.post(f"{API_PREFIX}/pdf-engines/{{engine}}/models/download")
@@ -1594,7 +1661,7 @@ async def embedding_models_status(request: Request) -> JSONResponse:
     """Status + specs of the three local embedding models."""
     from ..commands import embedding_models
 
-    return ok(embedding_models.all_model_status())
+    return ok(await asyncio.to_thread(embedding_models.all_model_status))
 
 
 @router.post(f"{API_PREFIX}/embedding/models/{{model}}/download")

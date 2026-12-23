@@ -257,6 +257,11 @@ def api_allow_lan_access(settings: Settings | None = None) -> bool:
     return bool(_api_config(settings).get("allowLanAccess", False))
 
 
+def api_proxy_allow_private(settings: Settings | None = None) -> bool:
+    """Explicit opt-in for /proxy to reach loopback/private targets."""
+    return _api_config(settings).get("proxyAllowPrivate", False) is True
+
+
 def api_auth_required(settings: Settings | None = None) -> bool:
     # The login gate always wins: "allow unauthenticated reads" must not open
     # every read endpoint to LAN peers once a password is configured.
