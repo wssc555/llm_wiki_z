@@ -16,6 +16,7 @@ import type { LlmConfig } from "@/stores/wiki-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import type { ChatMessage, RequestOverrides } from "./llm-providers"
 import type { StreamCallbacks } from "./llm-client"
+import { randomUUID } from "./uuid"
 
 /**
  * Public parse entry point. Given one stream-json line from claude's
@@ -208,7 +209,7 @@ export async function streamClaudeCodeCli(
     }
   }
 
-  const streamId = crypto.randomUUID()
+  const streamId = randomUUID()
   const parse = createClaudeCodeStreamParser()
 
   let unlistenData: UnlistenFn | undefined

@@ -1,5 +1,6 @@
 /** Browser compatibility facade. Execution and queue persistence belong to Node. */
 import { fetchIngestResource, sendIngestCommand } from "./ingest-queue-commands"
+import { randomUUID } from "./uuid"
 import { isLlmBlockedError } from "./ingest-llm-banner"
 import type { IngestCommand, IngestTaskInput } from "./ingest-worker/protocol"
 import {
@@ -125,7 +126,7 @@ async function enqueue(projectId: string, files: IngestTaskInput[]): Promise<str
     const source = file.sourcePath.replace(/\\/g, "/")
     const existing = before.tasks.find((task) => sameSource(task.sourcePath, source)
       && ["pending", "failed", "cancelled"].includes(task.status))
-    const id = existing?.id ?? proposedIds.get(source) ?? crypto.randomUUID()
+    const id = existing?.id ?? proposedIds.get(source) ?? randomUUID()
     proposedIds.set(source, id)
     return { ...file, id }
   })

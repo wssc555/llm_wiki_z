@@ -12,6 +12,7 @@ import type { LlmConfig } from "@/stores/wiki-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import type { ChatMessage, ContentBlock, RequestOverrides } from "./llm-providers"
 import type { StreamCallbacks } from "./llm-client"
+import { randomUUID } from "./uuid"
 
 export function parseCodexCliLine(rawLine: string): string | null {
   const line = rawLine.trim()
@@ -85,7 +86,7 @@ export async function streamCodexCli(
     }
   }
 
-  const streamId = crypto.randomUUID()
+  const streamId = randomUUID()
   let unlistenData: UnlistenFn | undefined
   let unlistenDone: UnlistenFn | undefined
   let finished = false

@@ -18,6 +18,7 @@ import { projectLlmProfile, resolveProjectLlmConfig } from "@/lib/llm-task-routi
 import { saveProjectLlmOverride } from "@/lib/project-store"
 import { normalizeReasoningForProvider, resolveReasoningCapabilities } from "@/lib/reasoning-capabilities"
 import { buildCurlCommand } from "@/lib/curl-preview"
+import { randomUUID } from "@/lib/uuid"
 
 const HTTP_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 
@@ -156,7 +157,7 @@ export function LlmProviderSection() {
   async function addCustomPreset(draft: AddCustomProviderDraft) {
     const current = useWikiStore.getState().customLlmPresets
     if (current.length >= 50) return
-    const id = `custom-${crypto.randomUUID()}`
+    const id = `custom-${randomUUID()}`
     const next = [...current, { id, label: draft.label }]
     // Seed the override with whatever the user typed in the dialog; empty
     // fields stay unset so the row's defaults apply.

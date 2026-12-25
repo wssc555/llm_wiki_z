@@ -36,6 +36,8 @@ export type ProjectRegistry = Record<string, ProjectRegistryEntry>
 
 // ── Per-project identity (reads/creates `.llm-wiki/project.json`) ─────────
 
+import { randomUUID } from "./uuid"
+
 function identityPath(projectPath: string): string {
   return `${normalizePath(projectPath)}/.llm-wiki/project.json`
 }
@@ -56,7 +58,7 @@ export async function ensureProjectId(projectPath: string): Promise<string> {
     // missing or corrupt — fall through to create
   }
   const identity: ProjectIdentity = {
-    id: crypto.randomUUID(),
+    id: randomUUID(),
     createdAt: Date.now(),
   }
   try {
