@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest"
+import type { FileNode } from "@/types/wiki"
 import {
   batchIngestSkippedCount,
   batchIngestTargets,
+  collectUnparsedFilePaths,
   isEmptyBatchIngestPlan,
+  isUnparsedStatus,
   planBatchIngest,
   type SourceIngestStatus,
 } from "./source-batch-ingest"
@@ -10,6 +13,57 @@ import {
 const ROOT = "/project/raw/sources"
 
 const path = (rel: string): string => `${ROOT}/${rel}`
+const TREE: FileNode[] = [
+  {
+    name: "Books",
+    path: `${ROOT}/Books`,
+    is_dir: true,
+    children: [
+      { name: "a.md", path: `${ROOT}/Books/a.md`, is_dir: false },
+      { name: "b.pdf", path: `${ROOT}/Books/b.pdf`, is_dir: false },
+    ],
+  },
+  { name: "c.md", path: `${ROOT}/c.md`, is_dir: false },
+]
+
+describe("collectUnparsedFilePaths", () => {
+  it("collects files that never finished extraction, depth-first", () => {
+    const result = collectUnparsedFilePaths(
+      TREE,
+      statuses({ "Books/b.pdf": "ingested", "c.md": "done" }),
+    )
+    expect(result).toEqual([path("Books/a.md")])
+  })
+
+  it("treats failed and cancelled files as still unparsed", () => {
+    const result = collectUnparsedFilePaths(
+      TREE,
+      statuses({ "Books/a.md": "failed", "Books/b.pdf": "cancelled" }),
+    )
+    expect(result).toEqual([path("Books/a.md"), path("Books/b.pdf"), path("c.md")])
+  })
+
+  it("excludes in-flight files and defaults missing entries to unparsed", () => {
+    const result = collectUnparsedFilePaths(
+      TREE,
+      statuses({ "Books/a.md": "pending", "Books/b.pdf": "processing" }),
+    )
+    expect(result).toEqual([path("c.md")])
+  })
+})
+
+describe("isUnparsedStatus", () => {
+  it("keeps only statuses that still need extraction", () => {
+    expect(isUnparsedStatus("not-ingested")).toBe(true)
+    expect(isUnparsedStatus("failed")).toBe(true)
+    expect(isUnparsedStatus("cancelled")).toBe(true)
+    expect(isUnparsedStatus(undefined)).toBe(true)
+    expect(isUnparsedStatus("pending")).toBe(false)
+    expect(isUnparsedStatus("processing")).toBe(false)
+    expect(isUnparsedStatus("ingested")).toBe(false)
+    expect(isUnparsedStatus("done")).toBe(false)
+  })
+})
 
 function statuses(entries: Record<string, SourceIngestStatus>): Map<string, SourceIngestStatus> {
   return new Map(Object.entries(entries).map(([rel, status]) => [path(rel), status]))

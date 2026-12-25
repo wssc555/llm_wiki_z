@@ -244,6 +244,7 @@
       "selectAll": "全选当前列表",
       "selectedCount": "已选 {{count}} 个文件",
       "selectedCount_plural": "已选 {{count}} 个文件",
+      "selectUnparsed": "选中未解析（{{count}}）",
       "clear": "取消"
     },
     "remove": "移除",

@@ -1,3 +1,5 @@
+import type { FileNode } from "@/types/wiki"
+import { normalizePath } from "@/lib/path-utils"
 import { isIngestableSourcePath } from "@/lib/source-lifecycle"
 
 /**
@@ -116,4 +118,36 @@ export function batchIngestSkippedCount(plan: BatchIngestPlan): number {
 /** True when the extract button has nothing to do. */
 export function isEmptyBatchIngestPlan(plan: BatchIngestPlan): boolean {
   return plan.toIngest.length === 0 && plan.toOverwrite.length === 0
+}
+/**
+ * A file still needs its first successful extraction when it has never been
+ * ingested, or a previous attempt failed / was cancelled — the same set
+ * `planBatchIngest` routes to the plain-ingest bucket. In-flight
+ * (pending/processing) and resolved (ingested/done) files are excluded.
+ */
+export function isUnparsedStatus(status: SourceIngestStatus | undefined): boolean {
+  return (
+    status !== "ingested" &&
+    status !== "done" &&
+    status !== "pending" &&
+    status !== "processing"
+  )
+}
+
+/** Every not-yet-parsed file path in a (removal-filtered) source tree. */
+export function collectUnparsedFilePaths(
+  nodes: readonly FileNode[],
+  statuses: SourceStatusMap,
+): string[] {
+  const out: string[] = []
+  const visit = (node: FileNode): void => {
+    if (node.is_dir) {
+      for (const child of node.children ?? []) visit(child)
+      return
+    }
+    const key = normalizePath(node.path)
+    if (isUnparsedStatus(statuses.get(key))) out.push(key)
+  }
+  for (const node of nodes) visit(node)
+  return out
 }

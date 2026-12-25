@@ -244,6 +244,7 @@
       "selectAll": "Select all visible sources",
       "selectedCount": "{{count}} selected",
       "selectedCount_plural": "{{count}} selected",
+      "selectUnparsed": "Select unparsed ({{count}})",
       "clear": "Clear"
     },
     "remove": "Remove",

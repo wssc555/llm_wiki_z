@@ -74,12 +74,14 @@ import {
   pruneSelection,
   setFileSelected,
   setSelectionForFolder,
+  setSelectionForPaths,
   setSelectionForTree,
   treeCheckState,
   type SourceCheckState,
 } from "@/lib/source-selection"
 import {
   batchIngestTargets,
+  collectUnparsedFilePaths,
   isEmptyBatchIngestPlan,
   planBatchIngest,
   type BatchIngestPlan,
@@ -313,6 +315,11 @@ export function SourcesView() {
     })
   }, [project, selectedPaths, sourceStatuses, sources, treePaths])
   const batchTargets = useMemo(() => batchIngestTargets(batchPlan), [batchPlan])
+  /** Files still waiting for their first successful extraction. */
+  const unparsedPaths = useMemo(
+    () => collectUnparsedFilePaths(sources, sourceStatuses),
+    [sources, sourceStatuses],
+  )
 
   async function handleRefreshSources() {
     if (!project || refreshing) return
@@ -815,6 +822,21 @@ export function SourcesView() {
             <span className="text-xs text-muted-foreground">
               {t("sources.selection.selectedCount", { count: selectedCount })}
             </span>
+            {unparsedPaths.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs"
+                onClick={() =>
+                  setSelectedPaths((current) =>
+                    setSelectionForPaths(current, unparsedPaths, true),
+                  )
+                }
+              >
+                <CheckSquare className="mr-1 h-3.5 w-3.5" />
+                {t("sources.selection.selectUnparsed", { count: unparsedPaths.length })}
+              </Button>
+            )}
             {selectedCount > 0 && (
               <div className="ml-auto flex items-center gap-1">
                 <Tooltip>

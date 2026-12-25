@@ -33,6 +33,7 @@
 - **Usage metrics rework** — RPM/TPM attribute by completion time with 60s/5m/1h windows, an in-flight requests card, a token/request trend chart, and stream badges on records.
 - **Backend connection indicator** — new bottom-left status row (connected / disconnected / checking) with probe-based state, replacing the redundant Clip status dot.
 - **Idle CPU reductions** — worker polling backs off exponentially and wakes on command arrival via a long-poll, and the file watcher only schedules uncovered roots.
+- **Select unparsed in one click** — the Raw Sources page gains a "Select unparsed (N)" button that checks every file awaiting its first successful extraction (including failed/cancelled).
 
 **2026.12.23**
 

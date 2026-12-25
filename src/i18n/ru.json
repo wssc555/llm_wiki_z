@@ -244,6 +244,7 @@
       "selectAll": "Выбрать все видимые источники",
       "selectedCount": "Выбрано: {{count}}",
       "selectedCount_plural": "Выбрано: {{count}}",
+      "selectUnparsed": "Выбрать необработанные ({{count}})",
       "clear": "Снять выбор"
     },
     "remove": "Убрать",

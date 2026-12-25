@@ -244,6 +244,7 @@
       "selectAll": "Seleziona tutte le fonti visibili",
       "selectedCount": "{{count}} selezionate",
       "selectedCount_plural": "{{count}} selezionate",
+      "selectUnparsed": "Seleziona non elaborate ({{count}})",
       "clear": "Annulla selezione"
     },
     "remove": "Rimuovi",
