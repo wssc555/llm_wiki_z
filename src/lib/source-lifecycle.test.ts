@@ -90,7 +90,7 @@ describe("source-lifecycle path helpers", () => {
     ).toBe("reports > 2026")
   })
 
-  it("applies source watch exclusions during folder import before preprocess and ingest", async () => {
+  it("applies source watch exclusions during folder import before enqueueing", async () => {
     mocks.listExternalTree.mockResolvedValue([
       { name: "keep.md", path: "/external/imported/keep.md", is_dir: false, size: 1024 },
       { name: "config.json", path: "/external/imported/config.json", is_dir: false, size: 1024 },
@@ -138,8 +138,7 @@ describe("source-lifecycle path helpers", () => {
     )
     expect(mocks.copyFile).not.toHaveBeenCalled()
     expect(mocks.deleteFile).not.toHaveBeenCalled()
-    expect(mocks.preprocessFile).toHaveBeenCalledOnce()
-    expect(mocks.preprocessFile).toHaveBeenCalledWith("/project/raw/sources/imported/keep.md")
+    expect(mocks.preprocessFile).not.toHaveBeenCalled()
     expect(mocks.enqueueBatch).toHaveBeenCalledWith("p1", [
       {
         sourcePath: "/project/raw/sources/imported/keep.md",

@@ -8,6 +8,12 @@
 
 import { apiBase, apiPath, apiToken, apiUrl, authHeaders, WebUiUnsupportedError } from "./runtime"
 import { notifyAuthRecheck, notifyUnauthorized } from "@/stores/auth-store"
+import {
+  reportEventSourceConnecting,
+  reportEventSourceError,
+  reportEventSourceOpened,
+  reportEventSourceReset,
+} from "@/lib/backend-connection"
 import { requestServerFolderPicker } from "@/lib/server-folder-picker"
 import { isNotFound } from "@/lib/http-errors"
 
@@ -171,8 +177,10 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
       await request(apiPath("/fs", { path: String(params.path) }), { method: "DELETE" })
       return undefined as T
     case "preprocess_file": {
+      const signal = params.signal instanceof AbortSignal ? params.signal : undefined
       const response = await request(apiPath("/fs/preprocess", { path: String(params.path) }), {
         method: "POST",
+        signal,
       })
       return (await response.text()) as T
     }
@@ -217,9 +225,16 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
     case "read_wiki_pages_index": {
       const body = await requestJson<{
         ok: boolean
-        pages: Array<{ path: string; head: string }>
+        pages: Array<{ path: string; head: string; size?: number; mtimeNs?: number }>
       }>(`/projects/${projectSegment(args)}/wiki/pages-index`)
       return body.pages as T
+    }
+    case "graph_metadata": {
+      const body = await requestJson<{
+        ok: boolean
+        files: Array<{ path: string; size: number | null; mtimeNs: number | null }>
+      }>(`/projects/${projectSegment(args)}/graph/metadata`)
+      return body.files as T
     }
 
     // ── Maintenance ───────────────────────────────────────────────────────
@@ -534,17 +549,22 @@ function ensureEventSource(): void {
   if (eventSource || typeof EventSource === "undefined") return
   const token = apiToken()
   const url = `${apiBase()}/events${token ? `?token=${encodeURIComponent(token)}` : ""}`
+  reportEventSourceConnecting()
   const source = new EventSource(url)
   eventSource = source
+  source.onopen = () => {
+    reportEventSourceOpened()
+  }
   source.onerror = () => {
+    reportEventSourceError()
     // The error may be a transient network blip or a server restart, not an
     // auth failure — the browser auto-reconnects on its own and a still-valid
     // 7-day session must survive that. Only ask the App to re-probe
-    // /auth/status: when the server definitively rejects the token it clears
-    // it, closes this source via resetEventSource() and shows the gate.
+     // /auth/status: when the server definitively rejects the token it clears
+     // it, closes this source via resetEventSource() and shows the gate.
     console.warn("[transport] event stream disconnected; re-checking authentication")
     notifyAuthRecheck()
-  }
+   }
   for (const name of attachedNames) attachEventName(name)
 }
 
@@ -571,6 +591,7 @@ function attachEventName(name: string): void {
  * listen() call recreates it via ensureEventSource()).
  */
 export function resetEventSource(): void {
+  reportEventSourceReset()
   if (eventSource) {
     eventSource.close()
     eventSource = null

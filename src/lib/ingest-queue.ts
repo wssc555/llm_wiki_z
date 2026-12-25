@@ -1,10 +1,10 @@
 /** Browser compatibility facade. Execution and queue persistence belong to Node. */
-import { sendIngestCommand } from "./ingest-queue-commands"
+import { fetchIngestResource, sendIngestCommand } from "./ingest-queue-commands"
 import { isLlmBlockedError } from "./ingest-llm-banner"
 import type { IngestCommand, IngestTaskInput } from "./ingest-worker/protocol"
 import {
   attachQueueView, clearQueueView, getQueueSnapshot, getViewedProjectId,
-  getIngestWorkerStatus, readQueueSnapshot, refreshQueueView,
+  getIngestWorkerStatus, IngestCommandPendingError, readQueueSnapshot, refreshQueueView,
   subscribeQueueSnapshot, waitForIngestCommand,
 } from "./ingest-queue-view"
 
@@ -22,7 +22,7 @@ export interface IngestTask {
   retryAt?: number
 }
 
-export { getIngestWorkerStatus }
+export { getIngestWorkerStatus, IngestCommandPendingError }
 export const subscribeIngestQueue = subscribeQueueSnapshot
 export function getQueue(): readonly IngestTask[] { return getQueueSnapshot().tasks }
 export function getCompletedTasks(): readonly IngestTask[] { return getQueue().filter((task) => task.status === "done") }
@@ -82,6 +82,41 @@ export async function restoreQueue(projectId: string, _projectPath: string): Pro
   await attachQueueView(projectId)
 }
 
+/**
+ * Reject destructive batch steps when the background worker is known to be
+ * unable to apply the queued command. The command endpoint can durably accept
+ * an enqueue while the worker is offline, but callers that delete derived
+ * data first must not proceed on that basis.
+ */
+export async function ensureIngestWorkerReady(projectId: string): Promise<void> {
+  const result = await fetchIngestResource<{
+    status: {
+      workerOnline?: boolean
+      workerUnavailable?: boolean
+      unavailableReason?: string | null
+      inboxCorrupt?: boolean
+      inbox?: { corrupt?: boolean; error?: string | null }
+      queueCorrupt?: boolean
+      queueError?: string | null
+      error?: string | null
+    }
+  }>(projectId, "status")
+  const status = result.status ?? {}
+  if (status.workerUnavailable) {
+    throw new Error(status.unavailableReason || "Background ingest worker is unavailable")
+  }
+  if (!status.workerOnline) {
+    throw new Error("Background ingest worker is offline; wait for it to reconnect and try again")
+  }
+  if (status.inboxCorrupt || status.inbox?.corrupt) {
+    throw new Error(status.inbox?.error || "The ingest command inbox is corrupt")
+  }
+  if (status.queueCorrupt) {
+    throw new Error(status.queueError || "The project ingest queue snapshot is corrupt")
+  }
+  if (status.error) throw new Error(status.error)
+}
+
 async function enqueue(projectId: string, files: IngestTaskInput[]): Promise<string[]> {
   if (files.length === 0) return []
   const before = await readQueueSnapshot(projectId)
@@ -94,11 +129,22 @@ async function enqueue(projectId: string, files: IngestTaskInput[]): Promise<str
     proposedIds.set(source, id)
     return { ...file, id }
   })
-  await sendIngestCommand(projectId, { type: "enqueue", tasks: requested })
+  const receipt = await sendIngestCommand(projectId, { type: "enqueue", tasks: requested })
+  // Offline enqueue is intentionally accepted into the durable inbox for
+  // non-destructive callers; there is no worker application to wait for.
+  const workerKnownOffline = projectId === getViewedProjectId()
+    && getIngestWorkerStatus().workerOnline === false
+  let confirmedTasks: readonly IngestTask[] | undefined
+  if (!workerKnownOffline) {
+    // waitForIngestCommand always tags its pending error with the requested
+    // command ID, so there is nothing to rewrite before rethrowing.
+    const confirmed = await waitForIngestCommand(projectId, receipt.commandId, 15_000)
+    confirmedTasks = confirmed.tasks
+  }
   if (projectId === getViewedProjectId()) {
     await refreshQueueView().catch((error) => console.warn("[Ingest view] accepted enqueue; refresh failed", error))
   }
-  const tasks = projectId === getViewedProjectId() ? getQueue() : before.tasks
+  const tasks = confirmedTasks ?? (projectId === getViewedProjectId() ? getQueue() : before.tasks)
   return requested.map((file) => tasks.find((task) => task.id === file.id)?.id
     ?? tasks.find((task) => sameSource(task.sourcePath, file.sourcePath)
       && ["pending", "failed", "cancelled"].includes(task.status))?.id ?? file.id)

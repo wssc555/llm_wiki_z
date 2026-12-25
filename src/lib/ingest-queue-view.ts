@@ -167,17 +167,43 @@ export async function attachQueueView(id: string): Promise<void> {
   if (started === epoch) await replayTraces(id)
 }
 
+export class IngestCommandPendingError extends Error {
+  readonly commandId: string
+  readonly pendingTasks: readonly IngestTask[]
+
+  constructor(commandId: string, pendingTasks: readonly IngestTask[] = []) {
+    super(
+      `The ingest command was accepted (${commandId}), but the ingest worker has not `
+      + "applied the command; background work may still be active",
+    )
+    this.name = "IngestCommandPendingError"
+    this.commandId = commandId
+    this.pendingTasks = pendingTasks
+  }
+}
+
 /** Wait for worker application, rather than an optimistic local edit. */
 export async function waitForIngestCommand(
   id: string,
   commandId: string,
+  timeoutMs = 30_000,
 ): Promise<QueueSnapshot> {
-  const deadline = Date.now() + 30_000
+  const deadline = Date.now() + timeoutMs
+  let latest: QueueSnapshot | undefined
+  let lastRefreshAt = 0
   while (Date.now() < deadline) {
-    const value = await readQueueSnapshot(id)
-    if (id === projectId) await refreshQueueView()
-    if (value.appliedCommandIds?.includes(commandId)) return value
+    latest = await readQueueSnapshot(id)
+    if (latest.appliedCommandIds?.includes(commandId)) {
+      if (id === projectId) await refreshQueueView()
+      return latest
+    }
+    // Visibility refresh at 1Hz instead of on every 150ms receipt poll.
+    if (id === projectId && Date.now() - lastRefreshAt >= 1_000) {
+      lastRefreshAt = Date.now()
+      await refreshQueueView()
+    }
     await new Promise((resolve) => setTimeout(resolve, 150))
   }
-  throw new Error("The ingest worker has not applied the command; background work may still be active")
+  if (id === projectId) await refreshQueueView().catch(() => {})
+  throw new IngestCommandPendingError(commandId, latest?.tasks ?? [])
 }

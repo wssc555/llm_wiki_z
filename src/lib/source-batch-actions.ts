@@ -22,6 +22,12 @@ export interface BatchIngestFlowOutcome {
 
 export interface BatchIngestFlowDeps {
   /**
+   * Verify the background worker can apply the queued command. Runs before
+   * cancelling or deleting anything so an offline worker cannot destroy
+   * derived pages that it then fails to rebuild.
+   */
+  checkReady?: () => Promise<void>
+  /**
    * Destructive overwrite confirmation. Invoked ONLY when R (toOverwrite) is
    * non-empty; a false return aborts the whole batch — P is not queued either
    * (design §5.2: "用户取消 → 整个批量提取终止").
@@ -52,6 +58,9 @@ export async function runBatchIngestFlow(
     }
   }
 
+  // 0) Refuse destructive work while the worker cannot apply the enqueue.
+  await deps.checkReady?.()
+
   // 1) Anything still queued for the selected paths must go first, or the
   //    old task races the fresh re-ingest.
   await deps.cancelQueued([...targets])
@@ -68,30 +77,6 @@ export async function runBatchIngestFlow(
     overwritten: plan.toOverwrite.length,
     skipped: skipped + (targets.length - ids.length),
   }
-}
-
-export interface ReingestTaskFlowDeps {
-  /** Wipe the wiki pages + vector chunks derived from the given sources. */
-  deleteDerived: (sourcePaths: string[]) => Promise<unknown>
-  /** Forget the finished row and queue a fresh pending task at the tail. */
-  requeue: (sourcePaths: string[]) => Promise<unknown>
-}
-
-/**
- * Re-extract a single already-ingested source (design doc 需求 3, `done` path).
- *
- * Shares the batch-overwrite order — derived data first, requeue second — so a
- * fresh run can never read the pages it is about to replace. The confirmation
- * dialog is a UI concern and stays with the caller (the dock), which is why
- * this takes no `confirm` dependency.
- */
-export async function runReingestTaskFlow(
-  sourcePaths: readonly string[],
-  deps: ReingestTaskFlowDeps,
-): Promise<void> {
-  if (sourcePaths.length === 0) return
-  await deps.deleteDerived([...sourcePaths])
-  await deps.requeue([...sourcePaths])
 }
 
 export interface RemoveSourcesFlowResult {

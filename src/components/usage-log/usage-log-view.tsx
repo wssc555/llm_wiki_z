@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -17,17 +17,24 @@ import { apiPath } from "@/lib/transport/runtime"
 import {
   formatDurationCell,
   formatLocalTime,
+  formatMetricNumber,
   formatTokens,
   localDayEndMs,
   localDayStartMs,
   type UsageLogSummary,
   type UsageLogsResponse,
   type UsageMetrics,
+  type UsageTimeseriesResponse,
 } from "./usage-format"
 import { UsageLogDetail } from "./usage-log-detail"
 
 const PAGE_SIZE = 50
 const ALL = "all"
+const WINDOW_OPTIONS = [
+  { value: 60_000, labelKey: "usageLog.window1m" },
+  { value: 300_000, labelKey: "usageLog.window5m" },
+  { value: 3_600_000, labelKey: "usageLog.window1h" },
+] as const
 
 interface SelectOption {
   value: string
@@ -74,14 +81,20 @@ export function UsageLogView() {
   const [models, setModels] = useState<string[]>([])
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [reloadTick, setReloadTick] = useState(0)
+  const [windowMs, setWindowMs] = useState<number>(60_000)
+  const [trendTick, setTrendTick] = useState(0)
+  const [timeseries, setTimeseries] = useState<UsageTimeseriesResponse | null>(null)
+  const [trendLoading, setTrendLoading] = useState(false)
+  const [trendError, setTrendError] = useState<string | null>(null)
+  const trendRequest = useRef(0)
 
-  // Metrics: fetch on mount, then poll every 10 seconds.
+  // Metrics: fetch on mount/window change, then poll every 10 seconds.
   useEffect(() => {
     let cancelled = false
     const loadMetrics = async () => {
       try {
         const res = await requestJson<UsageMetrics & { ok: boolean }>(
-          apiPath("/usage/metrics"),
+          apiPath("/usage/metrics", { windowMs }),
         )
         if (!cancelled) setMetrics(res)
       } catch {
@@ -96,7 +109,68 @@ export function UsageLogView() {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [reloadTick])
+  }, [reloadTick, windowMs])
+
+  // Trend uses the same source/provider/model/status filters and the same
+  // date bounds as the list. Without explicit date bounds it falls back to
+  // the selected rolling window ending now; with an end date only, the
+  // window ends at that day's end instead of silently showing all-zero
+  // buckets for a range outside the rolling window.
+  useEffect(() => {
+    const requestId = ++trendRequest.current
+    const now = Date.now()
+    const dayStart = localDayStartMs(startDate)
+    const dayEnd = localDayEndMs(endDate)
+    // Derive the end first, then anchor the start to it: an endDate-only
+    // filter with today/future bounds would otherwise invert the range.
+    const rangeEnd = dayStart !== null || dayEnd !== null ? Math.min(dayEnd ?? now, now) : now
+    const rangeStart = dayStart ?? rangeEnd - windowMs
+    if (rangeStart >= rangeEnd) {
+      setTimeseries(null)
+      setTrendError(null)
+      setTrendLoading(false)
+      return
+    }
+    // Mirror the server's range cap so a very old start date fails here
+    // instead of producing a persistent 400 in the chart.
+    const span = Math.min(rangeEnd - rangeStart, 366 * 24 * 60 * 60 * 1000)
+    const bucketMs = Math.max(1000, Math.ceil(span / 12))
+    setTrendLoading(true)
+    setTrendError(null)
+    let cancelled = false
+    requestJson<UsageTimeseriesResponse>(
+      apiPath("/usage/timeseries", {
+        bucketMs,
+        startMs: rangeStart,
+        endMs: rangeEnd,
+        source: source === ALL ? undefined : source,
+        provider: provider === ALL ? undefined : provider,
+        model: model === ALL ? undefined : model,
+        status: status === ALL ? undefined : status,
+      }),
+    )
+      .then((res) => {
+        if (!cancelled && requestId === trendRequest.current) setTimeseries(res)
+      })
+      .catch((err: unknown) => {
+        if (!cancelled && requestId === trendRequest.current) {
+          setTrendError(err instanceof Error ? err.message : String(err))
+        }
+      })
+      .finally(() => {
+        if (!cancelled && requestId === trendRequest.current) setTrendLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [windowMs, startDate, endDate, source, provider, model, status, reloadTick, trendTick])
+
+  // Keep the rolling trend window sliding with the metrics poll so a view
+  // left open does not show a stale end time. A fixed date range never
+  // moves, so it must not refetch every 10 seconds.
+  useEffect(() => {
+    if (localDayStartMs(startDate) !== null || localDayEndMs(endDate) !== null) return
+    const timer = window.setInterval(() => setTrendTick((value) => value + 1), 10_000)
+    return () => window.clearInterval(timer)
+  }, [startDate, endDate])
 
   const loadLogs = useCallback(async () => {
     setLoading(true)
@@ -166,6 +240,16 @@ export function UsageLogView() {
     ],
     [models, t],
   )
+  const windowSelectOptions = useMemo<SelectOption[]>(
+    () => WINDOW_OPTIONS.map((option) => ({
+      value: String(option.value),
+      label: t(option.labelKey),
+    })),
+    [t],
+  )
+  const windowLabel = t(
+    WINDOW_OPTIONS.find((option) => option.value === windowMs)?.labelKey ?? "usageLog.window1m",
+  )
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1
@@ -194,14 +278,31 @@ export function UsageLogView() {
       </header>
 
       <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div className="text-xs text-muted-foreground">
+            {t("usageLog.completionScope", { window: windowLabel })}
+          </div>
+          <FilterField label={t("usageLog.window")}>
+            <FilterSelect
+              value={String(windowMs)}
+              options={windowSelectOptions}
+              onChange={(value) => setWindowMs(Number(value) || 60_000)}
+            />
+          </FilterField>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           <MetricCard
             label={t("usageLog.rpm")}
-            value={metrics ? metrics.rpm.toLocaleString("en-US") : "-"}
+            value={metrics ? formatMetricNumber(metrics.rpm) : "-"}
           />
           <MetricCard
             label={t("usageLog.tpm")}
-            value={metrics ? metrics.tpm.toLocaleString("en-US") : "-"}
+            value={metrics ? formatMetricNumber(metrics.tpm) : "-"}
+          />
+          <MetricCard
+            label={t("usageLog.inFlight")}
+            value={metrics ? metrics.inFlight.toLocaleString("en-US") : "-"}
           />
           <MetricCard
             label={t("usageLog.totalRequests")}
@@ -212,6 +313,12 @@ export function UsageLogView() {
             value={metrics ? metrics.totalTokens.toLocaleString("en-US") : "-"}
           />
         </div>
+
+        <UsageTrendChart
+          data={timeseries}
+          loading={trendLoading}
+          error={trendError}
+        />
 
         {metrics && metrics.droppedCount > 0 && (
           <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700">
@@ -320,8 +427,21 @@ export function UsageLogView() {
                     <td className="max-w-[140px] truncate px-3 py-2" title={log.provider}>
                       {log.provider}
                     </td>
-                    <td className="max-w-[180px] truncate px-3 py-2" title={log.model}>
-                      {log.model}
+                    <td className="max-w-[200px] px-3 py-2">
+                      <div className="flex min-w-0 items-center gap-1">
+                        <span className="truncate" title={log.model}>{log.model}</span>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            log.stream === 1
+                              ? "bg-sky-500/15 text-sky-600"
+                              : "bg-muted text-muted-foreground"
+                          }`}
+                        >
+                          {log.stream === 1
+                            ? t("usageLog.streamBadge")
+                            : t("usageLog.nonStreamBadge")}
+                        </span>
+                      </div>
                     </td>
                     <td className="px-3 py-2">
                       <span
@@ -374,6 +494,159 @@ export function UsageLogView() {
 
       {selectedId !== null && (
         <UsageLogDetail logId={selectedId} onClose={() => setSelectedId(null)} />
+      )}
+    </div>
+  )
+}
+
+function UsageTrendChart({
+  data,
+  loading,
+  error,
+}: {
+  data: UsageTimeseriesResponse | null
+  loading: boolean
+  error: string | null
+}) {
+  const { t } = useTranslation()
+  const buckets = data?.buckets ?? []
+  const maxTokens = Math.max(1, ...buckets.map((bucket) => bucket.tokens))
+  const maxRequests = Math.max(1, ...buckets.map((bucket) => bucket.requests))
+  const width = 720
+  const height = 150
+  const padding = { left: 42, right: 12, top: 12, bottom: 24 }
+  const plotWidth = width - padding.left - padding.right
+  const plotHeight = height - padding.top - padding.bottom
+  const slotWidth = buckets.length > 0 ? plotWidth / buckets.length : plotWidth
+  const barWidth = Math.max(2, slotWidth * 0.66)
+  const baseline = padding.top + plotHeight
+  const points = buckets.map((bucket, index) => {
+    const x = padding.left + slotWidth * (index + 0.5)
+    const y = baseline - (bucket.requests / maxRequests) * plotHeight
+    return `${x.toFixed(1)},${y.toFixed(1)}`
+  }).join(" ")
+  const formatBucketTime = (ms: number) => {
+    const date = new Date(ms)
+    if (data && data.endMs - data.startMs > 24 * 60 * 60 * 1000) {
+      return date.toLocaleDateString()
+    }
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+  }
+  const rangeLabel = data
+    ? `${formatBucketTime(data.startMs)} – ${formatBucketTime(data.endMs)}`
+    : ""
+
+  return (
+    <div className="rounded-lg border bg-background px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-medium">{t("usageLog.trendTitle")}</div>
+        <div className="flex items-center gap-3 text-[10px] text-muted-foreground">
+          <span>{rangeLabel}</span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2 w-3 rounded-sm bg-primary/40" />
+            {t("usageLog.tokensLegend")}
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-0.5 w-3 bg-amber-500" />
+            {t("usageLog.requestsLegend")}
+          </span>
+        </div>
+      </div>
+      {error ? (
+        <div className="py-6 text-center text-xs text-red-600">
+          {t("usageLog.trendLoadFailed")}: {error}
+        </div>
+      ) : loading && buckets.length === 0 ? (
+        <div className="py-6 text-center text-xs text-muted-foreground">
+          {t("usageLog.loading")}
+        </div>
+      ) : buckets.length === 0 ? (
+        <div className="py-6 text-center text-xs text-muted-foreground">
+          {t("usageLog.trendEmpty")}
+        </div>
+      ) : (
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="mt-2 h-36 w-full"
+          role="img"
+          aria-label={t("usageLog.trendTitle")}
+          preserveAspectRatio="none"
+        >
+          <line
+            x1={padding.left}
+            y1={baseline}
+            x2={width - padding.right}
+            y2={baseline}
+            className="stroke-border"
+            strokeWidth="1"
+          />
+          <line
+            x1={padding.left}
+            y1={padding.top}
+            x2={padding.left}
+            y2={baseline}
+            className="stroke-border"
+            strokeWidth="1"
+          />
+          <g className="fill-primary/40">
+            {buckets.map((bucket, index) => {
+              const barHeight = (bucket.tokens / maxTokens) * plotHeight
+              const x = padding.left + slotWidth * index + (slotWidth - barWidth) / 2
+              return (
+                <rect
+                  key={bucket.bucketStart}
+                  x={x}
+                  y={baseline - barHeight}
+                  width={barWidth}
+                  height={barHeight}
+                  rx="1"
+                >
+                  <title>
+                    {`${formatBucketTime(bucket.bucketStart)} · ${bucket.tokens} ${t("usageLog.tokensLegend")} · ${bucket.requests} ${t("usageLog.requestsLegend")}`}
+                  </title>
+                </rect>
+              )
+            })}
+          </g>
+          <polyline
+            fill="none"
+            points={points}
+            className="stroke-amber-500"
+            strokeWidth="1.5"
+            vectorEffect="non-scaling-stroke"
+          />
+          <text
+            x={padding.left - 4}
+            y={padding.top + 4}
+            textAnchor="end"
+            className="fill-muted-foreground text-[9px]"
+          >
+            {maxTokens}
+          </text>
+          <text
+            x={padding.left - 4}
+            y={baseline}
+            textAnchor="end"
+            className="fill-muted-foreground text-[9px]"
+          >
+            0
+          </text>
+          <text
+            x={padding.left}
+            y={height - 6}
+            className="fill-muted-foreground text-[9px]"
+          >
+            {formatBucketTime(data!.startMs)}
+          </text>
+          <text
+            x={width - padding.right}
+            y={height - 6}
+            textAnchor="end"
+            className="fill-muted-foreground text-[9px]"
+          >
+            {formatBucketTime(data!.endMs)}
+          </text>
+        </svg>
       )}
     </div>
   )

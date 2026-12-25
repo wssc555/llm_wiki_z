@@ -392,6 +392,34 @@ def _parse_count(raw: str) -> int | None:
     return None
 
 
+@router.get(f"{API_PREFIX}/projects/{{project_id}}/graph/metadata")
+async def project_graph_metadata(request: Request, project_id: str) -> JSONResponse:
+    """Batch ``(path, size, mtime_ns)`` fingerprints for graph cache validation."""
+    from .api import _resolve_project, ok
+
+    project = _resolve_project(request, project_id)
+    project_path = Path(project["path"])
+
+    def collect() -> list[dict[str, object]]:
+        fingerprint, _files = graph_files(project_path)
+        # mtime_ns (~1.7e18) exceeds Number.MAX_SAFE_INTEGER: JSON numbers
+        # round to the nearest double on the client. The rounding is
+        # deterministic, and every fingerprint comparison happens between
+        # double-rounded values, so cache validation stays exact.
+        files: list[dict[str, object]] = []
+        for entry in fingerprint:
+            path, size, mtime_ns = entry
+            files.append({
+                "path": str(path).replace("\\", "/"),
+                "size": size,
+                "mtimeNs": mtime_ns,
+            })
+        return files
+
+    files = await asyncio.to_thread(collect)
+    return ok({"projectId": project["id"], "files": files})
+
+
 @router.get(f"{API_PREFIX}/projects/{{project_id}}/graph")
 async def project_graph(request: Request, project_id: str) -> JSONResponse:
     from .api import _resolve_project, ok

@@ -22,13 +22,41 @@ export async function readFile(
   })
 }
 
+export interface WikiPagesIndexEntry {
+  path: string
+  head: string
+  size?: number
+  mtimeNs?: number
+}
+
+export interface GraphFileMetadata {
+  path: string
+  size: number | null
+  mtimeNs: number | null
+}
+
+/** Batch file fingerprints for the frontend knowledge graph cache. */
+export function getGraphMetadata(projectId: string): Promise<GraphFileMetadata[]> {
+  return invoke<GraphFileMetadata[]>("graph_metadata", { projectId })
+}
+
+const pendingWikiPagesIndex = new Map<string, Promise<WikiPagesIndexEntry[]>>()
+
 /** Batch-read wiki page heads (frontmatter + first heading) in one request. */
-export function readWikiPagesIndex(
-  projectId: string,
-): Promise<Array<{ path: string; head: string }>> {
-  return invoke<Array<{ path: string; head: string }>>("read_wiki_pages_index", {
-    projectId,
-  })
+export function readWikiPagesIndex(projectId: string): Promise<WikiPagesIndexEntry[]> {
+  const pending = pendingWikiPagesIndex.get(projectId)
+  if (pending) return pending
+  const request = invoke<WikiPagesIndexEntry[]>("read_wiki_pages_index", { projectId })
+    .finally(() => {
+      if (pendingWikiPagesIndex.get(projectId) === request) pendingWikiPagesIndex.delete(projectId)
+    })
+  pendingWikiPagesIndex.set(projectId, request)
+  return request
+}
+
+/** After a mutation, stop sharing an older in-flight read for this project. */
+export function forgetWikiPagesIndexInFlight(projectId: string): void {
+  pendingWikiPagesIndex.delete(projectId)
 }
 
 export async function writeFile(path: string, contents: string): Promise<void> {
@@ -168,8 +196,20 @@ export async function copyDirectory(
   return invoke<string[]>("copy_directory", { source, destination })
 }
 
-export async function preprocessFile(path: string): Promise<string> {
-  return invoke<string>("preprocess_file", { path })
+export interface PreprocessFileOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export async function preprocessFile(
+  path: string,
+  options?: PreprocessFileOptions,
+): Promise<string> {
+  return invoke<string>("preprocess_file", {
+    path,
+    timeoutMs: options?.timeoutMs,
+    signal: options?.signal,
+  })
 }
 
 export async function deleteFile(path: string): Promise<void> {

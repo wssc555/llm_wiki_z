@@ -88,15 +88,17 @@ def build_row(event: UsageEvent) -> dict[str, Any]:
     )
 
     started_at = iso_from_ms(event.started_at_ms)
-    ended_at = (
-        iso_from_ms(event.started_at_ms + event.duration_ms)
-        if event.duration_ms is not None
+    ended_at_ms = (
+        int(event.started_at_ms) + int(event.duration_ms)
+        if event.duration_ms is not None and int(event.duration_ms) >= 0
         else None
     )
+    ended_at = iso_from_ms(ended_at_ms) if ended_at_ms is not None else None
     return {
         "started_at": started_at,
         "started_at_ms": int(event.started_at_ms),
         "ended_at": ended_at,
+        "ended_at_ms": ended_at_ms,
         "source": event.source,
         "provider": event.provider or "unknown",
         "model": event.model or "",

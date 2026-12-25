@@ -41,8 +41,6 @@ import { isPathAllowedBySourceWatch, normalizeSourceWatchConfig } from "@/lib/so
 import { isSensitiveConfigSourceFile } from "@/lib/source-filter"
 import { naturalCompare } from "@/lib/natural-sort"
 import type { SourceWatchConfig } from "@/stores/wiki-store"
-import { useWikiStore } from "@/stores/wiki-store"
-import { preprocessSourceFiles } from "@/lib/source-preprocess"
 import { moveParsedMarkdown, removeParsedMarkdown } from "@/lib/parsed-source-output"
 
 export const INGESTABLE_SOURCE_EXTENSIONS = new Set([
@@ -276,10 +274,9 @@ export async function enqueueSourceIngest(
       ),
     }))
   if (files.length === 0) return []
-  // Single global source (design doc 需求 5): every import path — watcher,
-  // manual, scheduled — reads the same setting instead of passing its own.
-  const parsingConcurrency = useWikiStore.getState().generalConfig.parsingConcurrency
-  await preprocessSourceFiles(files.map((file) => file.sourcePath), parsingConcurrency)
+  // Queue first; extraction runs inside the background worker task under the
+  // project lease. Waiting for every parser here blocked enqueueing whenever a
+  // heavy document stalled, and raced the worker over the same project lease.
   return enqueueBatch(project.id, files)
 }
 

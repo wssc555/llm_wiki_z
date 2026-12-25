@@ -595,6 +595,22 @@ def _extract_pdf_markdown_with_images(
 
 
 def _extract_pdf_text(path: str, include_images: bool) -> str:
+    """Extract PDF text; text-only runs inside a killable child process.
+
+    A wedged native parse cannot be cancelled inside a thread and would pin
+    ``_PDFIUM_LOCK`` forever, so text-only extraction runs through the hard
+    deadline boundary in :mod:`.pdf_extract_runner`. Image extraction stays
+    in-process: the OCR model load is per-process and far too costly to
+    repeat per file.
+    """
+    if not include_images:
+        from .pdf_extract_runner import run_pdf_text_extract
+
+        return run_pdf_text_extract(path)
+    return _extract_pdf_text_inprocess(path, include_images)
+
+
+def _extract_pdf_text_inprocess(path: str, include_images: bool) -> str:
     media_dir: Path | None = None
     url_prefix = ""
     if include_images:

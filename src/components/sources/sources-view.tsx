@@ -50,7 +50,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { importSourceUrls, parseImportUrls, type UrlImportResult } from "@/lib/url-source-import"
 import { listIngestedSourceIdentities } from "@/lib/ingest-cache"
 import {
+  IngestCommandPendingError,
   cancelTasks,
+  ensureIngestWorkerReady,
   getQueue,
   subscribeIngestQueue,
   type IngestTask,
@@ -546,6 +548,7 @@ export function SourcesView() {
             confirmLabel: t("sources.batchIngest"),
             variant: "destructive",
           }),
+        checkReady: () => ensureIngestWorkerReady(project.id),
         cancelQueued: (paths) => cancelQueuedSourcesForPaths(project.id, pp, paths),
         deleteDerived: (paths) =>
           deleteSourceFiles(pp, paths, {
@@ -568,6 +571,13 @@ export function SourcesView() {
       })
     } catch (err) {
       console.error("Failed to enqueue batch ingest:", err)
+      const message = err instanceof Error ? err.message : String(err)
+      setActionNotice(t(
+        err instanceof IngestCommandPendingError
+          ? "sources.batchIngestPendingApplication"
+          : "sources.batchIngestSubmitFailed",
+        { message },
+      ))
       setBatchOutcome({ queued: 0, overwritten: 0, skipped: batchTargets.length })
     } finally {
       setBatchBusy(false)

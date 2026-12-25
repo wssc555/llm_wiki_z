@@ -18,6 +18,7 @@ import logging
 import mimetypes
 import re
 import socket
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -41,7 +42,7 @@ from ..events import (
 )
 from ..ingest_leases import LeaseConflict
 from ..storage import lance
-from ..usage import UsageEvent, record_event
+from ..usage import UsageEvent, begin_inflight_request, end_inflight_request, record_event
 from ..usage import tokens as usage_tokens
 from ..usage.redact import TRUNCATION_MARKER
 from ..wiki_pages import write_wiki_page_verified
@@ -626,39 +627,72 @@ async def project_file_content(request: Request, project_id: str) -> JSONRespons
 #: Only frontmatter + first heading are parsed for the sidebar tree; reading
 #: a bounded head keeps the batch payload small even for very large pages.
 _WIKI_INDEX_HEAD_CHARS = 8_192
+_WIKI_PAGES_INDEX_CACHE_MAX_PROJECTS = 16
+#: wiki_dir -> {absolute path: (mtime_ns, size, head)}
+_wiki_pages_index_cache: dict[str, dict[str, tuple[int, int, str]]] = {}
+_wiki_pages_index_lock = threading.Lock()
 
 
-@router.get(f"{API_PREFIX}/projects/{{project_id}}/wiki/pages-index")
-async def project_wiki_pages_index(request: Request, project_id: str) -> JSONResponse:
-    """Batch-read wiki page heads for the sidebar metadata tree.
+def _collect_wiki_pages_index(wiki_dir: Path) -> list[dict[str, object]]:
+    cache_key = str(wiki_dir)
+    with _wiki_pages_index_lock:
+        previous = dict(_wiki_pages_index_cache.get(cache_key, {}))
 
-    The sidebar parses frontmatter (type/title/tags/origin/sources) and the
-    first heading of every wiki page. Fetching each page via ``/fs/text``
-    issued one HTTP request per markdown file — thousands on large projects —
-    which tripped the browser's 120 req/s rate limit on every refresh.
-    """
-    project = _resolve_project(request, project_id)
-    wiki_dir = _project_join(Path(project["path"]), "wiki")
-
-    def _collect() -> list[dict[str, str]]:
-        pages: list[dict[str, str]] = []
-        if not wiki_dir.is_dir():
-            return pages
+    pages: list[dict[str, object]] = []
+    current: dict[str, tuple[int, int, str]] = {}
+    if wiki_dir.is_dir():
         for path in sorted(wiki_dir.rglob("*.md")):
             rel_parts = path.relative_to(wiki_dir).parts
             if path.name in ("index.md", "log.md"):
                 continue
             if path.is_symlink() or any(part.startswith(".") for part in rel_parts):
                 continue
+            absolute = str(path).replace("\\", "/")
             try:
-                with path.open("r", encoding="utf-8", errors="replace") as fh:
-                    head = fh.read(_WIKI_INDEX_HEAD_CHARS)
+                stat_result = path.stat()
+                mtime_ns = int(stat_result.st_mtime_ns)
+                size = int(stat_result.st_size)
             except OSError:
                 continue
-            pages.append({"path": str(path).replace("\\", "/"), "head": head})
-        return pages
+            cached = previous.get(absolute)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                head = cached[2]
+            else:
+                try:
+                    with path.open("r", encoding="utf-8", errors="replace") as fh:
+                        head = fh.read(_WIKI_INDEX_HEAD_CHARS)
+                except OSError:
+                    continue
+            current[absolute] = (mtime_ns, size, head)
+            # mtimeNs rounds to a double in JS; deterministic, and the
+            # client compares only rounded values, so reuse checks stay
+            # exact (see the graph /metadata endpoint for the same note).
+            pages.append({
+                "path": absolute,
+                "head": head,
+                "size": size,
+                "mtimeNs": mtime_ns,
+            })
 
-    pages = await asyncio.to_thread(_collect)
+    with _wiki_pages_index_lock:
+        _wiki_pages_index_cache.pop(cache_key, None)
+        _wiki_pages_index_cache[cache_key] = current
+        while len(_wiki_pages_index_cache) > _WIKI_PAGES_INDEX_CACHE_MAX_PROJECTS:
+            oldest = next(iter(_wiki_pages_index_cache))
+            _wiki_pages_index_cache.pop(oldest, None)
+    return pages
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id}}/wiki/pages-index")
+async def project_wiki_pages_index(request: Request, project_id: str) -> JSONResponse:
+    """Batch-read wiki page heads for the sidebar metadata tree.
+
+    Each page head is cached by ``(mtime_ns, size)`` so refreshes only read
+    new or changed files while still walking the directory for deletions.
+    """
+    project = _resolve_project(request, project_id)
+    wiki_dir = _project_join(Path(project["path"]), "wiki")
+    pages = await asyncio.to_thread(_collect_wiki_pages_index, wiki_dir)
     return JSONResponse({"ok": True, "projectId": project["id"], "pages": pages})
 
 
@@ -808,9 +842,16 @@ async def fs_bridge(request: Request, suffix: str = "") -> Response:
     try:
         if target_rel == "/text" and method == "GET":
             target = query_path(False)
-            extract = _bool_param(request, "extractImages")
+            # Presence, not truthiness: an explicit ``extractImages=false``
+            # must stay text-only (it routes PDF text through the killable
+            # extraction boundary), while an omitted param keeps the default
+            # (None → include images).
+            raw_extract = security.raw_query_param(request, "extractImages")
+            extract: bool | None = None
+            if raw_extract is not None:
+                extract = raw_extract in ("1", "true", "True")
             variant = _cache_variant_param(request)
-            content = await fs_cmd.read_file(str(target), extract or None, variant)
+            content = await fs_cmd.read_file(str(target), extract, variant)
             return Response(content=content, media_type="text/plain; charset=utf-8")
 
         if target_rel == "/text" and method in ("PUT", "POST"):
@@ -1041,6 +1082,13 @@ async def _resolve_server_query_embedding(
     except Exception as err:  # noqa: BLE001 - optional stage-2 retrieval
         logger.warning("[Search] embedding disabled for this request: %s", err)
         return None
+
+
+@router.get(f"{API_PREFIX}/projects/{{project_id}}/graph/metadata")
+async def project_graph_metadata(request: Request, project_id: str) -> Response:
+    from . import graph as graph_routes
+
+    return await graph_routes.project_graph_metadata(request, project_id)
 
 
 @router.get(f"{API_PREFIX}/projects/{{project_id}}/graph")
@@ -1367,6 +1415,9 @@ async def upstream_proxy(request: Request) -> Response:
     started_at_ms = int(time.time() * 1000)
     t0 = time.monotonic()
     llm_info = _detect_llm_proxy_call(url, payload)
+    proxy_inflight = llm_info is not None
+    if proxy_inflight:
+        begin_inflight_request()
 
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=30.0, read=PROXY_IDLE_TIMEOUT, write=30.0, pool=30.0),
@@ -1384,6 +1435,8 @@ async def upstream_proxy(request: Request) -> Response:
         )
     except httpx.HTTPError as err:
         await client.aclose()
+        if proxy_inflight:
+            end_inflight_request()
         if llm_info is not None:
             _record_proxy_event(
                 llm_info,
@@ -1399,6 +1452,8 @@ async def upstream_proxy(request: Request) -> Response:
         raise ApiError(502, f"Upstream request failed: {err}") from err
     except BaseException:
         await client.aclose()
+        if proxy_inflight:
+            end_inflight_request()
         raise
 
     response_encoding = (upstream.headers.get("content-encoding") or "").strip().lower()
@@ -1459,6 +1514,8 @@ async def upstream_proxy(request: Request) -> Response:
             error_text = str(err)
             raise
         finally:
+            if proxy_inflight:
+                end_inflight_request()
             if not completed and status == "ok":
                 status = "cancelled"
             if completed and upstream_failed:

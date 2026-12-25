@@ -5,6 +5,7 @@ export interface UsageLogSummary {
   started_at: string
   started_at_ms: number
   ended_at: string | null
+  ended_at_ms?: number | null
   source: string
   provider: string
   model: string
@@ -28,9 +29,29 @@ export interface UsageLogDetailData extends UsageLogSummary {
 export interface UsageMetrics {
   rpm: number
   tpm: number
+  requestsInWindow?: number
+  tokensInWindow?: number
+  windowMs?: number
+  windowMinutes?: number
+  metricScope?: string
+  inFlight: number
   totalRequests: number
   totalTokens: number
   droppedCount: number
+}
+
+export interface UsageTimeseriesBucket {
+  bucketStart: number
+  requests: number
+  tokens: number
+}
+
+export interface UsageTimeseriesResponse {
+  ok: boolean
+  bucketMs: number
+  startMs: number
+  endMs: number
+  buckets: UsageTimeseriesBucket[]
 }
 
 export interface UsageLogsResponse {
@@ -39,6 +60,12 @@ export interface UsageLogsResponse {
   total: number
   limit: number
   offset: number
+}
+
+/** Format normalized per-minute values (may be fractional for longer windows). */
+export function formatMetricNumber(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "-"
+  return value.toLocaleString("en-US", { maximumFractionDigits: 2 })
 }
 
 /** ``-`` when absent; ``ms`` under a second, one-decimal ``s`` above. */

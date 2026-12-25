@@ -51,7 +51,54 @@ describe("source preprocessing", () => {
 
   it("continues after one extractor fails", async () => {
     preprocessFile.mockRejectedValueOnce(new Error("bad file")).mockResolvedValue("")
-    await expect(preprocessSourceFiles(["bad.pdf", "good.docx"], 1)).resolves.toBeUndefined()
+    const failures: Array<{ path: string; error: unknown }> = []
+    await expect(
+      preprocessSourceFiles(["bad.pdf", "good.docx"], 1, {
+        onFailure: (path, error) => failures.push({ path, error }),
+      }),
+    ).resolves.toBeUndefined()
     expect(preprocessFile).toHaveBeenCalledTimes(2)
+    expect(failures).toHaveLength(1)
+    expect(failures[0].path).toBe("bad.pdf")
+  })
+
+  it("aborts the queue wait instead of waiting for a parser slot", async () => {
+    // A hanging parser occupies the only slot; the queued file must give up
+    // on abort without waiting for that slot, and the running one surfaces
+    // its abort through the request signal (like the HTTP call would).
+    preprocessFile.mockImplementation(
+      (_path: string, options?: { signal?: AbortSignal }) =>
+        new Promise((_, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
+        }),
+    )
+    const controller = new AbortController()
+    const pending = preprocessSourceFiles(["busy.pdf", "later.pdf"], 1, {
+      signal: controller.signal,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    controller.abort()
+    await expect(pending).resolves.toBeUndefined()
+    // The second file never reached the extractor.
+    expect(preprocessFile).toHaveBeenCalledTimes(1)
+  })
+
+  it("reports a wait timeout as a per-file failure", async () => {
+    // AbortSignal.timeout runs on native timers, so this uses real time.
+    preprocessFile.mockImplementation(
+      (_path: string, options?: { signal?: AbortSignal }) =>
+        new Promise((_, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(new Error("timeout")), { once: true })
+        }),
+    )
+    const failures: Array<{ path: string; error: unknown }> = []
+    await expect(
+      preprocessSourceFiles(["slow.pdf"], 1, {
+        timeoutMs: 100,
+        onFailure: (path, error) => failures.push({ path, error }),
+      }),
+    ).resolves.toBeUndefined()
+    expect(failures).toHaveLength(1)
   })
 })

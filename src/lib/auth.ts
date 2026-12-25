@@ -99,13 +99,13 @@ async function authRequest<T>(path: string, init: RequestInit = {}): Promise<T> 
   return (payload ?? {}) as T
 }
 
-export async function authStatus(): Promise<AuthStatus> {
+export async function authStatus(options: { signal?: AbortSignal } = {}): Promise<AuthStatus> {
   const body = await authRequest<{
     configured?: unknown
     authenticated?: unknown
     locked?: unknown
     retryAfter?: unknown
-  }>("/auth/status")
+  }>("/auth/status", { signal: options.signal })
   return {
     configured: body.configured === true,
     authenticated: body.authenticated === true,

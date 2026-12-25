@@ -119,7 +119,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 
 from llm_wiki_server.storage import lance
-from llm_wiki_server.usage import UsageEvent, record_event
+from llm_wiki_server.usage import (
+    UsageEvent,
+    begin_inflight_request,
+    end_inflight_request,
+    record_event,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -1091,6 +1096,7 @@ async def _embed_local_texts(
     started_at_ms = int(time.time() * 1000)
     t0 = time.monotonic()
     normalized_role = "query" if role == "query" else "document"
+    begin_inflight_request()
     try:
         vectors = await asyncio.to_thread(
             local_embedding.embed_local,
@@ -1121,6 +1127,8 @@ async def _embed_local_texts(
             error=str(err),
         )
         raise _EmbeddingOther(str(err)) from err
+    finally:
+        end_inflight_request()
     _record_local_embedding_usage(
         settings,
         batch_size=len(texts),
@@ -1161,6 +1169,7 @@ async def fetch_embedding_batch(
     t0 = time.monotonic()
     status = "ok"
     error_text: str | None = None
+    begin_inflight_request()
     try:
         async with _client(endpoint) as client:
             try:
@@ -1189,6 +1198,7 @@ async def fetch_embedding_batch(
         error_text = str(err)
         raise
     finally:
+        end_inflight_request()
         _record_embedding_usage(
             settings,
             endpoint,
@@ -1311,6 +1321,7 @@ async def _fetch_embedding_once(text: str, settings: EmbeddingSettings) -> list[
     t0 = time.monotonic()
     status = "ok"
     error_text: str | None = None
+    begin_inflight_request()
     try:
         async with _client(endpoint) as client:
             try:
@@ -1340,6 +1351,7 @@ async def _fetch_embedding_once(text: str, settings: EmbeddingSettings) -> list[
         error_text = str(err)
         raise
     finally:
+        end_inflight_request()
         _record_embedding_usage(
             settings,
             endpoint,

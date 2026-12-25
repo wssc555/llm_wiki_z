@@ -57,12 +57,13 @@ export async function resetProjectState(): Promise<void> {
 
   // Module-level caches — load in parallel and clear each, surfacing any
   // failure instead of swallowing it.
-  const [queueMod, dedupQueueMod, graphMod, fileSyncMod, scheduledImportMod] = await Promise.allSettled([
+  const [queueMod, dedupQueueMod, graphMod, fileSyncMod, scheduledImportMod, pagesCacheMod] = await Promise.allSettled([
     import("@/lib/ingest-queue"),
     import("@/lib/dedup-queue"),
     import("@/lib/graph-relevance"),
     import("@/lib/project-file-sync"),
     import("@/lib/scheduled-import"),
+    import("@/lib/wiki-pages-index-cache"),
   ])
 
   if (scheduledImportMod.status === "fulfilled") {
@@ -105,6 +106,16 @@ export async function resetProjectState(): Promise<void> {
     }
   } else {
     console.warn("[Reset Project State] Failed to load graph-relevance:", graphMod.reason)
+  }
+
+  if (pagesCacheMod.status === "fulfilled") {
+    try {
+      pagesCacheMod.value.clearWikiPagesIndexCache()
+    } catch (err) {
+      console.warn("[Reset Project State] clearWikiPagesIndexCache failed:", err)
+    }
+  } else {
+    console.warn("[Reset Project State] Failed to load wiki-pages-index-cache:", pagesCacheMod.reason)
   }
 
   if (fileSyncMod.status === "fulfilled") {

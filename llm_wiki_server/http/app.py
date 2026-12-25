@@ -105,6 +105,8 @@ def create_app(
             method == "GET" and path.endswith("/ingest/commands")
         ) or path.endswith("/ingest/commands/ack") or path.endswith("/ingest/worker-events") or path.endswith(
             "/ingest/lease"
+        ) or (
+            method == "GET" and path.endswith("/ingest/inbox-notification")
         )
 
         if is_api or is_health:

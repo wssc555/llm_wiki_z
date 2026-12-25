@@ -13,6 +13,10 @@ import { currentPipeline } from "./context"
 import { reviewIdFor, normalizeReviewItems } from "./reviews"
 import type { ReviewItem } from "@/stores/review-store"
 import { sweepResolvedReviews } from "@/lib/sweep-reviews"
+import { normalizeParsingConcurrency, preprocessSourceFiles } from "@/lib/source-preprocess"
+
+/** Per-request wait bound; the server may still finish its extraction thread. */
+const WORKER_PREPROCESS_TIMEOUT_MS = 90_000
 
 async function runQueueMaintenance(
   state: WikiState,
@@ -94,6 +98,29 @@ export async function executeIngest(
             await cleanupSource(project.path, `${project.path}/${execution.task.sourcePath}`, true)
             await execution.onCleanupComplete()
           })
+        }
+        // Extraction belongs to the task now: it runs under this task's
+        // project lease and abort signal instead of blocking the browser's
+        // enqueue path. A timeout is a visible task failure; cancellation is
+        // propagated through the shared controller.
+        const parsingConcurrency = normalizeParsingConcurrency(
+          state.generalConfig?.parsingConcurrency ?? 1,
+        )
+        let preprocessError: unknown
+        await preprocessSourceFiles(
+          [`${project.path}/${execution.task.sourcePath}`],
+          parsingConcurrency,
+          {
+            timeoutMs: WORKER_PREPROCESS_TIMEOUT_MS,
+            signal: controller.signal,
+            onFailure: (_path, error) => { preprocessError = error },
+          },
+        )
+        if (controller.signal.aborted) throw new Error("Ingest cancelled")
+        lease.check()
+        if (preprocessError) {
+          const message = preprocessError instanceof Error ? preprocessError.message : String(preprocessError)
+          throw new Error(`Source preprocessing failed: ${message}`)
         }
         const files = await autoIngest(
           project.path, `${project.path}/${execution.task.sourcePath}`, state.llmConfig,

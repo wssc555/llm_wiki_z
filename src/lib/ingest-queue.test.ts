@@ -14,11 +14,18 @@ const browser = vi.hoisted(() => ({
   projectId: "project-a" as string | null,
   send: vi.fn(async () => ({ commandId: "receipt" })),
   refresh: vi.fn(async () => {}),
-  wait: vi.fn(async () => {}),
+  wait: vi.fn(async () => ({ tasks: browser.tasks })),
   cascade: vi.fn(async (_project: string, _path: string) => {}),
 }))
-vi.mock("./ingest-queue-commands", () => ({ sendIngestCommand: browser.send }))
+vi.mock("./ingest-queue-commands", () => ({
+  sendIngestCommand: browser.send,
+  fetchIngestResource: vi.fn(async () => ({ status: { workerOnline: true } })),
+}))
 vi.mock("./ingest-queue-view", () => ({
+  IngestCommandPendingError: class IngestCommandPendingError extends Error {
+    commandId = ""
+    pendingTasks: IngestTask[] = []
+  },
   getQueueSnapshot: () => ({ tasks: browser.tasks, workerLimit: 1, paused: false, userPaused: false }),
   getViewedProjectId: () => browser.projectId,
   getIngestWorkerStatus: () => ({ workerOnline: true }),

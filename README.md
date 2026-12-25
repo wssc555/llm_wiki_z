@@ -25,6 +25,15 @@
 
 ## Project Changes
 
+**2026.12.25**
+
+- **Batch ingest no longer hangs** — enqueue happens first, file parsing moved into the background task (90s wait timeout), and submission checks worker health with receipt-confirmed commands.
+- **Killable PDF parsing** — text extraction runs in a child process with a hard deadline (default 300s); a wedged parse is reclaimed so later files keep parsing.
+- **Knowledge sidebar search** — always-visible search box over titles/paths, plus server-side incremental page-index caching and client-side in-flight dedupe.
+- **Usage metrics rework** — RPM/TPM attribute by completion time with 60s/5m/1h windows, an in-flight requests card, a token/request trend chart, and stream badges on records.
+- **Backend connection indicator** — new bottom-left status row (connected / disconnected / checking) with probe-based state, replacing the redundant Clip status dot.
+- **Idle CPU reductions** — worker polling backs off exponentially and wakes on command arrival via a long-poll, and the file watcher only schedules uncovered roots.
+
 **2026.12.23**
 
 - **Proxy SSRF guard** — `/api/v1/proxy` now rejects loopback, private, reserved and multicast upstream hosts (previously only link-local), disables redirects, and a `proxyAllowPrivate` opt-in allows local LLM endpoints.

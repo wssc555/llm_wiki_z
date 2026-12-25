@@ -14,6 +14,7 @@ import { readFile, writeFile } from "@/commands/fs"
 import { WikiEditor } from "@/components/editor/wiki-editor"
 import { FilePreview } from "@/components/editor/file-preview"
 import { buildWikiGraph, type GraphNode, type GraphEdge, type CommunityInfo } from "@/lib/wiki-graph"
+import { getCachedGraphLayout, saveGraphLayout } from "@/lib/graph-source-cache"
 import { findSurprisingConnections, detectKnowledgeGaps, researchSeedForKnowledgeGap, type SurprisingConnection, type KnowledgeGap } from "@/lib/graph-insights"
 import { queueResearch } from "@/lib/deep-research"
 import { optimizeResearchTopic } from "@/lib/optimize-research-topic"
@@ -81,7 +82,7 @@ const BASE_NODE_SIZE = 8
 const MAX_NODE_SIZE = 28
 const DEFAULT_GRAPH_SPACING = 1
 const GRAPH_SPACING_DEBOUNCE_MS = 180
-const WORKER_LAYOUT_NODE_THRESHOLD = 220
+const WORKER_LAYOUT_NODE_THRESHOLD = 80
 
 type HoverState = { node: string; neighbors: Set<string> } | null
 type GraphPreview = {
@@ -298,10 +299,16 @@ function makeLayoutWorker(): Worker | null {
 
 // --- Inner components ---
 
-// Cache computed node positions so re-renders don't re-layout
+// Cache computed node positions so re-renders don't re-layout. Keyed by
+// project + node id so switching projects never reuses another graph's layout.
 const positionCache = new Map<string, { x: number; y: number }>()
-let lastLayoutDataKey = ""
-let pendingLayoutDataKey = ""
+const lastLayoutDataKey = new Map<string, string>()
+const pendingLayoutDataKey = new Map<string, string>()
+const lastLayoutSpacing = new Map<string, string>()
+
+function graphPositionKey(projectPath: string, nodeId: string): string {
+  return `${projectPath}\u0000${nodeId}`
+}
 
 function GraphLoader({
   nodes,
@@ -309,35 +316,80 @@ function GraphLoader({
   colorMode,
   nodeScale,
   graphSpacing,
+  projectPath,
+  projectId,
 }: {
   nodes: GraphNode[]
   edges: GraphEdge[]
   colorMode: GraphColorMode
   nodeScale: number
   graphSpacing: number
+  projectPath: string
+  projectId: string
 }) {
   const loadGraph = useLoadGraph()
   const sigma = useSigma()
 
   useEffect(() => {
     const dataKey = graphDataKey(nodes, edges, graphSpacing)
-    const needsLayout = dataKey !== lastLayoutDataKey && dataKey !== pendingLayoutDataKey
+    const layoutKey = `${projectPath}\u0000${dataKey}`
+    const persisted = getCachedGraphLayout(projectPath, dataKey)
+    if (persisted) {
+      for (const [id, position] of Object.entries(persisted)) {
+        positionCache.set(graphPositionKey(projectPath, id), position)
+      }
+    }
+    const cachedForAll = nodes.length > 0 && nodes.every((node) =>
+      positionCache.has(graphPositionKey(projectPath, node.id)),
+    )
+    const spacingChanged = lastLayoutSpacing.get(projectPath) !== graphSpacing.toFixed(2)
+    const needsLayout = !(
+      persisted
+      || lastLayoutDataKey.get(projectPath) === layoutKey
+      || (cachedForAll && !spacingChanged)
+    )
     let cancelled = false
     let worker: Worker | null = null
 
     const graph = new Graph()
     const maxLinks = Math.max(...nodes.map((n) => n.linkCount), 1)
     const weakEdgeThreshold = edgeVisibilityThreshold(nodes.length)
+    const nodeIds = new Set(nodes.map((node) => node.id))
+    const neighbors = new Map<string, string[]>()
+    for (const edge of edges) {
+      if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) continue
+      const sourceList = neighbors.get(edge.source) ?? []
+      sourceList.push(edge.target)
+      neighbors.set(edge.source, sourceList)
+      const targetList = neighbors.get(edge.target) ?? []
+      targetList.push(edge.source)
+      neighbors.set(edge.target, targetList)
+    }
 
-    for (const node of nodes) {
-      const cached = positionCache.get(node.id)
+    const initialPosition = (node: GraphNode, index: number): { x: number; y: number } => {
+      const cached = positionCache.get(graphPositionKey(projectPath, node.id))
+      if (cached) return cached
+      const neighborPositions = (neighbors.get(node.id) ?? [])
+        .map((id) => positionCache.get(graphPositionKey(projectPath, id)))
+        .filter((position): position is { x: number; y: number } => position !== undefined)
+      if (neighborPositions.length > 0) {
+        const avgX = neighborPositions.reduce((sum, position) => sum + position.x, 0) / neighborPositions.length
+        const avgY = neighborPositions.reduce((sum, position) => sum + position.y, 0) / neighborPositions.length
+        const angle = (index * 2.39996) % (Math.PI * 2)
+        return { x: avgX + Math.cos(angle) * 2, y: avgY + Math.sin(angle) * 2 }
+      }
+      return { x: Math.random() * 100, y: Math.random() * 100 }
+    }
+
+    nodes.forEach((node, index) => {
       const color = colorMode === "community"
         ? COMMUNITY_COLORS[node.community % COMMUNITY_COLORS.length]
         : nodeColor(node.type)
+      const initial = initialPosition(node, index)
       graph.addNode(node.id, {
         type: "circle",
-        x: cached?.x ?? Math.random() * 100,
-        y: cached?.y ?? Math.random() * 100,
+        x: initial.x,
+        y: initial.y,
         size: nodeSize(node.linkCount, maxLinks, nodes.length, nodeScale),
         color,
         label: node.label,
@@ -345,7 +397,7 @@ function GraphLoader({
         nodePath: node.path,
         community: node.community,
       })
-    }
+    })
 
     // Calculate max weight for normalization
     const maxWeight = Math.max(...edges.map((e) => e.weight), 1)
@@ -372,6 +424,23 @@ function GraphLoader({
       }
     }
 
+    const capturePositions = (): Record<string, { x: number; y: number }> => {
+      const positions: Record<string, { x: number; y: number }> = {}
+      graph.forEachNode((nodeId, attrs) => {
+        const position = { x: attrs.x, y: attrs.y }
+        positions[nodeId] = position
+        positionCache.set(graphPositionKey(projectPath, nodeId), position)
+      })
+      return positions
+    }
+
+    const persistLayout = () => {
+      lastLayoutDataKey.set(projectPath, layoutKey)
+      lastLayoutSpacing.set(projectPath, graphSpacing.toFixed(2))
+      void saveGraphLayout(projectPath, projectId, dataKey, capturePositions())
+        .catch((error) => console.warn("[Graph] failed to persist layout:", error))
+    }
+
     const runMainThreadLayout = () => {
       const settings = forceAtlas2.inferSettings(graph)
       forceAtlas2.assign(graph, {
@@ -384,12 +453,7 @@ function GraphLoader({
           barnesHutOptimize: nodes.length > 50,
         },
       })
-      lastLayoutDataKey = dataKey
-
-      // Cache computed positions
-      graph.forEachNode((nodeId, attrs) => {
-        positionCache.set(nodeId, { x: attrs.x, y: attrs.y })
-      })
+      persistLayout()
     }
 
     // Only run expensive ForceAtlas2 layout when data actually changed.
@@ -408,7 +472,7 @@ function GraphLoader({
         loadGraph(graph)
         return undefined
       }
-      pendingLayoutDataKey = dataKey
+      pendingLayoutDataKey.set(projectPath, layoutKey)
 
       worker.onmessage = (event: MessageEvent<{ key: string; positions: Array<{ id: string; x: number; y: number }> }>) => {
         if (cancelled || event.data.key !== dataKey) return
@@ -416,23 +480,26 @@ function GraphLoader({
           if (!graph.hasNode(id)) continue
           graph.setNodeAttribute(id, "x", x)
           graph.setNodeAttribute(id, "y", y)
-          positionCache.set(id, { x, y })
+          positionCache.set(graphPositionKey(projectPath, id), { x, y })
         }
-        lastLayoutDataKey = dataKey
-        if (pendingLayoutDataKey === dataKey) pendingLayoutDataKey = ""
+        lastLayoutDataKey.set(projectPath, layoutKey)
+        lastLayoutSpacing.set(projectPath, graphSpacing.toFixed(2))
+        if (pendingLayoutDataKey.get(projectPath) === layoutKey) pendingLayoutDataKey.delete(projectPath)
+        void saveGraphLayout(projectPath, projectId, dataKey, capturePositions())
+          .catch((error) => console.warn("[Graph] failed to persist layout:", error))
         sigma.refresh()
       }
       worker.onerror = (event) => {
         if (cancelled) return
         console.warn("[Graph] layout worker failed; falling back to main-thread layout:", event.message)
-        if (pendingLayoutDataKey === dataKey) pendingLayoutDataKey = ""
+        if (pendingLayoutDataKey.get(projectPath) === layoutKey) pendingLayoutDataKey.delete(projectPath)
         runMainThreadLayout()
         loadGraph(graph)
       }
       worker.postMessage({
         key: dataKey,
         nodes: nodes.map((node) => {
-          const cached = positionCache.get(node.id)
+          const cached = positionCache.get(graphPositionKey(projectPath, node.id))
           return {
             id: node.id,
             x: cached?.x ?? graph.getNodeAttribute(node.id, "x"),
@@ -443,14 +510,17 @@ function GraphLoader({
         iterations: layoutIterations(nodes.length),
         scalingRatio: graphSpacing * (nodes.length > 400 ? 3 : 2),
       })
+    } else if (!needsLayout) {
+      lastLayoutDataKey.set(projectPath, layoutKey)
+      lastLayoutSpacing.set(projectPath, graphSpacing.toFixed(2))
     }
 
     return () => {
       cancelled = true
-      if (pendingLayoutDataKey === dataKey) pendingLayoutDataKey = ""
+      if (pendingLayoutDataKey.get(projectPath) === layoutKey) pendingLayoutDataKey.delete(projectPath)
       worker?.terminate()
     }
-  }, [loadGraph, sigma, nodes, edges, colorMode, nodeScale, graphSpacing])
+  }, [loadGraph, sigma, nodes, edges, colorMode, nodeScale, graphSpacing, projectPath, projectId])
 
   return null
 }
@@ -697,7 +767,7 @@ export function GraphView() {
   const lastLoadedVersion = useRef(-1)
   const graphLoadRequest = useRef(0)
 
-  const loadGraph = useCallback(async () => {
+  const loadGraph = useCallback(async (forceRefresh = false) => {
     if (!project) return
     const requestId = ++graphLoadRequest.current
     setLoading(true)
@@ -706,6 +776,7 @@ export function GraphView() {
       const result = await buildWikiGraph(
         normalizePath(project.path),
         useWikiStore.getState().dataVersion,
+        { projectId: project.id, forceRefresh },
       )
       if (requestId !== graphLoadRequest.current) return
       setNodes(result.nodes)
@@ -958,7 +1029,7 @@ export function GraphView() {
       <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
         <Network className="h-10 w-10 opacity-30" />
         <p className="text-sm text-destructive">{error}</p>
-        <Button variant="outline" size="sm" onClick={loadGraph}>{t("graph.retry")}</Button>
+        <Button variant="outline" size="sm" onClick={() => loadGraph(true)}>{t("graph.retry")}</Button>
       </div>
     )
   }
@@ -1096,7 +1167,7 @@ export function GraphView() {
               </span>
             </Button>
           )}
-          <Button variant="ghost" size="sm" onClick={loadGraph} className="text-xs gap-1 h-7">
+          <Button variant="ghost" size="sm" onClick={() => loadGraph(true)} className="text-xs gap-1 h-7">
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
         </div>
@@ -1141,6 +1212,8 @@ export function GraphView() {
                     colorMode={colorMode}
                     nodeScale={nodeScale}
                     graphSpacing={graphSpacing}
+                    projectPath={normalizePath(project.path)}
+                    projectId={project.id}
                   />
                   <EventHandler
                     onNodeClick={handleNodeClick}

@@ -8,6 +8,7 @@ import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { isIngestableSourcePath } from "./source-path"
 import { readJsonSafe, writeJsonAtomic } from "./atomic-json"
 import { requestJson, postJson, WorkerSessionExpired, workerIdentity } from "./client"
+import { waitInboxNotification } from "./transport"
 import { projectRuntimeState, type PersistedState } from "./config"
 import { executeIngest, cleanupIngestSource, sweepIngestReviews } from "./pipeline"
 import { cleanupSource } from "./source-cleanup"
@@ -37,6 +38,9 @@ interface ProjectContext {
   commands: Map<string, { completion: Promise<void>; done: boolean; error?: unknown }>
 }
 
+/** Backoff ceiling; stays below the server's 15s worker heartbeat TTL. */
+export const MAX_IDLE_POLL_INTERVAL_MS = 10_000
+
 const defaults: WorkerRuntimeDependencies = {
   requestJson, postJson, execute: executeIngest, readSnapshot: readJsonSafe,
   cleanup: cleanupIngestSource, sweep: sweepIngestReviews,
@@ -49,8 +53,9 @@ export class IngestWorkerRuntime {
   private projects = new Map<string, ProjectContext>()
   private state: PersistedState = {}
   private stopping = false
-  private tickPromise: Promise<void> | undefined
+  private tickPromise: Promise<boolean> | undefined
   private wake: (() => void) | undefined
+  private inboxNotifyVersion = 0
   private eventQueue = new Map<string, WorkerEvent>()
   private eventSequence = 0
   private eventFlushPromise: Promise<void> | undefined
@@ -133,21 +138,21 @@ export class IngestWorkerRuntime {
     return context
   }
 
-  private async consume(context: ProjectContext): Promise<void> {
-    if (context.inboxCorrupt) return
+  private async consume(context: ProjectContext): Promise<boolean> {
+    if (context.inboxCorrupt) return false
     const base = `/projects/${encodeURIComponent(context.project.id)}/ingest`
     const inbox = await this.dependencies.requestJson<{
       records: Array<InboxCommandRecord & { offset?: number }>
       nextOffset: number; corrupt?: boolean; error?: string; shutdown?: boolean
     }>(`${base}/commands?offset=0`)
-    if (inbox.shutdown) { this.stop(); return }
+    if (inbox.shutdown) { this.stop(); return false }
     if (inbox.corrupt) {
       context.inboxCorrupt = true
       context.error = inbox.error ?? "Ingest inbox corrupt"
       this.emit({ name: "ingest://status", payload: {
         projectId: context.project.id, inboxCorrupt: true, error: context.error,
       } })
-      return
+      return false
     }
     for (const record of inbox.records) {
       if (context.commands.has(record.commandId)) continue
@@ -176,22 +181,24 @@ export class IngestWorkerRuntime {
       for (const record of inbox.records) context.commands.delete(record.commandId)
     }
     await context.core.kick()
+    return inbox.records.length > 0
   }
 
-  tick(): Promise<void> {
+  tick(): Promise<boolean> {
     if (!this.tickPromise) this.tickPromise = this.tickOnce().finally(() => { this.tickPromise = undefined })
     return this.tickPromise
   }
 
-  private async tickOnce(): Promise<void> {
-    if (this.stopping) return
+  private async tickOnce(): Promise<boolean> {
+    if (this.stopping) return false
     await this.config()
-    if (this.stopping) return
+    if (this.stopping) return false
     const { projects } = await this.dependencies.requestJson<{ projects: WikiProject[] }>("/projects")
     const current = new Set(projects.map((project) => project.id))
     for (const [id, context] of this.projects) {
       if (!current.has(id)) { await context.core.shutdown(); this.projects.delete(id) }
     }
+    let active = false
     await Promise.all(projects.map(async (project) => {
       try {
         let context = this.projects.get(project.id)
@@ -200,7 +207,11 @@ export class IngestWorkerRuntime {
         }
         context ??= await this.addProject(project)
         context.project = project
-        await this.consume(context)
+        const consumed = await this.consume(context)
+        const tasks = context.core.snapshot().tasks
+        if (consumed || tasks.some((task) => task.status === "pending" || task.status === "processing")) {
+          active = true
+        }
       } catch (error) {
         if (error instanceof WorkerSessionExpired) throw error
         this.dependencies.logError(error)
@@ -213,6 +224,7 @@ export class IngestWorkerRuntime {
         this.dependencies.logError(error)
       }).finally(() => { this.schedulerRun = undefined })
     }
+    if (this.schedulerRun || this.eventQueue.size > 0 || this.eventFlushPromise) active = true
     await this.flushEvents()
     const identity = workerIdentity()
     const heartbeat = await this.dependencies.postJson<{ shutdown?: boolean }>("/ingest/worker/heartbeat", {
@@ -224,6 +236,7 @@ export class IngestWorkerRuntime {
       })),
     })
     if (heartbeat.shutdown) this.stop()
+    return active
   }
 
   private async localCommand(projectId: string, command: IngestCommand, id: string): Promise<void> {
@@ -361,24 +374,75 @@ export class IngestWorkerRuntime {
     }
   }
 
-  async run(intervalMs = 1_000): Promise<void> {
+  /**
+   * Poll the control plane. Active work keeps the 1s cadence; an idle worker
+   * backs off up to MAX_IDLE_POLL_INTERVAL_MS. That cap stays below the
+   * server's 15s worker heartbeat TTL, so each tick still heartbeats in time.
+   * While idle, a server-side long-poll wakes the loop as soon as any project
+   * inbox gains a command, so enqueue confirmation does not wait out the
+   * backoff; the backoff poll remains the compensation path if the hint is
+   * lost or the request fails.
+   */
+  async run(intervalMs = 1_000, maxIdleIntervalMs = MAX_IDLE_POLL_INTERVAL_MS): Promise<void> {
     let failures = 0
+    let idleDelay = intervalMs
     try {
       while (!this.stopping) {
-        try { await this.tick(); failures = 0 }
+        let active = false
+        try { active = await this.tick(); failures = 0 }
         catch (error) {
           if (error instanceof WorkerSessionExpired) throw error
           this.dependencies.logError(error)
           failures += 1
           if (failures >= 5) throw new Error(`Ingest worker lost its server session: ${String(error)}`)
         }
-        if (!this.stopping) await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, intervalMs)
-          this.wake = () => { clearTimeout(timer); resolve() }
-        })
+        if (!this.stopping) {
+          let delay: number
+          if (active) {
+            idleDelay = intervalMs
+            delay = intervalMs
+          } else {
+            delay = idleDelay
+            idleDelay = Math.min(Math.max(maxIdleIntervalMs, intervalMs), idleDelay * 2)
+          }
+          await this.waitForNextTick(delay, !active)
+        }
       }
       if (this.fatal) throw this.fatal
     } finally { await this.shutdown() }
+  }
+
+  private waitForNextTick(delayMs: number, listenNotify: boolean): Promise<void> {
+    let resolve!: () => void
+    const promise = new Promise<void>((done) => { resolve = done })
+    const finish = () => {
+      clearTimeout(timer)
+      if (this.wake === wake) this.wake = undefined
+      resolve()
+    }
+    const timer = setTimeout(finish, delayMs)
+    const wake = () => { finish() }
+    this.wake = wake
+    // Idle waits ride the server's command-arrival long-poll; active 1s
+    // cadences skip it to avoid piling up abandoned long-poll requests.
+    if (listenNotify && !this.stopping) this.listenForInboxCommand(finish)
+    return promise
+  }
+
+  /** Idle long-poll: resolve the pending tick wait when a command lands. */
+  private listenForInboxCommand(finish: () => void): void {
+    void (async () => {
+      try {
+        const { version, woke } = await waitInboxNotification(
+          Math.min(MAX_IDLE_POLL_INTERVAL_MS - 1_000, 8_000), this.inboxNotifyVersion,
+        )
+        if (this.stopping) return
+        if (version > this.inboxNotifyVersion) this.inboxNotifyVersion = version
+        if (woke) finish()
+      } catch {
+        // Notification is best-effort; the backoff timer still fires.
+      }
+    })()
   }
 
   async shutdown(): Promise<void> {

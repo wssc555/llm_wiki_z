@@ -240,6 +240,42 @@ def _resolve_project(request: Request, project_id: str) -> dict[str, Any]:
         raise ApiError(404, str(err)) from err
 
 
+# Command-arrival notification for the ingest worker's idle backoff. The
+# version is authoritative (a missed wake only delays until the next
+# compensation poll); pending futures are just a cheap way to block one
+# waiter, created per call so they always bind to the running loop.
+_inbox_notify_version = 0
+_inbox_notify_waiters: set[asyncio.Future[Any]] = set()
+
+
+def _bump_inbox_notify() -> int:
+    global _inbox_notify_version
+    _inbox_notify_version += 1
+    for waiter in _inbox_notify_waiters:
+        if not waiter.done():
+            waiter.set_result(None)
+    return _inbox_notify_version
+
+
+async def _wait_inbox_notify(since: int, wait_seconds: float) -> int:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    while True:
+        if _inbox_notify_version > since:
+            return _inbox_notify_version
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return _inbox_notify_version
+        future = loop.create_future()
+        _inbox_notify_waiters.add(future)
+        try:
+            await asyncio.wait_for(future, timeout=remaining)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            _inbox_notify_waiters.discard(future)
+
+
 def _inbox(project: dict[str, Any]) -> IngestInbox:
     return IngestInbox(Path(project["path"]))
 
@@ -431,7 +467,23 @@ async def ingest_post_command(request: Request, project_id: str) -> JSONResponse
         raise ApiError(409, str(err)) from err
     except ValueError as err:
         raise ApiError(400, str(err)) from err
+    _bump_inbox_notify()
     return _ok(result)
+
+
+@router.get(f"{API_PREFIX}/ingest/inbox-notification")
+async def ingest_inbox_notification(request: Request) -> JSONResponse:
+    """Long-poll hint for the worker: resolves as soon as any project's inbox
+    gains a new command, or after ``waitMs``. Lost hints are harmless — the
+    worker keeps its compensation poll, so this only shortens idle latency."""
+    _authorize_worker(request)
+    try:
+        since = int(request.query_params.get("since", "-1"))
+        wait_ms = min(10_000, max(0, int(request.query_params.get("waitMs", "8_000"))))
+    except ValueError as err:
+        raise ApiError(400, "invalid since or waitMs") from err
+    version = await _wait_inbox_notify(since, wait_ms / 1000)
+    return _ok({"version": version, "woke": version > since})
 
 
 @router.get(f"{API_PREFIX}/projects/{{project_id:path}}/ingest/commands")

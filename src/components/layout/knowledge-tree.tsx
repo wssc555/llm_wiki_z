@@ -1,31 +1,32 @@
-import { useState, useEffect, useCallback, useMemo } from "react"
+import { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import {
-  FileText, Users, Lightbulb, BookOpen, HelpCircle, GitMerge, BarChart3, TrendingUp, Target, ChevronRight, ChevronDown, Layout, Globe, Trash2,
+  FileText, Users, Lightbulb, BookOpen, HelpCircle, GitMerge, BarChart3, TrendingUp, Target, ChevronRight, ChevronDown, Layout, Globe, Trash2, Search, X,
 } from "lucide-react"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
-import { readWikiPagesIndex, listDirectory } from "@/commands/fs"
+import { listDirectory } from "@/commands/fs"
 import type { FileNode } from "@/types/wiki"
 import { normalizePath } from "@/lib/path-utils"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { cascadeDeleteWikiPagesWithRefs } from "@/lib/wiki-page-delete"
-import { inferWikiTypeFromPath, wikiTypeLabel } from "@/lib/wiki-page-types"
+import { wikiTypeLabel } from "@/lib/wiki-page-types"
 import { filterRawSourceTree } from "@/lib/source-filter"
 import { useTranslation } from "react-i18next"
 import { useAppDialog } from "@/stores/app-dialog-store"
-import { parseSources } from "@/lib/sources-merge"
-import { filterPagesBySource, listPageSourceIdentities } from "@/lib/knowledge-source-filter"
+import { listPageSourceIdentities } from "@/lib/knowledge-source-filter"
+import {
+  filterKnowledgePages,
+  groupKnowledgePages,
+  knowledgeTypeOrder,
+  type WikiPageInfo,
+} from "@/lib/knowledge-pages"
+import {
+  getCachedWikiPages,
+  invalidateAndRefreshWikiPagesIndex,
+  refreshWikiPagesIndex,
+} from "@/lib/wiki-pages-index-cache"
 import { flattenFilesNaturally } from "@/lib/file-tree-order"
-
-interface WikiPageInfo {
-  path: string
-  title: string
-  type: string
-  tags: string[]
-  origin?: string
-  sources: string[]
-}
 
 const TYPE_CONFIG: Record<string, { icon: typeof FileText; label: string; color: string; order: number }> = {
   overview:    { icon: Layout,      label: "Overview",     color: "text-yellow-500", order: 0 },
@@ -41,7 +42,12 @@ const TYPE_CONFIG: Record<string, { icon: typeof FileText; label: string; color:
 }
 
 function typeConfig(type: string): { icon: typeof FileText; label: string; color: string; order: number } {
-  return TYPE_CONFIG[type] ?? { icon: FileText, label: wikiTypeLabel(type), color: "text-muted-foreground", order: 99 }
+  return TYPE_CONFIG[type] ?? {
+    icon: FileText,
+    label: wikiTypeLabel(type),
+    color: "text-muted-foreground",
+    order: knowledgeTypeOrder(type),
+  }
 }
 
 export function KnowledgeTree() {
@@ -54,33 +60,32 @@ export function KnowledgeTree() {
   const dataVersion = useWikiStore((s) => s.dataVersion)
   const [pages, setPages] = useState<WikiPageInfo[]>([])
   const [selectedSource, setSelectedSource] = useState<string | null>(null)
+  const [search, setSearch] = useState("")
   const [expandedTypes, setExpandedTypes] = useState<Set<string>>(new Set(["overview", "entity", "concept", "source"]))
   // Two-stage delete: first click arms the row, second click executes.
   // Only one row armed at a time (clicking another row replaces).
   const [armedPath, setArmedPath] = useState<string | null>(null)
   const [deletingPath, setDeletingPath] = useState<string | null>(null)
+  const loadRequest = useRef(0)
 
-  const loadPages = useCallback(async () => {
+  const loadPages = useCallback(async (options: { mutate?: boolean } = {}) => {
     if (!project) return
+    const projectId = project.id
+    const requestId = ++loadRequest.current
+    const cached = getCachedWikiPages(projectId)
+    if (cached) setPages(cached)
+    else setPages([])
     try {
-      const entries = await readWikiPagesIndex(project.id)
-      const pageInfos: WikiPageInfo[] = entries.map(({ path, head }) => {
-        const fileName = path.split("/").pop() ?? path
-        try {
-          return parsePageInfo(path, fileName, head)
-        } catch {
-          return {
-            path,
-            title: fileName.replace(".md", "").replace(/-/g, " "),
-            type: "other",
-            tags: [],
-            sources: [],
-          }
-        }
-      })
-      setPages(pageInfos)
+      const fresh = options.mutate
+        ? await invalidateAndRefreshWikiPagesIndex(projectId)
+        : await refreshWikiPagesIndex(projectId)
+      if (requestId !== loadRequest.current) return
+      if (useWikiStore.getState().project?.id !== projectId) return
+      setPages(fresh)
     } catch {
-      setPages([])
+      if (requestId !== loadRequest.current) return
+      if (useWikiStore.getState().project?.id !== projectId) return
+      if (!cached) setPages([])
     }
   }, [project])
 
@@ -88,18 +93,20 @@ export function KnowledgeTree() {
   // sidebar file tree: lazy directory expansion mutates that tree and
   // should not force a full wiki metadata re-parse.
   useEffect(() => {
-    loadPages()
+    void loadPages()
   }, [loadPages, dataVersion])
 
   useEffect(() => {
     setSelectedSource(null)
+    setSearch("")
   }, [project?.id])
 
   const sourceOptions = useMemo(() => listPageSourceIdentities(pages), [pages])
   const visiblePages = useMemo(
-    () => filterPagesBySource(pages, selectedSource),
-    [pages, selectedSource],
+    () => filterKnowledgePages(pages, selectedSource, search),
+    [pages, selectedSource, search],
   )
+  const sortedGroups = useMemo(() => groupKnowledgePages(visiblePages), [visiblePages])
 
   useEffect(() => {
     if (selectedSource && !sourceOptions.includes(selectedSource)) setSelectedSource(null)
@@ -119,7 +126,7 @@ export function KnowledgeTree() {
         const pp = normalizePath(project.path)
         await cascadeDeleteWikiPagesWithRefs(pp, [pagePath])
         // Refresh: page list, file tree, any data-version subscribers.
-        await loadPages()
+        await loadPages({ mutate: true })
         try {
           await refreshProjectFileTree(pp, {
             projectId: project.id,
@@ -147,22 +154,6 @@ export function KnowledgeTree() {
     )
   }
 
-  // Group pages by type
-  const grouped = new Map<string, WikiPageInfo[]>()
-  for (const page of visiblePages) {
-    const list = grouped.get(page.type) ?? []
-    list.push(page)
-    grouped.set(page.type, list)
-  }
-
-  // Sort groups by configured order
-  const sortedGroups = [...grouped.entries()].sort((a, b) => {
-    const orderA = typeConfig(a[0]).order
-    const orderB = typeConfig(b[0]).order
-    if (orderA === orderB) return wikiTypeLabel(a[0]).localeCompare(wikiTypeLabel(b[0]))
-    return orderA - orderB
-  })
-
   function toggleType(type: string) {
     setExpandedTypes((prev) => {
       const next = new Set(prev)
@@ -177,6 +168,35 @@ export function KnowledgeTree() {
       <div className="p-2">
         <div className="mb-2 px-2 text-xs font-semibold uppercase text-muted-foreground">
           {project.name}
+        </div>
+
+        <div className="mb-2 px-2">
+          <label className="sr-only" htmlFor="knowledge-page-search">
+            {t("sidebar.searchPages")}
+          </label>
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <input
+              id="knowledge-page-search"
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder={t("sidebar.searchPages")}
+              aria-label={t("sidebar.searchPages")}
+              className="h-8 w-full rounded-md border border-input bg-background pl-7 pr-7 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                aria-label={t("sidebar.clearSearch")}
+                title={t("sidebar.clearSearch")}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
         </div>
 
         {sourceOptions.length > 1 && (
@@ -200,7 +220,7 @@ export function KnowledgeTree() {
 
         {sortedGroups.length === 0 && (
           <div className="px-2 py-4 text-center text-xs text-muted-foreground">
-            {t("sidebar.noWikiPages")}
+            {pages.length === 0 ? t("sidebar.noWikiPages") : t("sidebar.noMatchingPages")}
           </div>
         )}
 
@@ -346,45 +366,6 @@ function RawSourcesSection() {
       )}
     </div>
   )
-}
-
-function parsePageInfo(path: string, fileName: string, content: string): WikiPageInfo {
-  let type = "other"
-  let title = fileName.replace(".md", "").replace(/-/g, " ")
-  const tags: string[] = []
-  let origin: string | undefined
-
-  // Parse YAML frontmatter
-  const fmMatch = content.match(/^---\n([\s\S]*?)\n---/)
-  if (fmMatch) {
-    const fm = fmMatch[1]
-    const typeMatch = fm.match(/^type:\s*(.+)$/m)
-    if (typeMatch) type = typeMatch[1].trim().toLowerCase()
-
-    const titleMatch = fm.match(/^title:\s*["']?(.+?)["']?\s*$/m)
-    if (titleMatch) title = titleMatch[1].trim()
-
-    const tagsMatch = fm.match(/^tags:\s*\[(.+?)\]/m)
-    if (tagsMatch) {
-      tags.push(...tagsMatch[1].split(",").map((t) => t.trim().replace(/["']/g, "")))
-    }
-
-    const originMatch = fm.match(/^origin:\s*(.+)$/m)
-    if (originMatch) origin = originMatch[1].trim()
-  }
-
-  // Fallback: try first heading if no frontmatter title
-  if (title === fileName.replace(".md", "").replace(/-/g, " ")) {
-    const headingMatch = content.match(/^#\s+(.+)$/m)
-    if (headingMatch) title = headingMatch[1].trim()
-  }
-
-  // Fallback: infer type from path
-  if (type === "other") {
-    type = inferWikiTypeFromPath(path, fileName) ?? "other"
-  }
-
-  return { path, title, type, tags, origin, sources: parseSources(content) }
 }
 
 /**

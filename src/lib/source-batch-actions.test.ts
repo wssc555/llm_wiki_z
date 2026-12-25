@@ -4,7 +4,7 @@ import {
   emptyBatchIngestPlan,
   planBatchIngest,
 } from "@/lib/source-batch-ingest"
-import { runBatchIngestFlow, runReingestTaskFlow, runRemoveSourcesFlow } from "@/lib/source-batch-actions"
+import { runBatchIngestFlow, runRemoveSourcesFlow } from "@/lib/source-batch-actions"
 
 function batchMocks() {
   return {
@@ -156,31 +156,3 @@ describe("runRemoveSourcesFlow — remove, keep files (design §5.3)", () => {
   })
 })
 
-describe("runReingestTaskFlow — dock rerun of a done task (design §需求 3)", () => {
-  function reingestMocks() {
-    return {
-      deleteDerived: vi.fn(async () => undefined),
-      requeue: vi.fn(async () => undefined),
-    }
-  }
-
-  it("wipes the derived data before requeueing, so the fresh run can't read it", async () => {
-    const deps = reingestMocks()
-
-    await runReingestTaskFlow(["/p/raw/sources/a.md"], deps)
-
-    expect(deps.deleteDerived).toHaveBeenCalledWith(["/p/raw/sources/a.md"])
-    expect(deps.requeue).toHaveBeenCalledWith(["/p/raw/sources/a.md"])
-    expect(deps.deleteDerived.mock.invocationCallOrder[0])
-      .toBeLessThan(deps.requeue.mock.invocationCallOrder[0])
-  })
-
-  it("does nothing for an empty path list", async () => {
-    const deps = reingestMocks()
-
-    await runReingestTaskFlow([], deps)
-
-    expect(deps.deleteDerived).not.toHaveBeenCalled()
-    expect(deps.requeue).not.toHaveBeenCalled()
-  })
-})

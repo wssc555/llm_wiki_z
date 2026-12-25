@@ -12,10 +12,12 @@ import type { FileNode } from "@/types/wiki"
 
 const mockListDirectory = vi.fn()
 const mockReadFile = vi.fn()
+const mockWriteFileAtomic = vi.fn()
 
 vi.mock("@/commands/fs", () => ({
   listDirectory: (...args: unknown[]) => mockListDirectory(...args),
   readFile: (...args: unknown[]) => mockReadFile(...args),
+  writeFileAtomic: (...args: unknown[]) => mockWriteFileAtomic(...args),
 }))
 
 async function loadBuildWikiGraph() {
@@ -148,9 +150,11 @@ describe("buildWikiGraph frontmatter extraction", () => {
     const second = await buildWikiGraph("/cached-project", 42)
 
     expect(second).toBe(first)
-    // The first graph build reads once for graph topology and once for
-    // relevance metadata; the second call is fully served by the cache.
-    expect(mockListDirectory).toHaveBeenCalledTimes(2)
-    expect(mockReadFile).toHaveBeenCalledTimes(2)
+    // Topology and relevance now share one parsed source read; the second
+    // call is fully served by the in-memory version cache. Cache-file probes
+    // (`.llm-wiki/graph-cache.json`) are separate from wiki page reads.
+    const pageReads = mockReadFile.mock.calls.filter(([path]) => String(path).endsWith(".md"))
+    expect(mockListDirectory).toHaveBeenCalledTimes(1)
+    expect(pageReads).toHaveLength(1)
   })
 })

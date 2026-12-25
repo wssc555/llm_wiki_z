@@ -16,6 +16,12 @@ import logging
 import threading
 from pathlib import Path
 
+from .inflight import (
+    begin_inflight_request,
+    end_inflight_request,
+    inflight_request_count,
+    reset_inflight_requests,
+)
 from .recorder import UsageEvent, UsageRecorder, build_row
 from .schema import (
     DEFAULT_RETENTION_DAYS,
@@ -165,6 +171,7 @@ async def stop_usage() -> None:
 def reset_usage() -> None:
     """Close the store and clear the singleton (tests / shutdown)."""
     global _store, _recorder, _configured_path, _daily_cleanup_task
+    reset_inflight_requests()
     with _lock:
         store = _store
         task = _daily_cleanup_task
@@ -182,6 +189,9 @@ def reset_usage() -> None:
 
 __all__ = [
     "UsageEvent",
+    "begin_inflight_request",
+    "end_inflight_request",
+    "inflight_request_count",
     "UsageRecorder",
     "UsageStore",
     "build_row",

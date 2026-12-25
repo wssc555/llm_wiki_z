@@ -43,9 +43,12 @@ AI_SSE = (
 async def test_provider_non_stream_records_usage(tmp_path: Path) -> None:
     _configure(tmp_path)
     captured: list[dict] = []
+    from llm_wiki_server.usage.inflight import inflight_request_count
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(json.loads(request.content))
+        # The request is registered in flight while the upstream call runs.
+        assert inflight_request_count() == 1
         return httpx.Response(
             200,
             json={
@@ -82,6 +85,8 @@ async def test_provider_non_stream_records_usage(tmp_path: Path) -> None:
         assert detail is not None
         assert "sk-test" not in (detail["request_body"] or "")
         assert "sk-test" not in json.dumps(captured[0])
+        # Completion releases the in-flight registration.
+        assert inflight_request_count() == 0
     finally:
         usage.reset_usage()
 
@@ -105,6 +110,8 @@ async def test_provider_error_status_is_recorded(tmp_path: Path) -> None:
         assert total == 1
         assert rows[0]["status"] == "error"
         assert rows[0]["error"]
+        from llm_wiki_server.usage.inflight import inflight_request_count
+        assert inflight_request_count() == 0
     finally:
         usage.reset_usage()
 
@@ -213,6 +220,8 @@ async def test_provider_stream_does_not_retry_on_auth_error(tmp_path: Path) -> N
         assert total == 1
         assert rows[0]["status"] == "error"
         assert rows[0]["error"]
+        from llm_wiki_server.usage.inflight import inflight_request_count
+        assert inflight_request_count() == 0
     finally:
         usage.reset_usage()
 
@@ -246,6 +255,9 @@ async def test_provider_stream_cancel_records_cancelled_with_partial_stats(tmp_p
         detail = store.get_log(row["id"])
         assert detail is not None
         assert "Hel" in (detail["response_body"] or "")
+        from llm_wiki_server.usage.inflight import inflight_request_count
+        # Cancellation and client disconnects must still release the count.
+        assert inflight_request_count() == 0
     finally:
         usage.reset_usage()
 

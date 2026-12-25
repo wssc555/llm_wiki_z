@@ -25,6 +25,7 @@ import { CreateProjectDialog } from "@/components/project/create-project-dialog"
 import { ServerFolderPickerDialog } from "@/components/project/server-folder-picker-dialog"
 import { LoginGate } from "@/components/auth/login-gate"
 import { authStatus, clearSessionToken, type AuthStatus } from "@/lib/auth"
+import { startBackendConnectionMonitor } from "@/lib/backend-connection"
 import { apiUrl, authHeaders } from "@/lib/transport/runtime"
 import type { WikiProject } from "@/types/wiki"
 import { useAppDialog } from "@/stores/app-dialog-store"
@@ -49,6 +50,8 @@ function App() {
   const [gateStatus, setGateStatus] = useState<AuthStatus | null>(null)
   const [authReady, setAuthReady] = useState(false)
   const initStartedRef = useRef(false)
+
+  useEffect(() => startBackendConnectionMonitor(), [])
 
   // Password gate: the server's `authenticated` verdict is authoritative; the
   // local expiry check only cleans up stale storage. Re-runs whenever the

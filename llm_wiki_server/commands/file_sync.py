@@ -87,6 +87,8 @@ from typing import Any, Literal
 
 from watchdog.events import (
     EVENT_TYPE_CLOSED_NO_WRITE,
+    EVENT_TYPE_CREATED,
+    EVENT_TYPE_MOVED,
     EVENT_TYPE_OPENED,
     FileSystemEvent,
     FileSystemEventHandler,
@@ -1197,6 +1199,29 @@ def _event_paths(event: FileSystemEvent) -> list[str]:
     return paths
 
 
+def _is_watched_event_path(root: str, raw_path: str) -> bool:
+    """Cheap static filter before queueing a watchdog event.
+
+    The recursive observers now only cover ``raw/sources`` and ``wiki`` (plus a
+    non-recursive root observer for ``purpose.md`` / ``schema.md``), so events
+    from unrelated project files should never reach the worker channel.
+    """
+    try:
+        rel = os.path.relpath(raw_path, root).replace("\\", "/")
+    except ValueError:
+        return False
+    if rel == ".":
+        return True
+    lower = rel.lower()
+    if lower in ("purpose.md", "schema.md", "raw", "raw/sources", "wiki"):
+        return True
+    if lower.startswith("raw/sources/") or lower.startswith("wiki/"):
+        if lower.startswith("wiki/media/") or "/.llm-wiki/" in lower or lower.endswith(".ds_store"):
+            return False
+        return True
+    return False
+
+
 def _push_path(channel: queue.Queue[object], path: str, fallback: str) -> None:
     """Queue one path; on overflow fall back to the project root (Rust: try_send)."""
     try:
@@ -1209,15 +1234,45 @@ def _push_path(channel: queue.Queue[object], path: str, fallback: str) -> None:
 class _ChangeEventHandler(FileSystemEventHandler):
     """Bridges watchdog callbacks (dedicated thread) into the worker channel."""
 
-    def __init__(self, channel: queue.Queue[object], root: str) -> None:
+    def __init__(
+        self,
+        channel: queue.Queue[object],
+        root: str,
+        on_directory_created: Callable[[str], None] | None = None,
+        on_directory_removed: Callable[[str], None] | None = None,
+    ) -> None:
         super().__init__()
         self._channel = channel
         self._root = root
+        self._on_directory_created = on_directory_created
+        self._on_directory_removed = on_directory_removed
 
     def on_any_event(self, event: FileSystemEvent) -> None:
         if not is_content_change_event(event):
             return
-        for path in _event_paths(event):
+        is_directory = bool(getattr(event, "is_directory", False))
+        event_type = event.event_type
+        paths = _event_paths(event)
+        for index, path in enumerate(paths):
+            if not _is_watched_event_path(self._root, path):
+                continue
+            if is_directory:
+                is_created = event_type == EVENT_TYPE_CREATED or (
+                    event_type == EVENT_TYPE_MOVED and index > 0
+                )
+                is_removed = event_type == EVENT_TYPE_DELETED or (
+                    event_type == EVENT_TYPE_MOVED and index == 0
+                )
+                if is_created and self._on_directory_created is not None:
+                    try:
+                        self._on_directory_created(path)
+                    except Exception:  # noqa: BLE001 - rescheduling must not drop the event
+                        logger.debug("[file-sync] failed to watch new directory %s", path, exc_info=True)
+                if is_removed and self._on_directory_removed is not None:
+                    try:
+                        self._on_directory_removed(path)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("[file-sync] failed to unwatch directory %s", path, exc_info=True)
             try:
                 self._channel.put_nowait(path)
             except queue.Full:
@@ -1492,23 +1547,100 @@ class FileSyncService:
         channel = self._channel
         if channel is None:
             raise RuntimeError("file sync channel missing")
-        handler = _ChangeEventHandler(channel, str(root))
+        scheduled: dict[str, tuple[Any, bool]] = {}
+        scheduled_lock = threading.Lock()
+
+        def schedule(path: Path, recursive: bool) -> None:
+            key = str(path)
+            with scheduled_lock:
+                if key in scheduled:
+                    return
+                # Reserve first so concurrent events for the same directory do
+                # not race two observer.schedule calls.
+                scheduled[key] = (None, recursive)
+            try:
+                watch = observer.schedule(handler, key, recursive=recursive)
+            except OSError as exc:
+                with scheduled_lock:
+                    scheduled.pop(key, None)
+                if key == str(root):
+                    raise RuntimeError(f"Failed to watch '{root}': {exc}") from exc
+                logger.error("[file-sync] failed to watch '%s': %s", key, exc)
+                return
+            with scheduled_lock:
+                if key in scheduled:
+                    scheduled[key] = (watch, recursive)
+
+        def on_directory_created(raw_path: str) -> None:
+            path = Path(raw_path)
+            try:
+                rel = path.relative_to(root).parts
+            except ValueError:
+                return
+            if not rel or rel[0] not in ("raw", "wiki") or not path.is_dir():
+                return
+            # Watchdog attaches subdirectories of a recursive watch on its own;
+            # scheduling a second watch over the same subtree would deliver
+            # every event twice. Only the raw parent and the content roots
+            # (raw/sources, wiki) need their own schedule, and only when no
+            # existing recursive watch already covers them.
+            if path == root / "raw":
+                schedule(path, False)
+                return
+            if path not in (root / "raw" / "sources", root / "wiki"):
+                return
+            key = str(path)
+            with scheduled_lock:
+                if key in scheduled:
+                    return
+                for watched_key, (_, watched_recursive) in scheduled.items():
+                    if watched_recursive and key.startswith(watched_key + os.sep):
+                        return
+            schedule(path, True)
+
+        def on_directory_removed(raw_path: str) -> None:
+            path = Path(raw_path)
+            try:
+                rel = path.relative_to(root).parts
+            except ValueError:
+                return
+            if not rel or rel[0] not in ("raw", "wiki"):
+                return
+            prefix = str(path) + os.sep
+            with scheduled_lock:
+                doomed = {
+                    key: watch for key, (watch, _) in scheduled.items()
+                    if key == str(path) or key.startswith(prefix)
+                }
+                for key in doomed:
+                    scheduled.pop(key, None)
+            # Drop the observer watches too, or a recreated directory collides
+            # with its stale handler (watchdog allows duplicate schedules).
+            for watch in doomed.values():
+                if watch is None:
+                    continue
+                try:
+                    observer.unschedule(watch)
+                except (KeyError, OSError, RuntimeError, ValueError):
+                    pass
+
+        handler = _ChangeEventHandler(
+            channel, str(root), on_directory_created, on_directory_removed
+        )
         observer = _ResilientObserver(on_error=lambda: _push_path(channel, str(root), str(root)))
-        try:
-            observer.schedule(handler, str(root), recursive=True)
-        except OSError as exc:
-            raise RuntimeError(f"Failed to watch '{root}': {exc}") from exc
-        observer.start()
+        # Root is watched non-recursively for purpose.md/schema.md and directory
+        # atomic replacements; the two content trees get recursive observers.
+        schedule(root, False)
+        raw_dir = root / "raw"
+        if raw_dir.is_dir():
+            # Non-recursive parent so recreating raw/sources is observed even
+            # while raw/sources itself is being watched recursively.
+            schedule(raw_dir, False)
         for rel in SUPPLEMENTAL_WATCH_ROOTS:
             path = root / rel
-            if not path.exists():
-                continue
-            try:
-                observer.schedule(handler, str(path), recursive=True)
-            except OSError as exc:
-                logger.error(
-                    "[file-sync] failed to add supplemental watch '%s': %s", path, exc
-                )
+            if path.is_dir():
+                schedule(path, True)
+        observer.start()
         self._observer = observer
 
     def _teardown_watcher(self) -> None:
@@ -1612,17 +1744,42 @@ class FileSyncService:
         app_written_rels: set[str] = set()
         snapshot = with_queue_lock(root, lambda: read_snapshot(root))
 
+        def add_tree(tree_path: Path) -> None:
+            for entry in _iter_files(tree_path):
+                if is_app_write_ignored(entry):
+                    continue
+                rel = relative_watch_path(root, entry, rules, _target_size(entry))
+                if rel is not None:
+                    rels.add(rel)
+
+        root_key = str(root)
         for path in paths:
+            if os.path.normcase(str(path)) == os.path.normcase(root_key):
+                # Overflow/thread-error marker: scan only the watched surface
+                # instead of walking the whole project (export/.llm-wiki/...).
+                for prefix in ("raw/sources", "wiki"):
+                    tree_path = root / prefix
+                    if tree_path.is_dir():
+                        add_tree(tree_path)
+                for name in ("purpose.md", "schema.md"):
+                    candidate = root / name
+                    if candidate.is_file():
+                        rel = relative_watch_path(root, candidate, rules, _target_size(candidate))
+                        if rel is not None:
+                            rels.add(rel)
+                for rel, _meta in snapshot.files.items():
+                    if (
+                        rel.startswith("raw/sources/")
+                        or rel.startswith("wiki/")
+                        or rel in ("purpose.md", "schema.md")
+                    ) and not (root / rel).exists():
+                        rels.add(rel)
+                continue
             if is_app_write_ignored(path):
                 collect_known_paths(root, path, snapshot, app_written_rels, rules)
                 continue
             if path.is_dir():
-                for entry in _iter_files(path):
-                    if is_app_write_ignored(entry):
-                        continue
-                    rel = relative_watch_path(root, entry, rules, _target_size(entry))
-                    if rel is not None:
-                        rels.add(rel)
+                add_tree(path)
                 continue
             rel = relative_watch_path(root, path, rules, None)
             if rel is not None:
@@ -1678,12 +1835,13 @@ class FileSyncService:
         if not is_active_watcher_generation(generation):
             return
         # Linux keeps the broader reconciliation because recursive inotify watches
-        # can miss subtree creation; other platforms only reconcile source inputs so
-        # the generated wiki is not rescanned every minute.
+        # can miss subtree creation; other platforms reconcile source inputs and
+        # the two root files (cheap stat calls) so missed events recover without
+        # rescanning the whole generated wiki every minute.
         if IS_LINUX:
             prefixes: Sequence[str] = STARTUP_RESCAN_PREFIXES
         else:
-            prefixes = ("raw/sources",)
+            prefixes = ("raw/sources", "purpose.md", "schema.md")
         enqueue_rescan_changes_for_prefixes(root, project_id, prefixes, config)
         if not is_active_watcher_generation(generation):
             return

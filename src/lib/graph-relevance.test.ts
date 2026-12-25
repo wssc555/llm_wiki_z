@@ -6,7 +6,11 @@ const { listDirectory, readFile } = vi.hoisted(() => ({
   readFile: vi.fn(),
 }))
 
-vi.mock("@/commands/fs", () => ({ listDirectory, readFile }))
+vi.mock("@/commands/fs", () => ({
+  listDirectory,
+  readFile,
+  writeFileAtomic: vi.fn(async () => {}),
+}))
 
 import { buildRetrievalGraph, clearGraphCache } from "./graph-relevance"
 

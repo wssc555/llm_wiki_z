@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState } from "react"
 import {
   FileText, FolderOpen, Search, Network, ClipboardCheck, Settings, ArrowLeftRight, ClipboardList, Globe, MessageSquare, Sparkles,
   ScrollText, PanelLeftClose, PanelLeftOpen,
@@ -15,6 +15,7 @@ import {
   isResearchPanelVisible,
   nextResearchPanelNavState,
 } from "./research-panel-nav"
+import { useBackendConnection } from "@/lib/backend-connection"
 
 type NavView = WikiState["activeView"]
 
@@ -144,23 +145,13 @@ export function IconSidebar({ onSwitchProject }: IconSidebarProps) {
   // remaining indicator that an update is available, so the user
   // never finds their way back to it.
   const updateAvailable = useUpdateStore((s) => hasAvailableUpdate(s))
-
-  // Daemon health check
-  const [daemonStatus, setDaemonStatus] = useState<string>("starting")
-  useEffect(() => {
-    const check = async () => {
-      try {
-        const { clipServerStatus } = await import("@/commands/fs")
-        const status = await clipServerStatus()
-        setDaemonStatus(status)
-      } catch {
-        setDaemonStatus("error")
-      }
-    }
-    check()
-    const interval = setInterval(check, 30000)
-    return () => clearInterval(interval)
-  }, [])
+  const backendConnection = useBackendConnection()
+  const backendLabel = t(`sidebar.backend.${backendConnection.status}`)
+  const backendDotClass = backendConnection.status === "connected"
+    ? "bg-emerald-500"
+    : backendConnection.status === "checking"
+      ? "bg-amber-400 animate-pulse"
+      : "bg-red-500"
 
   function handleResearchPanelToggle() {
     const next = nextResearchPanelNavState(activeView, researchPanelOpen)
@@ -231,27 +222,34 @@ export function IconSidebar({ onSwitchProject }: IconSidebarProps) {
             onClick={() => setActiveView("skills")}
           />
         </div>
-        {/* Bottom: daemon status + settings + switch project + expand toggle */}
+        {/* Bottom: backend + Clip status + settings + switch project + expand toggle */}
         <div className={`flex flex-col gap-1 pb-1 ${expanded ? "px-2" : "items-center"}`}>
-          {/* Daemon status indicator */}
+          {/* Backend reachability (independent of Clip) */}
           <Tooltip>
             <TooltipTrigger
-              className={`flex h-6 items-center justify-center ${expanded ? "px-2.5" : "w-6"}`}
+              className={`flex h-6 items-center gap-2 rounded-md ${
+                expanded ? "px-2.5 text-xs" : "w-6 justify-center"
+              } ${
+                backendConnection.status === "disconnected"
+                  ? "text-red-500"
+                  : "text-muted-foreground"
+              }`}
             >
-              <span
-                className={`h-2.5 w-2.5 rounded-full ${
-                  daemonStatus === "running" ? "bg-emerald-500" :
-                  daemonStatus === "starting" ? "bg-amber-400 animate-pulse" :
-                  daemonStatus === "port_conflict" ? "bg-red-500" :
-                  "bg-red-500 animate-pulse"
-                }`}
-              />
+              <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${backendDotClass}`} />
+              {expanded && <span className="truncate">{backendLabel}</span>}
             </TooltipTrigger>
             <TooltipContent side="right">
-              {daemonStatus === "running" && "Clip server running"}
-              {daemonStatus === "starting" && "Clip server starting..."}
-              {daemonStatus === "port_conflict" && "Port 19827 is occupied. Web Clipper unavailable."}
-              {daemonStatus === "error" && "Clip server not running. Check port 19827."}
+              <span>{backendLabel}</span>
+              {backendConnection.lastSuccessAt && (
+                <span className="ml-1 opacity-70">
+                  · {new Date(backendConnection.lastSuccessAt).toLocaleTimeString()}
+                </span>
+              )}
+              {backendConnection.streamStatus === "error" && (
+                <span className="block text-amber-600">
+                  {t("sidebar.backend.eventStreamReconnecting")}
+                </span>
+              )}
             </TooltipContent>
           </Tooltip>
           <NavButton

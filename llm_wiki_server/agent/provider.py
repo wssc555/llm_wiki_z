@@ -102,7 +102,12 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from ..usage import UsageEvent, record_event
+from ..usage import (
+    UsageEvent,
+    begin_inflight_request,
+    end_inflight_request,
+    record_event,
+)
 from ..usage import tokens as usage_tokens
 from ..usage.redact import TRUNCATION_MARKER
 
@@ -761,6 +766,7 @@ class LlmClient:
         text: str | None = None
         payload: Any = None
         completion_text: str | None = None
+        begin_inflight_request()
         try:
             try:
                 response = await self._client.post(url, headers=headers, json=body)
@@ -796,6 +802,7 @@ class LlmClient:
             error_text = str(err)
             raise
         finally:
+            end_inflight_request()
             usage: tuple[int | None, int | None] | None = None
             if payload is not None:
                 extracted = usage_tokens.extract_usage_from_payload(payload)
@@ -937,6 +944,7 @@ class LlmClient:
         )
         attempt_body = body
         attempts = 2 if has_stream_usage_option else 1
+        begin_inflight_request()
         try:
             for attempt in range(attempts):
                 retry_without_option = False
@@ -1016,6 +1024,7 @@ class LlmClient:
             error_text = str(err)
             raise
         finally:
+            end_inflight_request()
             response_text: str | None = None
             if raw_capture:
                 response_text = raw_capture.decode("utf-8", "replace")

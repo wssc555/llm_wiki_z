@@ -100,6 +100,19 @@ export function UsageLogDetail({
             {detail
               ? `${formatLocalTime(detail.started_at)} · ${detail.provider} · ${detail.model}`
               : t("usageLog.loading")}
+            {detail && (
+              <span
+                className={`ml-1.5 inline-flex rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  detail.stream === 1
+                    ? "bg-sky-500/15 text-sky-600"
+                    : "bg-muted text-muted-foreground"
+                }`}
+              >
+                {detail.stream === 1
+                  ? t("usageLog.streamBadge")
+                  : t("usageLog.nonStreamBadge")}
+              </span>
+            )}
           </DialogDescription>
         </DialogHeader>
 

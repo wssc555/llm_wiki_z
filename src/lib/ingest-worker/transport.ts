@@ -20,7 +20,13 @@ export async function invoke<T>(command: string, args: Args = {}): Promise<T> {
         engine: args.engine ? String(args.engine) : undefined,
       }))).text() as T
     case "preprocess_file":
-      return await (await request(apiPath("/fs/preprocess", { path }), { method: "POST" })).text() as T
+      return await (await request(
+        apiPath("/fs/preprocess", { path }),
+        {
+          method: "POST",
+          signal: args.signal instanceof AbortSignal ? args.signal : undefined,
+        },
+      )).text() as T
     case "write_file":
     case "write_file_atomic":
     case "write_file_base64":
@@ -90,6 +96,19 @@ export async function invoke<T>(command: string, args: Args = {}): Promise<T> {
   }
 }
 
+/**
+ * Long-poll the server for command arrival. Resolves with the server's inbox
+ * notification version; a timeout simply reports the current version. Used
+ * only as an idle wake hint — the regular per-project poll stays the source
+ * of truth, so a lost or failed notification costs nothing.
+ */
+export async function waitInboxNotification(
+  waitMs: number, since: number,
+): Promise<{ version: number; woke: boolean }> {
+  return requestJson<{ version: number; woke: boolean }>(
+    apiPath("/ingest/inbox-notification", { waitMs, since }),
+  )
+}
 export function convertFileSrc(path: string): string { return apiUrl("/fs/raw", { path }) }
 
 export async function load(_name: string, _options?: unknown) {

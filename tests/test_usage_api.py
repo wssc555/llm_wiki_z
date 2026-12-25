@@ -148,6 +148,58 @@ def test_usage_api_list_detail_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
         assert metrics["totalRequests"] == 2
         assert metrics["totalTokens"] == 14
         assert metrics["droppedCount"] == 0
+        assert metrics["inFlight"] == 0
+        assert metrics["requestsInWindow"] == 1
+        assert metrics["tokensInWindow"] == 14
+
+        # Longer windows normalize per minute and reject unsupported values.
+        r = client.get(
+            "/api/v1/usage/metrics",
+            params={"windowMs": 300_000},
+            headers=_auth(settings),
+        )
+        assert r.status_code == 200
+        assert r.json()["rpm"] == round(1 / 5, 2)
+        assert r.json()["tpm"] == round(14 / 5, 2)
+        assert client.get(
+            "/api/v1/usage/metrics", params={"windowMs": 1234}, headers=_auth(settings)
+        ).status_code == 400
+
+        # Timeseries: epoch-aligned buckets, full-range aggregation and filters.
+        base = (now_ms // 60_000) * 60_000
+        r = client.get(
+            "/api/v1/usage/timeseries",
+            params={"bucketMs": 60_000, "startMs": base - 120_000, "endMs": base + 60_000},
+            headers=_auth(settings),
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert len(body["buckets"]) == 3
+        assert any(bucket["requests"] == 1 and bucket["tokens"] == 14 for bucket in body["buckets"])
+        assert all(
+            bucket["bucketStart"] % 60_000 == 0 for bucket in body["buckets"]
+        )
+        r = client.get(
+            "/api/v1/usage/timeseries",
+            params={
+                "bucketMs": 60_000,
+                "startMs": base - 120_000,
+                "endMs": base + 60_000,
+                "source": "proxy",
+            },
+            headers=_auth(settings),
+        )
+        assert all(bucket["requests"] == 0 for bucket in r.json()["buckets"])
+        assert client.get(
+            "/api/v1/usage/timeseries",
+            params={"bucketMs": 0, "startMs": base, "endMs": base + 1000},
+            headers=_auth(settings),
+        ).status_code == 400
+        assert client.get(
+            "/api/v1/usage/timeseries",
+            params={"bucketMs": 60_000, "startMs": base, "endMs": base + 60_000},
+            headers=_auth(settings),
+        ).status_code == 200
 
         # Invalid detail id still returns JSON envelope (no Starlette 422).
         r = client.get("/api/v1/usage/metrics", params={"x": 1}, headers=_auth(settings))
@@ -167,6 +219,12 @@ def test_usage_api_route_not_shadowed_by_api_wildcard(monkeypatch: pytest.Monkey
             "ok": True,
             "rpm": 0,
             "tpm": 0,
+            "requestsInWindow": 0,
+            "tokensInWindow": 0,
+            "windowMs": 60_000,
+            "windowMinutes": 1.0,
+            "metricScope": "completion",
+            "inFlight": 0,
             "totalRequests": 0,
             "totalTokens": 0,
             "droppedCount": 0,
