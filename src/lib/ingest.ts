@@ -979,7 +979,7 @@ async function autoIngestImpl(
           // was added — the safety-net section was just rewritten
           // with captions, but the embeddings still reflect the old
           // empty-alt content.
-          await reembedSourceSummary(pp, sourceIdentity, sourceSummarySlug)
+          await reembedSourceSummary(pp, sourceIdentity, sourceSummarySlug, signal)
         }
       } else {
         console.log(`[ingest:diag] cache-hit branch: skipping injection (no images returned from extraction)`)
@@ -1750,6 +1750,7 @@ async function autoIngestImpl(
     try {
       const { embedPage, wikiPageIdFromPath } = await import("@/lib/embedding")
       for (const wpath of writtenPaths) {
+        if (signal?.aborted) break
         const pageId = wikiPageIdFromPath(pp, wpath)
         const pageStem = wpath.split("/").pop()?.replace(/\.md$/, "") ?? ""
         if (!pageId || ["index", "log", "overview"].includes(pageStem)) continue
@@ -1757,7 +1758,7 @@ async function autoIngestImpl(
           const content = await readFile(`${pp}/${wpath}`)
           const fmTitle = parseFrontmatter(content).frontmatter?.title
           const title = typeof fmTitle === "string" && fmTitle.trim() ? fmTitle.trim() : pageId
-          await embedPage(pp, pageId, title, content, embCfg)
+          await embedPage(pp, pageId, title, content, embCfg, { signal })
         } catch {
           // non-critical
         }
@@ -3850,7 +3851,9 @@ async function reembedSourceSummary(
   pp: string,
   sourceIdentity: string,
   sourceSummarySlug: string,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return
   const embCfg = useWikiStore.getState().embeddingConfig
   const { isEmbeddingReady } = await import("@/lib/embedding")
   if (!(await isEmbeddingReady(embCfg))) return
@@ -3866,6 +3869,7 @@ async function reembedSourceSummary(
       title,
       content,
       embCfg,
+      { signal },
     )
     console.log(`[ingest:caption] re-embedded ${sourceSummarySlug} with captioned alt text`)
   } catch (err) {

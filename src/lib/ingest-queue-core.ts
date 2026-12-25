@@ -209,6 +209,13 @@ export class IngestQueueCore {
           this.drain.controller.abort()
           drain.push(this.drain.completion)
         }
+        // Publish the user-visible state immediately: the receipt below stays
+        // a write-drain barrier (appliedCommandIds still withholds until the
+        // aborted pipeline has released its writes), but the dock must not
+        // wait out the abort unwind of every active run before it can show
+        // the cancelled rows. Nothing to drain → the post-drain save fires
+        // right away anyway, so skip the extra revision bump.
+        if (drain.length) await this.save()
       }
     })
     // A receipt for destructive commands is a write-drain barrier, not merely an abort receipt.

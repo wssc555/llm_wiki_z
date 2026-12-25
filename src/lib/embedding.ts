@@ -440,6 +440,7 @@ async function preparePageEmbeddingRows(
   content: string,
   cfg: EmbeddingConfig,
   schedule: AsyncLimiter = createAsyncLimiter(cfg.concurrency),
+  signal?: AbortSignal,
 ): Promise<PageEmbeddingPreparation> {
   if (!isEmbeddingConfigUsable(cfg)) return { status: "empty" }
 
@@ -450,16 +451,25 @@ async function preparePageEmbeddingRows(
   if (chunks.length === 0) return { status: "empty" }
 
   const batchSize = Math.max(1, Math.min(64, Math.floor(cfg.batchSize ?? 1)))
+  // Tauri `embedding_fetch*` invokes cannot be cancelled by an AbortSignal, so
+  // an abort can only stop work that has not started yet: reject every chunk
+  // submission that arrives after the abort instead of queueing it behind the
+  // limiter. In-flight requests finish; the pipeline unwinds as soon as they do.
+  const guardedSchedule: AsyncLimiter = signal
+    ? <T>(task: () => Promise<T>): Promise<T> =>
+        signal.aborted ? Promise.reject(new Error("Ingest cancelled")) : schedule(task)
+    : schedule
   const tasks: Array<Promise<ChunkUpsertInput[]>> = []
   for (let offset = 0; offset < chunks.length; offset += batchSize) {
     const batch = chunks.slice(offset, offset + batchSize)
     const texts = batch.map((chunk) => enrichChunkForEmbedding(title, chunk))
     tasks.push((async () => {
+      if (signal?.aborted) throw new Error("Ingest cancelled")
       const vectors = batch.length > 1 && supportsOpenAiCompatibleBatch(cfg)
-        ? await schedule(() => fetchBatchEmbeddings(texts, cfg))
+        ? await guardedSchedule(() => fetchBatchEmbeddings(texts, cfg))
         : null
       const resolved = vectors ?? await Promise.all(
-        texts.map((text) => schedule(() => fetchEmbedding(text, cfg))),
+        texts.map((text) => guardedSchedule(() => fetchEmbedding(text, cfg))),
       )
       return resolved.flatMap((embedding, index) => {
         if (!embedding) return []
@@ -529,10 +539,10 @@ export async function embedPage(
   title: string,
   content: string,
   cfg: EmbeddingConfig,
-  options?: { deferOptimization?: boolean },
+  options?: { deferOptimization?: boolean; signal?: AbortSignal },
 ): Promise<boolean> {
   const t0 = performance.now()
-  const prepared = await preparePageEmbeddingRows(pageId, title, content, cfg)
+  const prepared = await preparePageEmbeddingRows(pageId, title, content, cfg, undefined, options?.signal)
 
   if (prepared.status !== "ready") {
     if (prepared.status === "failed") {
@@ -543,6 +553,7 @@ export async function embedPage(
     return false
   }
 
+  if (options?.signal?.aborted) return false
   await vectorUpsertPageChunks(projectPath, pageId, prepared.page.rows)
   if (!options?.deferOptimization) {
     await noteIncrementalVectorWrite(projectPath)

@@ -143,12 +143,15 @@ describe("project ingest queue core", () => {
 
   it("withholds cancellation checkpoint until aborted pipeline has released its writes", async () => {
     const drained = deferred<string[]>()
-    const { core } = makeCore({ execute: () => drained.promise })
+    const { core, persisted } = makeCore({ execute: () => drained.promise })
     await core.applyCommand(record({ type: "enqueue", tasks: [{ sourcePath: "raw/sources/a.txt" }] }))
     await core.kick()
     const cancel = record({ type: "cancelAll" })
     const cancellation = core.applyCommand(cancel)
     await vi.waitFor(() => expect(core.snapshot().tasks[0].status).toBe("cancelled"))
+    // The dock learns about the cancellation from the published snapshot, so the
+    // interim save must land before the drain resolves.
+    await vi.waitFor(() => expect(persisted.some((snapshot) => snapshot.tasks[0]?.status === "cancelled")).toBe(true))
     expect(core.snapshot().appliedCommandIds).not.toContain(cancel.commandId)
     drained.resolve(["wiki/a.md"])
     await cancellation
