@@ -1,5 +1,6 @@
 import { listen } from "./transport"
 import { fetchIngestResource } from "./ingest-queue-commands"
+import { getBackendConnectionSnapshot } from "./backend-connection"
 import type { IngestTask } from "./ingest-queue"
 import { useTaskTraceStore, replayIngestTraceEvent } from "@/stores/task-trace-store"
 
@@ -13,6 +14,9 @@ export interface QueueSnapshot {
   appliedCommandIds?: string[]
 }
 
+const REFRESH_POLL_MS = 5_000 // Compensating poll while the SSE stream is down
+const REFRESH_POLL_STREAM_MS = 30_000 // SSE pushes updates when open; idle only needs a slow backstop
+const REFRESH_HIDDEN_MS = 1_000 // Retry while hidden so refresh resumes promptly
 export interface IngestWorkerStatus {
   workerOnline?: boolean
   workerUnavailable?: boolean
@@ -29,7 +33,7 @@ let projectId: string | null = null
 let epoch = 0
 let snapshot: QueueSnapshot = { revision: -1, tasks: [] }
 let status: IngestWorkerStatus = {}
-let timer: ReturnType<typeof setInterval> | undefined
+let timer: ReturnType<typeof setTimeout> | undefined
 let unlisteners: Array<() => void> = []
 let refreshInFlight: Promise<void> | undefined
 const listeners = new Set<(tasks: readonly IngestTask[]) => void>()
@@ -119,7 +123,7 @@ async function replayTraces(id: string): Promise<void> {
 export function clearQueueView(): void {
   epoch++
   projectId = null
-  if (timer) clearInterval(timer)
+  clearTimeout(timer)
   timer = undefined
   for (const unlisten of unlisteners) unlisten()
   unlisteners = []
@@ -162,9 +166,34 @@ export async function attachQueueView(id: string): Promise<void> {
     throw error
   }
   if (started !== epoch) return
-  timer = setInterval(refresh, 5_000)
+  scheduleNextRefresh()
   await refreshQueueView()
   if (started === epoch) await replayTraces(id)
+}
+
+/**
+ * One compensating poll when the SSE event stream cannot be trusted as the
+ * only update path. While the stream is open a healthy cadence is a slow
+ * backstop; while the tab is hidden nobody watches the panel, so the request
+ * is skipped and retried on the 1s cadence until visibility returns.
+ */
+function scheduleNextRefresh(): void {
+  if (projectId === null) return
+  const hidden = typeof document !== "undefined" && document.hidden
+  const delay = hidden
+    ? REFRESH_HIDDEN_MS
+    : getBackendConnectionSnapshot().streamStatus === "open"
+      ? REFRESH_POLL_STREAM_MS
+      : REFRESH_POLL_MS
+  timer = setTimeout(() => {
+    // scheduleNextRefresh() re-checks projectId, so a cleared view stops here.
+    scheduleNextRefresh()
+    if (projectId === null) return
+    if (typeof document !== "undefined" && document.hidden) return
+    void refreshQueueView().catch((error) =>
+      console.warn("[Ingest view] refresh failed", error),
+    )
+  }, delay)
 }
 
 export class IngestCommandPendingError extends Error {

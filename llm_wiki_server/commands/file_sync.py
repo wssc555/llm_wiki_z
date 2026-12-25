@@ -103,6 +103,20 @@ from llm_wiki_server.events import (
 
 logger = logging.getLogger(__name__)
 
+
+def _env_int(name: str, default: int) -> int:
+    """Positive ``LLM_WIKI_*`` integer override; invalid values fall back."""
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("invalid %s=%r, using default %d", name, raw, default)
+        return default
+    return value if value > 0 else default
+
+
 SNAPSHOT_FILE = ".llm-wiki/file-snapshot.json"
 QUEUE_FILE = ".llm-wiki/file-change-queue.json"
 
@@ -110,8 +124,12 @@ MAX_HASH_BYTES = 32 * 1024 * 1024
 MAX_RETRY_COUNT = 3
 APP_WRITE_IGNORE_MS = 4_000
 QUEUE_EMIT_EVERY = 25
-LINUX_WATCHER_RESCAN_INTERVAL_MS = 10_000
-OTHER_WATCHER_RESCAN_INTERVAL_MS = 60_000
+#: Linux reconciles the whole ``raw/sources`` + ``wiki`` trees every interval
+#: because recursive inotify can miss subtree creation. A full walk plus a
+#: snapshot parse costs seconds on large projects, so the default is raised
+#: from 10 s to 60 s and can be tuned with ``LLM_WIKI_LINUX_RESCAN_INTERVAL_MS``.
+LINUX_WATCHER_RESCAN_INTERVAL_MS = _env_int("LLM_WIKI_LINUX_RESCAN_INTERVAL_MS", 60_000)
+OTHER_WATCHER_RESCAN_INTERVAL_MS = _env_int("LLM_WIKI_OTHER_RESCAN_INTERVAL_MS", 60_000)
 
 #: Paths buffered between the watchdog thread and the worker thread (Rust: 8 192).
 WATCH_CHANNEL_CAPACITY = 8_192

@@ -501,7 +501,7 @@ uv sync
 start.bat     # Windows —— 关闭控制台窗口停止
 ```
 
-两个脚本都会先执行 `npm run build:no-typecheck`（缺少 `node_modules/` 时自动安装依赖），同时构建 WebUI 与后台摄取 Worker。设置 `LLM_WIKI_SKIP_BUILD=1` 可跳过构建、复用现有 `dist/` 与 `dist-worker/`。
+两个脚本都会先执行 `npm run build:no-typecheck`（缺少 `node_modules/` 时自动安装依赖），同时构建 WebUI 与后台摄取 Worker。设置 `LLM_WIKI_SKIP_BUILD=1` 可跳过构建、复用现有 `dist/` 与 `dist-worker/`。Linux 上资料源监听会周期性重扫大型项目目录，可用 `LLM_WIKI_LINUX_RESCAN_INTERVAL_MS` 调整间隔（默认 60 秒）。
 
 Python 服务会托管 `node dist-worker/index.mjs`；因此 Node.js 需在运行时保持安装，而不仅用于构建。Worker 离线期间摄取命令会落盘排队，WebUI 不会作为回退执行这些命令。仅重建 Worker 可执行 `npm run build:worker`。研究、去重以及浏览器端的资料源 / 剪藏监听未迁移到 Worker。
 

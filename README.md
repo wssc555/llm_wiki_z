@@ -501,7 +501,7 @@ Start the local service from the project root; it serves the WebUI at `http://12
 start.bat     # Windows — close the console window to stop
 ```
 
-Both scripts run `npm run build:no-typecheck` first (installing dependencies automatically if `node_modules/` is missing), building the WebUI and the background ingest worker. Set `LLM_WIKI_SKIP_BUILD=1` to reuse existing `dist/` and `dist-worker/` builds.
+Both scripts run `npm run build:no-typecheck` first (installing dependencies automatically if `node_modules/` is missing), building the WebUI and the background ingest worker. Set `LLM_WIKI_SKIP_BUILD=1` to reuse existing `dist/` and `dist-worker/` builds. On Linux the source watcher periodically rescans large project trees; tune its interval (default 60 s) with `LLM_WIKI_LINUX_RESCAN_INTERVAL_MS`.
 
 The Python service supervises `node dist-worker/index.mjs`; keep Node.js installed at runtime, not just during the build. Ingest commands are stored on disk while the worker is offline, and the WebUI does not execute them as a fallback. To rebuild only the worker, run `npm run build:worker`. Research, deduplication, and browser source/clip watchers are not moved to the worker by this change.
 

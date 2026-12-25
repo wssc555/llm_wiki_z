@@ -13,6 +13,8 @@ export interface BackendConnectionSnapshot {
 }
 
 export const BACKEND_PROBE_INTERVAL_MS = 10_000
+/** While the SSE stream is open it already proves reachability, so stretch the probe. */
+export const BACKEND_PROBE_INTERVAL_STREAM_OPEN_MS = 60_000
 export const BACKEND_PROBE_TIMEOUT_MS = 4_000
 
 let snapshot: BackendConnectionSnapshot = {
@@ -26,6 +28,8 @@ let monitorUsers = 0
 let monitorTimer: ReturnType<typeof setInterval> | undefined
 let probeSequence = 0
 let inFlightProbe: Promise<void> | undefined
+/** When the last reachability evidence was recorded (probe start or SSE open). */
+let lastProbeAt = 0
 
 function publish(patch: Partial<BackendConnectionSnapshot>): void {
   const next = { ...snapshot, ...patch }
@@ -61,6 +65,7 @@ export function useBackendConnection(): BackendConnectionSnapshot {
 /** Run one bounded /auth/status probe; stale responses are ignored by sequence. */
 export function probeBackendConnection(): Promise<void> {
   if (inFlightProbe) return inFlightProbe
+  lastProbeAt = Date.now()
   const sequence = ++probeSequence
   const controller = new AbortController()
   let rejectTimeout!: (reason?: unknown) => void
@@ -116,6 +121,8 @@ export function reportEventSourceConnecting(): void {
 
 export function reportEventSourceOpened(): void {
   probeSequence += 1
+  // The open stream is reachability evidence; let it defer the next probe.
+  lastProbeAt = Date.now()
   // An older probe response is now stale and must not overwrite SSE evidence.
   inFlightProbe = undefined
   publish({
@@ -155,6 +162,16 @@ export function startBackendConnectionMonitor(): () => void {
   if (monitorUsers === 1) {
     void probeBackendConnection().catch(() => {})
     monitorTimer = setInterval(() => {
+      // A hidden tab has nothing watching the status; probeOnVisible catches up.
+      if (typeof document !== "undefined" && document.hidden) return
+      // With the SSE stream open, transport errors drive short-cycle probing;
+      // idle just stretches the heartbeat.
+      if (
+        snapshot.streamStatus === "open" &&
+        Date.now() - lastProbeAt < BACKEND_PROBE_INTERVAL_STREAM_OPEN_MS
+      ) {
+        return
+      }
       void probeBackendConnection().catch(() => {})
     }, BACKEND_PROBE_INTERVAL_MS)
     if (typeof document !== "undefined") {
@@ -183,6 +200,7 @@ export function startBackendConnectionMonitor(): () => void {
 export function resetBackendConnectionState(): void {
   probeSequence += 1
   inFlightProbe = undefined
+  lastProbeAt = 0
   snapshot = {
     status: "checking",
     streamStatus: "idle",
