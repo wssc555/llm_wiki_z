@@ -25,6 +25,10 @@
 
 ## Project Changes
 
+**2026.12.26**
+
+- **File-sync watcher crash fix** — the watchdog event handler referenced `EVENT_TYPE_DELETED` without importing it, so every directory delete/move killed the watcher dispatch thread (six crashes in a 26h run). File watching then fell back to full rescans every 10s until the next `/file-sync/start`; the constant is now imported and directory events are handled correctly.
+
 **2026.12.25**
 
 - **Batch ingest no longer hangs** — enqueue happens first, file parsing moved into the background task (90s wait timeout), and submission checks worker health with receipt-confirmed commands.
