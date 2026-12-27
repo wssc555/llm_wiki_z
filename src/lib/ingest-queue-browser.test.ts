@@ -20,7 +20,12 @@ import { useTaskTraceStore } from "@/stores/task-trace-store"
 import { createTrace } from "./task-trace"
 
 function task(projectId = "project-a"): IngestTask {
-  return { id: "task-1", projectId, sourcePath: "raw/sources/paper.md", folderContext: "", status: "processing", addedAt: 1, error: null, retryCount: 0 }
+  return {
+    id: "task-1", projectId, kind: "ingest",
+    payload: { sourcePath: "raw/sources/paper.md", folderContext: "" },
+    sourcePath: "raw/sources/paper.md", folderContext: "",
+    status: "processing", addedAt: 1, error: null, retryCount: 0,
+  }
 }
 
 let tasks: IngestTask[]
@@ -150,7 +155,7 @@ describe("browser ingest command/view", () => {
     const writes = requests.filter(({ init }) => init?.method === "POST")
     expect(writes).toHaveLength(1)
     expect(JSON.parse(writes[0].init!.body as string)).toMatchObject({
-      command: { type: "enqueue", tasks: [{ id, sourcePath: "raw/sources/new.md" }] },
+      command: { type: "enqueue", tasks: [{ id, kind: "ingest", payload: { sourcePath: "raw/sources/new.md", folderContext: "" } }] },
       idempotencyKey: expect.any(String),
     })
     expect(id).not.toBe("command-1")

@@ -277,7 +277,7 @@ def test_real_worker_ingests_without_browser_and_isolates_projects(worker_backen
     backend, fake, roots, llm = worker_backend
     paused = backend.command("paused", "pause-a", {"type": "pause"})
     backend.wait(lambda: backend.applied("paused", paused["commandId"]), "pause acknowledgement")
-    enqueue = {"type": "enqueue", "tasks": [{"sourcePath": SOURCE, "folderContext": "Smoke integration"}]}
+    enqueue = {"type": "enqueue", "tasks": [{"kind": "ingest", "payload": {"sourcePath": SOURCE, "folderContext": "Smoke integration"}}]}
     a = backend.command("paused", "enqueue-a", enqueue)
     b = backend.command("running", "enqueue-b", enqueue)
     backend.wait(lambda: backend.applied("paused", a["commandId"]), "paused project enqueue acknowledgement")
@@ -336,7 +336,7 @@ def test_two_projects_process_three_sources_each_without_a_browser(worker_backen
         for source in sources:
             (root / source).write_text(f"Document {source} in project {name}.\n", encoding="utf-8")
         backend.command(name, f"three-sources-{name}", {
-            "type": "enqueue", "tasks": [{"sourcePath": source} for source in sources],
+            "type": "enqueue", "tasks": [{"kind": "ingest", "payload": {"sourcePath": source}} for source in sources],
         })
     backend.wait(
         lambda: all(any(task["status"] == "processing" for task in backend.queue(name)["tasks"]) for name in roots),
@@ -358,7 +358,7 @@ def test_two_projects_process_three_sources_each_without_a_browser(worker_backen
 def test_worker_cancels_an_active_task_through_the_command_inbox(worker_backend) -> None:
     backend, fake, roots, _ = worker_backend
     fake.delay_s = 2
-    backend.command("running", "active-cancel-enqueue", {"type": "enqueue", "tasks": [{"sourcePath": SOURCE}]})
+    backend.command("running", "active-cancel-enqueue", {"type": "enqueue", "tasks": [{"kind": "ingest", "payload": {"sourcePath": SOURCE}}]})
     backend.wait(lambda: fake.recorded(), "active model request")
     command = backend.command("running", "active-cancel", {"type": "cancelAll"})
     queue = backend.wait(lambda: backend.applied("running", command["commandId"]), "cancellation drain acknowledgement")
@@ -370,7 +370,7 @@ def test_worker_recovers_after_forced_termination(worker_backend) -> None:
     backend, fake, roots, _ = worker_backend
     fake.delay_s = 2.0
     command = backend.command(
-        "running", "kill-recovery", {"type": "enqueue", "tasks": [{"sourcePath": SOURCE}]}
+        "running", "kill-recovery", {"type": "enqueue", "tasks": [{"kind": "ingest", "payload": {"sourcePath": SOURCE}}]}
     )
     backend.wait(lambda: fake.recorded(), "worker started the slow ingest")
     before = backend.request("/ingest/status")["status"]
@@ -414,7 +414,7 @@ def test_worker_recovers_each_file_commit_stage(worker_backend, stage: str) -> N
     )
     (workspace / "failure-plan.json").write_text(json.dumps({"mode": stage}), encoding="utf-8")
     backend.command("running", f"commit-recovery-{stage}", {
-        "type": "enqueue", "tasks": [{"sourcePath": SOURCE}],
+        "type": "enqueue", "tasks": [{"kind": "ingest", "payload": {"sourcePath": SOURCE}}],
     })
     backend.wait(lambda: (workspace / "failure-reached").exists(), f"file commit stage {stage}")
     before = backend.request("/ingest/status")["status"]

@@ -167,9 +167,10 @@ describe("clearProjectWikiData", () => {
 
   it("drops stopped (failed/cancelled) tasks so no stale retry writes pages back", async () => {
     mocks.getQueue.mockReturnValue([
-      { id: "t1", status: "cancelled" },
-      { id: "t2", status: "failed" },
-      { id: "t3", status: "pending" },
+      { id: "t1", kind: "ingest", status: "cancelled" },
+      { id: "t2", kind: "ingest", status: "failed" },
+      { id: "t3", kind: "ingest", status: "pending" },
+      { id: "t4", kind: "dedup-merge", status: "failed" },
     ])
     mocks.removeTasks.mockResolvedValue(2)
 

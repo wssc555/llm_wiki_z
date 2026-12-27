@@ -2,7 +2,7 @@ import { join } from "node:path"
 import type { WikiProject, FileNode } from "@/types/wiki"
 import type { ScheduledImportConfig, SourceWatchConfig } from "@/stores/wiki-store"
 import type { WikiState } from "@/stores/wiki-store"
-import { IngestQueueCore } from "@/lib/ingest-queue-core"
+import { TaskQueueCore, createTaskKindHandlers, type TaskKind, type TaskExecutor } from "@/lib/task-queue-core"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { isIngestableSourcePath } from "./source-path"
@@ -11,12 +11,14 @@ import { requestJson, postJson, WorkerSessionExpired, workerIdentity } from "./c
 import { waitInboxNotification } from "./transport"
 import { projectRuntimeState, type PersistedState } from "./config"
 import { executeIngest, cleanupIngestSource, sweepIngestReviews } from "./pipeline"
+import { createWorkerExecutors } from "./executors"
 import { cleanupSource } from "./source-cleanup"
 import { acquireProjectLease, isLeaseBusy } from "./lease"
 import { pipelineContext } from "./context"
 import { withProjectLock } from "@/lib/project-mutex"
 import { createScheduledImportScheduler } from "./scheduled-import"
 import { isNotFound } from "@/lib/http-errors"
+import { loadLegacyDedupQueue, mergeLegacySnapshot, type LegacyDedupImport } from "./legacy-import"
 import type { InboxCommandRecord, WorkerEvent, IngestCommand } from "./protocol"
 
 export interface WorkerRuntimeDependencies {
@@ -27,12 +29,16 @@ export interface WorkerRuntimeDependencies {
   sweep: typeof sweepIngestReviews
   readSnapshot: typeof readJsonSafe
   writeSnapshot: typeof writeJsonAtomic
+  importLegacyDedup: (
+    projectPath: string,
+    existingSnapshot: unknown,
+  ) => Promise<LegacyDedupImport | null>
   logError: (error: unknown) => void
 }
 
 interface ProjectContext {
   project: WikiProject
-  core: IngestQueueCore
+  core: TaskQueueCore
   inboxCorrupt: boolean
   error?: string
   commands: Map<string, { completion: Promise<void>; done: boolean; error?: unknown }>
@@ -44,7 +50,8 @@ export const MAX_IDLE_POLL_INTERVAL_MS = 10_000
 const defaults: WorkerRuntimeDependencies = {
   requestJson, postJson, execute: executeIngest, readSnapshot: readJsonSafe,
   cleanup: cleanupIngestSource, sweep: sweepIngestReviews,
-  writeSnapshot: writeJsonAtomic, logError: (error) => console.error("[ingest-worker]", error),
+  writeSnapshot: writeJsonAtomic, importLegacyDedup: loadLegacyDedupQueue,
+  logError: (error) => console.error("[ingest-worker]", error),
 }
 
 /** Global process lifecycle; all mutable queue state remains project-scoped. */
@@ -108,17 +115,23 @@ export class IngestWorkerRuntime {
 
   private async addProject(project: WikiProject): Promise<ProjectContext> {
     const path = join(project.path, ".llm-wiki", "ingest-queue.json")
+    const workerExecutors = createWorkerExecutors(this.dependencies.execute)
+    const executors: Partial<Record<TaskKind, TaskExecutor>> = {}
+    for (const kind of Object.keys(workerExecutors) as TaskKind[]) {
+      executors[kind] = (execution) => workerExecutors[kind](
+        execution, projectRuntimeState(this.state, context.project), this.emit,
+      )
+    }
     const context: ProjectContext = {
       project, inboxCorrupt: false, commands: new Map(),
-      core: new IngestQueueCore(project, {
+      core: new TaskQueueCore(project, {
         persist: (snapshot) => this.dependencies.writeSnapshot(path, snapshot),
+        handlers: createTaskKindHandlers(project.path),
+        executors,
         canExecute: async () => {
           await this.config()
           return !this.stopping && hasUsableLlm(projectRuntimeState(this.state, context.project).llmConfig)
         },
-        execute: (execution) => this.dependencies.execute(
-          execution, projectRuntimeState(this.state, context.project), this.emit,
-        ),
         cleanup: (task, signal) => this.dependencies.cleanup(
           task, projectRuntimeState(this.state, context.project), signal, this.emit,
         ),
@@ -133,7 +146,14 @@ export class IngestWorkerRuntime {
     }
     const saved = await this.dependencies.readSnapshot(path)
     if (saved.error || saved.quarantined) throw new Error(saved.error ?? "Queue snapshot quarantined")
-    context.core.restore(saved.value)
+    const legacy = await this.dependencies.importLegacyDedup(project.path, saved.value).catch(() => null)
+    context.core.restore(legacy ? mergeLegacySnapshot(saved.value, legacy.tasks) : saved.value)
+    // Persist the normalized v2 snapshot (held backlog flags, migrated legacy
+    // tasks) before marking the legacy file migrated, so a crash cannot lose it.
+    if (saved.value != null || legacy) {
+      await this.dependencies.writeSnapshot(path, context.core.snapshot())
+    }
+    if (legacy) await legacy.markMigrated()
     this.projects.set(project.id, context)
     return context
   }
@@ -326,7 +346,10 @@ export class IngestWorkerRuntime {
         const ids: string[] = []
         for (const path of paths) {
           const id = `scheduled:${project.id}:${path}:${versions[path]}`
-          await this.localCommand(project.id, { type: "enqueue", tasks: [{ sourcePath: path }] }, id)
+          await this.localCommand(project.id, {
+            type: "enqueue",
+            tasks: [{ kind: "ingest", payload: { sourcePath: path, folderContext: "" } }],
+          }, id)
           ids.push(id)
         }
         return ids
@@ -335,7 +358,18 @@ export class IngestWorkerRuntime {
         const context = this.projects.get(project.id)
         if (!context) return
         const relative = paths.map((path) => path.replace(/\\/g, "/").replace(`${project.path.replace(/\\/g, "/")}/`, ""))
-        const taskIds = context.core.snapshot().tasks.filter((task) => relative.includes(task.sourcePath)).map((task) => task.id)
+        const taskIds = context.core.snapshot().tasks.filter((task) => {
+          if (task.kind !== "ingest") return false
+          if (
+            typeof task.payload !== "object"
+            || task.payload === null
+            || !("sourcePath" in task.payload)
+            || typeof task.payload.sourcePath !== "string"
+          ) {
+            return false
+          }
+          return relative.includes(task.payload.sourcePath)
+        }).map((task) => task.id)
         await this.localCommand(project.id, { type: "remove", taskIds }, `scheduled-remove:${++this.eventSequence}:${Date.now()}`)
       },
       deleteSourceFile: async (project, path, fileAlreadyDeleted) => {

@@ -1,7 +1,6 @@
 import { autoIngest } from "@/lib/ingest"
 import type { WikiState } from "@/stores/wiki-store"
-import type { IngestExecution } from "@/lib/ingest-queue-core"
-import type { IngestTask } from "@/lib/ingest-queue-core"
+import type { QueueTask, TaskExecution } from "@/lib/task-queue-core"
 import { pipelineContext } from "./context"
 import type { WorkerEvent } from "./protocol"
 import { finishWorkerTrace } from "./trace"
@@ -17,6 +16,30 @@ import { normalizeParsingConcurrency, preprocessSourceFiles } from "@/lib/source
 
 /** Per-request wait bound; the server may still finish its extraction thread. */
 const WORKER_PREPROCESS_TIMEOUT_MS = 90_000
+
+/** Ingest executions carry the ingest-only callbacks/commit turn from core. */
+export interface IngestTaskExecution extends TaskExecution {
+  onFileWritten: (path: string) => void
+  onCleanupComplete: () => Promise<void>
+  runCommit: <T>(operation: () => Promise<T>) => Promise<T>
+}
+
+function ingestSource(task: QueueTask): { sourcePath: string; folderContext: string } {
+  if (
+    task.kind !== "ingest"
+    || typeof task.payload !== "object"
+    || task.payload === null
+    || Array.isArray(task.payload)
+    || !("sourcePath" in task.payload)
+    || typeof task.payload.sourcePath !== "string"
+  ) {
+    throw new Error("Ingest task payload is missing sourcePath")
+  }
+  const folderContext = "folderContext" in task.payload && typeof task.payload.folderContext === "string"
+    ? task.payload.folderContext
+    : ""
+  return { sourcePath: task.payload.sourcePath, folderContext }
+}
 
 async function runQueueMaintenance(
   state: WikiState,
@@ -47,13 +70,14 @@ async function runQueueMaintenance(
 }
 
 export async function cleanupIngestSource(
-  task: IngestTask,
+  task: QueueTask,
   state: WikiState,
   signal: AbortSignal,
   emit: (event: WorkerEvent) => void,
 ): Promise<void> {
+  const { sourcePath } = ingestSource(task)
   await runQueueMaintenance(state, signal, emit, async () => {
-    await cleanupSource(state.project!.path, `${state.project!.path}/${task.sourcePath}`, true)
+    await cleanupSource(state.project!.path, `${state.project!.path}/${sourcePath}`, true)
   })
 }
 
@@ -74,11 +98,12 @@ export async function sweepIngestReviews(
 
 /** Lease the whole pipeline, including parsing/image writes and embedding commits. */
 export async function executeIngest(
-  execution: IngestExecution,
+  execution: IngestTaskExecution,
   state: WikiState,
   emit: (event: WorkerEvent) => void,
 ): Promise<string[]> {
   const project = state.project!
+  const source = ingestSource(execution.task)
   const lease = await acquireProjectLease(project.id)
   const controller = new AbortController()
   const abort = () => controller.abort()
@@ -95,7 +120,7 @@ export async function executeIngest(
         if (execution.task.needsCleanup) {
           await withProjectLock(project.path, async () => {
             if (controller.signal.aborted) throw new Error("Ingest cancelled")
-            await cleanupSource(project.path, `${project.path}/${execution.task.sourcePath}`, true)
+            await cleanupSource(project.path, `${project.path}/${source.sourcePath}`, true)
             await execution.onCleanupComplete()
           })
         }
@@ -108,7 +133,7 @@ export async function executeIngest(
         )
         let preprocessError: unknown
         await preprocessSourceFiles(
-          [`${project.path}/${execution.task.sourcePath}`],
+          [`${project.path}/${source.sourcePath}`],
           parsingConcurrency,
           {
             timeoutMs: WORKER_PREPROCESS_TIMEOUT_MS,
@@ -123,8 +148,8 @@ export async function executeIngest(
           throw new Error(`Source preprocessing failed: ${message}`)
         }
         const files = await autoIngest(
-          project.path, `${project.path}/${execution.task.sourcePath}`, state.llmConfig,
-          controller.signal, execution.task.folderContext, execution.onFileWritten,
+          project.path, `${project.path}/${source.sourcePath}`, state.llmConfig,
+          controller.signal, source.folderContext, execution.onFileWritten,
           {
             runCommit: execution.runCommit,
             traceTaskId: execution.task.id,

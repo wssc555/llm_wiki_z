@@ -5,10 +5,11 @@ import { migratePdfEngineState, normalizePdfEngineConfig } from "@/lib/pdf-engin
 import { migrateEmbeddingConfig, normalizeEmbeddingConfig } from "@/lib/embedding-config"
 import { normalizeSourceWatchConfig } from "@/lib/source-watch-config"
 import { normalizePath } from "@/lib/path-utils"
-import { clampUserConcurrency } from "@/lib/concurrency-limits"
+import { clampReviewRebuildConcurrency, clampUserConcurrency } from "@/lib/concurrency-limits"
 import {
   DEFAULT_INGEST_CONCURRENCY,
   DEFAULT_PARSING_CONCURRENCY,
+  DEFAULT_REVIEW_REBUILD_CONCURRENCY,
 } from "@/lib/concurrency-defaults"
 import { DEFAULT_ZOOM_LEVEL, clampZoomLevel } from "@/stores/zoom-store"
 
@@ -390,6 +391,7 @@ export const DEFAULT_GENERAL_CONFIG: GeneralConfig = {
   closeBehavior: "minimize",
   parsingConcurrency: DEFAULT_PARSING_CONCURRENCY,
   ingestConcurrency: DEFAULT_INGEST_CONCURRENCY,
+  reviewRebuildConcurrency: DEFAULT_REVIEW_REBUILD_CONCURRENCY,
 }
 
 export function normalizeGeneralConfig(config?: Partial<GeneralConfig> | null): GeneralConfig {
@@ -411,7 +413,16 @@ export function normalizeGeneralConfig(config?: Partial<GeneralConfig> | null): 
       config?.ingestConcurrency,
       DEFAULT_INGEST_CONCURRENCY,
     ),
+    reviewRebuildConcurrency: normalizeReviewRebuildConcurrency(config?.reviewRebuildConcurrency),
   }
+}
+
+/** NaN / missing → documented default; out-of-range → clamped 1–8. */
+function normalizeReviewRebuildConcurrency(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_REVIEW_REBUILD_CONCURRENCY
+  }
+  return clampReviewRebuildConcurrency(value)
 }
 
 /** NaN / missing → the documented default; out-of-range → clamped 1–64. */

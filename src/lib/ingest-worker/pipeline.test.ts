@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { WikiState } from "@/stores/wiki-store"
-import type { IngestTask } from "../ingest-queue-core"
+import type { QueueTask } from "../task-queue-core"
 import type { ReviewItem } from "@/stores/review-store"
 
 const mocks = vi.hoisted(() => ({
@@ -21,8 +21,9 @@ import { currentPipeline } from "./context"
 import { useReviewStore } from "./ui-effects"
 
 const state = { project: { id: "project-a", path: "/project-a" } } as WikiState
-const source: IngestTask = {
-  id: "task", projectId: "project-a", sourcePath: "raw/sources/a.md", folderContext: "",
+const source: QueueTask = {
+  id: "task", projectId: "project-a", kind: "ingest",
+  payload: { sourcePath: "raw/sources/a.md", folderContext: "" },
   status: "done", addedAt: 1, error: null, retryCount: 0,
 }
 let leaseController: AbortController

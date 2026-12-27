@@ -25,6 +25,8 @@ import {
   setupAutoSave,
   flushAndSuspendAutoSave,
   resumeAutoSave,
+  suspendAutoSave,
+  resumeReviewAutoSave,
   runWithSuspendedAutoSave,
 } from "./auto-save"
 import { useReviewStore } from "@/stores/review-store"
@@ -149,6 +151,38 @@ describe("auto-save project-switch guard", () => {
       disabledSkills: [],
     })
     expect(saveReviewItems).toHaveBeenCalled()
+  })
+
+  it("suspends only review auto-save during a rebuild and resumes it", () => {
+    setProjectPath("/proj/A")
+    resumeAutoSave()
+    useReviewStore.setState({ items: [review("a1")] })
+    vi.runAllTimers()
+    saveReviewItems.mockClear()
+
+    suspendAutoSave()
+    useReviewStore.setState({ items: [review("a2")] })
+    vi.runAllTimers()
+    expect(saveReviewItems).not.toHaveBeenCalled()
+
+    resumeReviewAutoSave()
+    useReviewStore.setState({ items: [review("a3")] })
+    vi.runAllTimers()
+    expect(saveReviewItems).toHaveBeenCalledWith("/proj/A", [review("a3")])
+  })
+
+  it("review suspension does not clear the project-switch guard", async () => {
+    setProjectPath("/proj/A")
+    await flushAndSuspendAutoSave()
+    saveReviewItems.mockClear()
+    suspendAutoSave()
+    // Unmounting the review view during a project switch resumes only the
+    // rebuild suspension; the switch guard must keep suppressing writes.
+    resumeReviewAutoSave()
+    useReviewStore.setState({ items: [] })
+    vi.runAllTimers()
+    expect(saveReviewItems).not.toHaveBeenCalled()
+    resumeAutoSave()
   })
 
   it("persists chat search preferences on flush", async () => {

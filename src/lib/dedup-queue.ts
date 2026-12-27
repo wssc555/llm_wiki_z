@@ -1,28 +1,22 @@
 /**
- * Persistent serial queue for duplicate-merge operations.
- *
- * Why a queue (and not just kicking off `executeMerge` from the click
- * handler):
- *   - Merges rewrite cross-references across the entire wiki. Two
- *     concurrent merges race on the same files, last write wins, and
- *     half the rewrites silently disappear.
- *   - LLM calls take seconds; the user wants to queue several merges
- *     and walk away. The queue must survive app close so an
- *     interrupted merge resumes on next launch.
- *
- * Mirrors `ingest-queue.ts` almost line-for-line: same lifecycle
- * (pause / restore on project switch), same persistence file shape,
- * same retry-up-to-3 policy, same registry-based path resolution so
- * a relocated project still finds its tasks.
+ * Browser facade for dedup-merge queue tasks. Execution and persistence live
+ * in the background worker's generalized task queue; this module keeps the
+ * maintenance UI's historical API by projecting the shared queue snapshot.
  */
-import { readFile, writeFile } from "@/commands/fs"
 import { useWikiStore } from "@/stores/wiki-store"
-import { normalizePath } from "@/lib/path-utils"
-import { getProjectPathById } from "@/lib/project-identity"
-import { hasUsableLlm } from "@/lib/has-usable-llm"
-import { getTaskLlmConfig } from "@/lib/llm-task-routing"
-import { executeMerge } from "@/lib/dedup-runner"
+import { groupKey } from "./dedup-keys"
 import type { DuplicateGroup } from "@/lib/dedup"
+import { parseDedupMergePayload } from "./task-payloads"
+import type { IngestCommand, QueueTaskInput } from "./ingest-worker/protocol"
+import type { QueueTask } from "./task-queue-core"
+import { randomUUID } from "./uuid"
+import { sendIngestCommand } from "./ingest-queue-commands"
+import {
+  attachQueueView, clearQueueView, getQueueSnapshot, getViewedProjectId,
+  getIngestWorkerStatus, refreshQueueView, subscribeQueueSnapshot, waitForIngestCommand,
+} from "./ingest-queue-view"
+
+export { groupKey } from "./dedup-keys"
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -39,67 +33,94 @@ export interface DedupTask {
 
 // ── State ─────────────────────────────────────────────────────────────────
 
-let queue: DedupTask[] = []
-let processing = false
-/** Pending tasks restored from disk on startup/project open. These are
- * intentionally hydrated without auto-running so opening a project does
- * not immediately spend LLM tokens on historical merge work. A fresh
- * enqueue for the same group promotes the restored task out of this set. */
-let restoredPausedTaskIds = new Set<string>()
 let currentProjectId = ""
-let currentProjectPath = ""
-let currentAbortController: AbortController | null = null
+let unsubscribe: (() => void) | undefined
+let lastStatuses = new Map<string, QueueTask["status"]>()
 
-// ── Persistence ───────────────────────────────────────────────────────────
-
-function queueFilePath(projectPath: string): string {
-  return `${normalizePath(projectPath)}/.llm-wiki/dedup-queue.json`
+function rawDedupTasks(projectId = currentProjectId): QueueTask[] {
+  if (!projectId) return []
+  return getQueueSnapshot().tasks.filter((task) =>
+    task.kind === "dedup-merge" && (!task.projectId || task.projectId === projectId),
+  )
 }
 
-async function saveQueue(projectPath: string): Promise<void> {
+function tryDedupPayload(payload: unknown) {
   try {
-    const toSave = queue.filter((t) => t.status !== "done")
-    await writeFile(queueFilePath(projectPath), JSON.stringify(toSave, null, 2))
+    return parseDedupMergePayload(payload)
   } catch {
-    // non-critical
+    return null
   }
 }
 
-async function loadQueue(
-  projectPath: string,
-  projectId: string,
-): Promise<DedupTask[]> {
-  try {
-    const raw = await readFile(queueFilePath(projectPath))
-    const tasks = JSON.parse(raw) as DedupTask[]
-    return tasks.map((t) => ({
-      ...t,
-      projectId: t.projectId ?? projectId,
-    }))
-  } catch {
-    return []
+function projectDedupTask(task: QueueTask): DedupTask | null {
+  if (task.kind !== "dedup-merge") return null
+  if (task.status === "done" || task.status === "cancelled") return null
+  const payload = tryDedupPayload(task.payload)
+  if (!payload) return null
+  return {
+    id: task.id,
+    projectId: task.projectId,
+    group: payload.group,
+    canonicalSlug: payload.canonicalSlug,
+    status: task.status,
+    addedAt: task.addedAt,
+    error: task.error,
+    retryCount: task.retryCount,
+  }
+}
+
+function detachSubscription(): void {
+  unsubscribe?.()
+  unsubscribe = undefined
+  lastStatuses = new Map()
+}
+
+function ensureSubscribed(): void {
+  if (unsubscribe) return
+  unsubscribe = subscribeQueueSnapshot((tasks) => {
+    if (!currentProjectId) return
+    const mine = tasks.filter((task) =>
+      task.kind === "dedup-merge" && (!task.projectId || task.projectId === currentProjectId),
+    )
+    const next = new Map<string, QueueTask["status"]>()
+    for (const task of mine) {
+      next.set(task.id, task.status)
+      const previous = lastStatuses.get(task.id)
+      if (
+        previous
+        && (previous === "pending" || previous === "processing")
+        && task.status === "done"
+      ) {
+        useWikiStore.getState().bumpDataVersion()
+      }
+    }
+    lastStatuses = next
+  })
+}
+
+function workerKnownOffline(projectId: string): boolean {
+  return getViewedProjectId() === projectId
+    && getIngestWorkerStatus().workerOnline === false
+}
+
+async function sendDedupCommand(command: IngestCommand, waitForReceipt: boolean): Promise<void> {
+  if (!currentProjectId) return
+  const projectId = currentProjectId
+  const receipt = await sendIngestCommand(projectId, command)
+  if (waitForReceipt && !workerKnownOffline(projectId)) {
+    await waitForIngestCommand(projectId, receipt.commandId)
+  }
+  if (getViewedProjectId() === projectId) {
+    await refreshQueueView().catch((error) => console.warn("[Dedup Queue] refresh failed", error))
   }
 }
 
 // ── Queue Operations ──────────────────────────────────────────────────────
 
-function generateId(): string {
-  return `dedup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-}
-
-/**
- * Stable key for matching a queued task to a UI card. Order-independent
- * lowercase join — same shape used by dedup-storage's canonical key.
- */
-export function groupKey(slugs: readonly string[]): string {
-  return [...slugs].map((s) => s.toLowerCase()).sort().join(",")
-}
-
 /**
  * Add a merge to the queue. The project MUST be the currently-active
- * project. Returns the new task's id. Idempotent on the same group:
- * if there's already a pending/processing/failed task for the same
- * slug-set, the existing id is returned instead of a duplicate.
+ * project. Idempotent on the same group via the engine's conflict key;
+ * re-enqueueing a restored backlog group clears its held flag.
  */
 export async function enqueueMerge(
   projectId: string,
@@ -111,93 +132,47 @@ export async function enqueueMerge(
       `enqueueMerge: project ${projectId} is not the active project (current: ${currentProjectId || "<none>"})`,
     )
   }
-
   const key = groupKey(group.slugs)
-  const existing = queue.find(
-    (t) =>
-      t.projectId === projectId &&
-      t.status !== "done" &&
-      groupKey(t.group.slugs) === key,
-  )
-  if (existing) {
-    restoredPausedTaskIds.delete(existing.id)
-    if (existing.status === "failed") {
-      existing.status = "pending"
-      existing.error = null
-      existing.retryCount = 0
-    }
-    await saveQueue(currentProjectPath)
-    processNext(currentProjectId)
-    return existing.id
-  }
-
-  const task: DedupTask = {
-    id: generateId(),
-    projectId,
-    group,
-    canonicalSlug,
-    status: "pending",
-    addedAt: Date.now(),
-    error: null,
-    retryCount: 0,
-  }
-
-  queue.push(task)
-  await saveQueue(currentProjectPath)
-  processNext(currentProjectId)
-  return task.id
+  const existing = rawDedupTasks(projectId).find((task) => {
+    if (task.status === "done") return false
+    const payload = tryDedupPayload(task.payload)
+    return payload !== null && groupKey(payload.group.slugs) === key
+  })
+  const id = existing?.id ?? `dedup-${randomUUID()}`
+  const input: QueueTaskInput = { id, kind: "dedup-merge", payload: { group, canonicalSlug } }
+  await sendDedupCommand({ type: "enqueue", tasks: [input] }, true)
+  return id
 }
 
-/**
- * Reset a failed task back to pending so it gets another shot. Clears
- * the error and resets retryCount so the user gets the full 3
- * attempts again.
- */
+/** Reset a failed/cancelled (or held restored) task so it gets another shot. */
 export async function retryTask(taskId: string): Promise<void> {
-  const task = queue.find((t) => t.id === taskId)
-  if (!task) return
-  if (task.projectId !== currentProjectId) return
-
-  restoredPausedTaskIds.delete(task.id)
-  task.status = "pending"
-  task.error = null
-  task.retryCount = 0
-  await saveQueue(currentProjectPath)
-  processNext(currentProjectId)
+  if (!currentProjectId) return
+  if (!rawDedupTasks().some((task) => task.id === taskId)) return
+  await sendDedupCommand({ type: "retry", taskIds: [taskId] }, false)
 }
 
-/** Resume merge tasks restored from disk during project open. */
+/** Release every restored pending backup task for the current project. */
 export function resumeProcessing(): void {
-  restoredPausedTaskIds.clear()
-  if (currentProjectId) processNext(currentProjectId)
+  if (!currentProjectId) return
+  void sendDedupCommand({ type: "clearHeld" }, false).catch((error) =>
+    console.error("[Dedup Queue] resume failed:", error),
+  )
 }
 
-/**
- * Cancel/delete a task. If it's currently running, abort the LLM call
- * first — the merge writes will be left where they were when the
- * abort fired. Backup snapshots already on disk are kept either way.
- */
+/** Cancel/delete a task; an in-flight merge is aborted by the engine barrier. */
 export async function cancelTask(taskId: string): Promise<void> {
-  const task = queue.find((t) => t.id === taskId)
-  if (!task) return
-  if (task.projectId !== currentProjectId) return
-
-  if (task.status === "processing") {
-    if (currentAbortController) {
-      currentAbortController.abort()
-      currentAbortController = null
-    }
-    processing = false
-  }
-
-  restoredPausedTaskIds.delete(taskId)
-  queue = queue.filter((t) => t.id !== taskId)
-  await saveQueue(currentProjectPath)
-  processNext(currentProjectId)
+  if (!currentProjectId) return
+  if (!rawDedupTasks().some((task) => task.id === taskId)) return
+  await sendDedupCommand({ type: "cancel", taskIds: [taskId] }, true)
 }
 
 export function getQueue(): readonly DedupTask[] {
-  return queue
+  const out: DedupTask[] = []
+  for (const task of rawDedupTasks()) {
+    const projected = projectDedupTask(task)
+    if (projected) out.push(projected)
+  }
+  return out
 }
 
 export function getQueueSummary(): {
@@ -207,199 +182,43 @@ export function getQueueSummary(): {
   total: number
   restoredBacklogWaiting: boolean
 } {
+  const queue = getQueue()
   return {
-    pending: queue.filter((t) => t.status === "pending").length,
-    processing: queue.filter((t) => t.status === "processing").length,
-    failed: queue.filter((t) => t.status === "failed").length,
+    pending: queue.filter((task) => task.status === "pending").length,
+    processing: queue.filter((task) => task.status === "processing").length,
+    failed: queue.filter((task) => task.status === "failed").length,
     total: queue.length,
-    restoredBacklogWaiting: queue.some((t) =>
-      t.status === "pending" && restoredPausedTaskIds.has(t.id)
+    restoredBacklogWaiting: rawDedupTasks().some((task) =>
+      task.status === "pending" && task.held === true,
     ),
   }
 }
 
-/**
- * Test-only: wipe in-memory state without touching disk. Production
- * code should always use `pauseQueue()` so pending state lands in
- * the right project's file before the slate is cleared.
- */
+/** Test-only: wipe in-memory state without touching disk or the shared view. */
 export function clearQueueState(): void {
-  if (currentAbortController) {
-    currentAbortController.abort()
-  }
-  queue = []
-  restoredPausedTaskIds.clear()
-  processing = false
+  detachSubscription()
   currentProjectId = ""
-  currentProjectPath = ""
-  currentAbortController = null
 }
 
-/**
- * Project-switch handshake: flush the active project's queue to disk
- * (reverting any in-flight task to pending so it gets re-tried on
- * resume), then clear in-memory state.
- */
+/** Project-switch handshake: detach the shared queue view for this project. */
 export async function pauseQueue(): Promise<void> {
-  if (!currentProjectId || !currentProjectPath) return
-
-  const pausedProjectPath = currentProjectPath
-
-  if (currentAbortController) {
-    currentAbortController.abort()
-    currentAbortController = null
-  }
-  processing = false
-
-  for (const task of queue) {
-    if (task.status === "processing") {
-      task.status = "pending"
-    }
-  }
-
-  await saveQueue(pausedProjectPath)
-
-  queue = []
-  restoredPausedTaskIds.clear()
+  const previous = currentProjectId
+  detachSubscription()
   currentProjectId = ""
-  currentProjectPath = ""
+  if (previous && getViewedProjectId() === previous) clearQueueView()
 }
 
 /**
- * Load a project's queue from disk. Restored pending tasks are visible
- * but do not auto-run; a fresh enqueue for the same group promotes the
- * existing task, and retryTask can also resume one explicitly.
+ * Attach the shared queue view to this project. Restored pending dedup tasks
+ * are held by the engine and wait for resumeProcessing() or a fresh enqueue.
  */
-export async function restoreQueue(
-  projectId: string,
-  projectPath: string,
-): Promise<void> {
-  const pp = normalizePath(projectPath)
-  queue = []
-  restoredPausedTaskIds.clear()
-  processing = false
-  currentAbortController = null
+export async function restoreQueue(projectId: string, _projectPath: string): Promise<void> {
+  detachSubscription()
   currentProjectId = projectId
-  currentProjectPath = pp
-
-  const saved = await loadQueue(pp, projectId)
-  if (saved.length === 0) return
-
-  const mine = saved.filter((t) => t.projectId === projectId)
-  if (mine.length !== saved.length) {
-    console.warn(
-      `[Dedup Queue] Dropped ${saved.length - mine.length} cross-project tasks during restore`,
-    )
+  const alreadyAttached = getViewedProjectId() === projectId
+  if (!alreadyAttached) await attachQueueView(projectId)
+  ensureSubscribed()
+  if (alreadyAttached) {
+    await refreshQueueView().catch((error) => console.warn("[Dedup Queue] refresh failed:", error))
   }
-
-  let restored = 0
-  for (const task of mine) {
-    if (task.status === "processing") {
-      task.status = "pending"
-      restored++
-    }
-  }
-
-  queue = mine
-  restoredPausedTaskIds = new Set(
-    queue
-      .filter((t) => t.status === "pending")
-      .map((t) => t.id),
-  )
-  await saveQueue(pp)
-
-  const pending = queue.filter((t) => t.status === "pending").length
-  const failed = queue.filter((t) => t.status === "failed").length
-  if (pending > 0 || restored > 0) {
-    console.log(
-      `[Dedup Queue] Restored: ${pending} pending paused for manual resume, ${failed} failed, ${restored} reset from interrupted`,
-    )
-  }
-}
-
-// ── Processing ────────────────────────────────────────────────────────────
-
-const MAX_RETRIES = 3
-
-async function processNext(projectId: string): Promise<void> {
-  if (processing) return
-  if (currentProjectId !== projectId) return
-
-  const next = queue.find((t) =>
-    t.projectId === projectId &&
-    t.status === "pending" &&
-    !restoredPausedTaskIds.has(t.id)
-  )
-  if (!next) return
-
-  const registryPath = await getProjectPathById(projectId)
-  const pp = registryPath ? normalizePath(registryPath) : ""
-  if (currentProjectId !== projectId) return
-
-  if (!pp) {
-    next.status = "failed"
-    next.error = "Project not found in registry (was it deleted?)"
-    await saveQueue(currentProjectPath)
-    processNext(projectId)
-    return
-  }
-
-  processing = true
-  next.status = "processing"
-  await saveQueue(pp)
-  if (currentProjectId !== projectId) return
-
-  const llmConfig = getTaskLlmConfig("ingest")
-
-  if (!hasUsableLlm(llmConfig)) {
-    next.status = "failed"
-    next.error = "LLM not configured — set API key in Settings"
-    processing = false
-    await saveQueue(pp)
-    return
-  }
-
-  console.log(
-    `[Dedup Queue] Processing: merge ${next.group.slugs.join(",")} → ${next.canonicalSlug}`,
-  )
-
-  currentAbortController = new AbortController()
-
-  try {
-    await executeMerge(pp, next.group, next.canonicalSlug, llmConfig, {
-      signal: currentAbortController.signal,
-    })
-    if (currentProjectId !== projectId) return
-
-    currentAbortController = null
-    restoredPausedTaskIds.delete(next.id)
-    queue = queue.filter((t) => t.id !== next.id)
-    await saveQueue(pp)
-    // Tell the rest of the app the wiki tree changed.
-    useWikiStore.getState().bumpDataVersion()
-
-    console.log(`[Dedup Queue] Done: ${next.group.slugs.join(",")}`)
-  } catch (err) {
-    if (currentProjectId !== projectId) return
-    currentAbortController = null
-    const message = err instanceof Error ? err.message : String(err)
-    next.retryCount++
-    next.error = message
-
-    if (next.retryCount >= MAX_RETRIES) {
-      next.status = "failed"
-      console.log(
-        `[Dedup Queue] Failed (${next.retryCount}x): ${next.group.slugs.join(",")} — ${message}`,
-      )
-    } else {
-      next.status = "pending"
-      console.log(
-        `[Dedup Queue] Error (retry ${next.retryCount}/${MAX_RETRIES}): ${next.group.slugs.join(",")} — ${message}`,
-      )
-    }
-    await saveQueue(pp)
-  }
-
-  processing = false
-  processNext(projectId)
 }

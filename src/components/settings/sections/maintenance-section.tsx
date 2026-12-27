@@ -354,13 +354,21 @@ export function MaintenanceSection() {
   )
 
   const handleCancel = useCallback(async (taskId: string) => {
-    await cancelTask(taskId)
+    try {
+      await cancelTask(taskId)
+    } catch (err) {
+      console.error("[Maintenance] dedup cancel failed:", err)
+    }
     setTasks([...getQueue()])
     setQueueSummary(getQueueSummary())
   }, [])
 
   const handleRetry = useCallback(async (taskId: string) => {
-    await retryTask(taskId)
+    try {
+      await retryTask(taskId)
+    } catch (err) {
+      console.error("[Maintenance] dedup retry failed:", err)
+    }
     setTasks([...getQueue()])
     setQueueSummary(getQueueSummary())
   }, [])

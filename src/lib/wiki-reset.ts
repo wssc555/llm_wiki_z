@@ -150,7 +150,7 @@ export async function clearProjectWikiData(
     //     Tasks with a live run are skipped by removeTasks — safe best-effort.
     if (options.dropStoppedTasks !== false) {
       const stoppedIds = getQueue()
-        .filter((task) => task.status === "failed" || task.status === "cancelled")
+        .filter((task) => task.kind === "ingest" && (task.status === "failed" || task.status === "cancelled"))
         .map((task) => task.id)
       if (stoppedIds.length > 0) {
         result.removedStoppedTasks = await removeTasks(stoppedIds)

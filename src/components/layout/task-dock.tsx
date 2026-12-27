@@ -41,6 +41,7 @@ import { inferWikiTypeFromPath, wikiTypeLabel } from "@/lib/wiki-page-types"
 import { decideActivityAutoExpand } from "@/lib/activity-auto-expand"
 import {
   canRestartSelected,
+  dedupTaskInfo,
   dockBadgeCount,
   dockTailActivity,
   ingestProgressByTitle,
@@ -48,6 +49,8 @@ import {
   rerunTitleKey,
   restartWithFeedback,
   retryCountdownSeconds,
+  reviewRebuildItemCount,
+  reviewRebuildProgress,
   showsDetailButton,
   showsRowRerun,
 } from "@/lib/task-dock-rows"
@@ -206,6 +209,10 @@ export function TaskDock() {
     [selectableTasks, selectedTaskIds],
   )
   const showRestartSelected = canRestartSelected(selectedRows)
+  const showRemoveSelected = useMemo(
+    () => queueTasks.some((task) => selectedTaskIds.has(task.id) && isRemovable(task)),
+    [queueTasks, selectedTaskIds],
+  )
   /** Task the detail panel is pinned to (undefined once it left the queue). */
   const detailTask = useMemo(
     () => (detailTaskId ? queueTasks.find((task) => task.id === detailTaskId) : undefined),
@@ -255,7 +262,7 @@ export function TaskDock() {
   const handleIngestRerun = useCallback(async (taskId: string) => {
     if (!project) return
     const task = queueTasks.find((candidate) => candidate.id === taskId)
-    if (!task) return
+    if (!task || task.kind !== "ingest") return
     if (task.status === "done") {
       const confirmed = await appDialog.confirm({
         title: t("activity.rerunDoneConfirmTitle"),
@@ -650,12 +657,14 @@ export function TaskDock() {
                       >
                         {t("activity.cancelSelected")}
                       </button>
-                      <button
-                        onClick={handleRemoveSelected}
-                        className="rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10"
-                      >
-                        {t("common.remove")}
-                      </button>
+                      {showRemoveSelected && (
+                        <button
+                          onClick={handleRemoveSelected}
+                          className="rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10"
+                        >
+                          {t("common.remove")}
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
@@ -696,7 +705,7 @@ export function TaskDock() {
                   now={nowTick}
                   selected={selectedTaskIds.has(task.id)}
                   progressDetail={
-                    task.status === "processing"
+                    task.kind === "ingest" && task.status === "processing"
                       ? ingestProgress.get(getFileName(task.sourcePath))
                       : undefined
                   }
@@ -754,10 +763,11 @@ export function TaskDock() {
   )
 }
 
-/** Stopped, and its run has already released the worker slot. */
+/** Stopped ingest row whose run has already released the worker slot. */
 function isRemovable(task: IngestTask): boolean {
-  return (task.status === "failed" || task.status === "cancelled") &&
-    !hasActiveRun(task.id)
+  return task.kind === "ingest"
+    && (task.status === "failed" || task.status === "cancelled")
+    && !hasActiveRun(task.id)
 }
 
 /** Groups written files by wiki type, preserving first-seen order. */
@@ -776,25 +786,46 @@ function groupFilesByType(
 
 function QueueDetailsTooltip({ task }: { task: IngestTask }) {
   const { t } = useTranslation()
+  const isIngest = task.kind === "ingest"
   const fileName = getFileName(task.sourcePath)
   const writtenFiles = task.writtenFiles ?? []
   const groups = groupFilesByType(writtenFiles)
+  const rebuildCount = reviewRebuildItemCount(task.payload)
+  const rebuildProgress = reviewRebuildProgress(task.result)
+  const dedupInfo = dedupTaskInfo(task.payload)
+  const title = isIngest
+    ? fileName
+    : task.kind === "review-rebuild"
+      ? t("activity.taskKinds.reviewRebuild", { count: rebuildCount })
+      : t("activity.taskKinds.dedupMerge")
 
   return (
     <Tooltip>
       <TooltipTrigger className="min-w-0 max-w-full truncate text-left font-medium hover:underline decoration-dotted underline-offset-2">
-        {fileName}
+        {title}
       </TooltipTrigger>
       <TooltipContent side="left" align="start" className="max-w-md whitespace-normal leading-relaxed">
         <div className="flex flex-col gap-1 text-left">
-          <div className="font-medium">{fileName}</div>
-          <div>
-            <span className="opacity-70">{t("activity.taskDetails.source")}: </span>
-            <span className="break-all">{task.sourcePath}</span>
-            {task.folderContext && (
-              <span className="opacity-70"> ({task.folderContext})</span>
-            )}
-          </div>
+          <div className="font-medium">{title}</div>
+          {isIngest ? (
+            <div>
+              <span className="opacity-70">{t("activity.taskDetails.source")}: </span>
+              <span className="break-all">{task.sourcePath}</span>
+              {task.folderContext && (
+                <span className="opacity-70"> ({task.folderContext})</span>
+              )}
+            </div>
+          ) : task.kind === "review-rebuild" ? (
+            rebuildProgress ? (
+              <div>{t("activity.taskKinds.rebuildProgress", rebuildProgress)}</div>
+            ) : null
+          ) : dedupInfo ? (
+            <div className="break-all">
+              <code className="font-mono">{dedupInfo.slugs.join(", ")}</code>
+              {" → "}
+              <code className="font-mono">{dedupInfo.canonicalSlug}</code>
+            </div>
+          ) : null}
           {groups.length > 0 && (
             <div>
               <div className="opacity-70">{t("activity.taskDetails.writtenFiles")}:</div>
@@ -840,7 +871,16 @@ function QueueRow({ task, now, selected, progressDetail, onSelect, onRerun, onCa
   onOpenDetail: (id: string) => void
 }) {
   const { t } = useTranslation()
-  const fileName = getFileName(task.sourcePath)
+  const isIngest = task.kind === "ingest"
+  const dedupInfo = task.kind === "dedup-merge" ? dedupTaskInfo(task.payload) : null
+  const fileName = isIngest
+    ? getFileName(task.sourcePath)
+    : task.kind === "review-rebuild"
+      ? t("activity.taskKinds.reviewRebuild", { count: reviewRebuildItemCount(task.payload) })
+      : dedupInfo
+        ? `${dedupInfo.slugs.join(", ")} → ${dedupInfo.canonicalSlug}`
+        : t("activity.taskKinds.dedupMerge")
+  const rebuildProgress = task.kind === "review-rebuild" ? reviewRebuildProgress(task.result) : null
   const isDone = task.status === "done"
   const retryInSeconds = task.status === "pending"
     ? retryCountdownSeconds(task.retryAt, now)
@@ -886,8 +926,13 @@ function QueueRow({ task, now, selected, progressDetail, onSelect, onRerun, onCa
               </span>
             )}
           </div>
-          {task.folderContext && (
+          {isIngest && task.folderContext && (
             <div className="text-[10px] text-muted-foreground/70 truncate">{task.folderContext}</div>
+          )}
+          {rebuildProgress && (
+            <div className="text-[10px] text-muted-foreground/70 truncate">
+              {t("activity.taskKinds.rebuildProgress", rebuildProgress)}
+            </div>
           )}
           {/* Live step text of the running ingest — the activity entry that
               used to show this in the dock tail is filtered out. */}
@@ -914,7 +959,7 @@ function QueueRow({ task, now, selected, progressDetail, onSelect, onRerun, onCa
           {/* Rerun is offered on finished rows only (需求 3): a queued or
               running task cannot be re-enqueued, so the greyed-out placeholder
               was dead UI. Stopped rows are restarted from the batch bar. */}
-          {showsRowRerun(task.status) && (
+          {isIngest && showsRowRerun(task.status) && (
             <button
               onClick={() => onRerun(task.id)}
               className="p-0.5 rounded text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -933,7 +978,7 @@ function QueueRow({ task, now, selected, progressDetail, onSelect, onRerun, onCa
               <Trash2 className="h-3 w-3" />
             </button>
           )}
-          {task.status === "pending" && (
+          {isIngest && task.status === "pending" && (
             <>
               <button onClick={() => onMove(task.id, "up")} className="rounded p-0.5 text-muted-foreground hover:bg-accent" title={t("activity.moveUp")}>
                 <ArrowUp className="h-3 w-3" />

@@ -173,6 +173,60 @@ export function canRestartSelected(
   return rows.length > 0 && rows.every(isRestartableRow)
 }
 
+export function reviewRebuildItemCount(payload: unknown): number {
+  if (
+    typeof payload === "object"
+    && payload !== null
+    && !Array.isArray(payload)
+    && "items" in payload
+    && Array.isArray(payload.items)
+  ) {
+    return payload.items.length
+  }
+  return 0
+}
+
+export function reviewRebuildProgress(result: unknown): { done: number; total: number } | null {
+  if (typeof result !== "object" || result === null || Array.isArray(result)) return null
+  if (
+    !("done" in result) || typeof result.done !== "number"
+    || !("total" in result) || typeof result.total !== "number"
+  ) {
+    return null
+  }
+  return { done: result.done, total: result.total }
+}
+
+export interface DedupTaskInfo {
+  slugs: string[]
+  canonicalSlug: string
+}
+
+export function dedupTaskInfo(payload: unknown): DedupTaskInfo | null {
+  if (
+    typeof payload !== "object"
+    || payload === null
+    || Array.isArray(payload)
+    || !("group" in payload)
+    || !("canonicalSlug" in payload)
+    || typeof payload.canonicalSlug !== "string"
+  ) {
+    return null
+  }
+  const group = payload.group
+  if (
+    typeof group !== "object"
+    || group === null
+    || Array.isArray(group)
+    || !("slugs" in group)
+    || !Array.isArray(group.slugs)
+  ) {
+    return null
+  }
+  const slugs = group.slugs.filter((slug): slug is string => typeof slug === "string")
+  return { slugs, canonicalSlug: payload.canonicalSlug }
+}
+
 /** Dialog message for a restart action: nothing to restart, still blocked on
  *  LLM config, or the number of rows requeued. `scope` picks the wording for
  *  "nothing restarted": a selection that has nothing restartable in it, or a

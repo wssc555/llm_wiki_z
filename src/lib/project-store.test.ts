@@ -100,10 +100,11 @@ describe("project-store custom LLM preset normalization", () => {
 })
 
 describe("project-store general config normalization", () => {
-  it("defaults the extraction concurrency knobs to 2 / 1", () => {
+  it("defaults the concurrency knobs to 2 / 1 / 3", () => {
     const normalized = __projectStoreTest.normalizeGeneralConfig({})
     expect(normalized.parsingConcurrency).toBe(2)
     expect(normalized.ingestConcurrency).toBe(1)
+    expect(normalized.reviewRebuildConcurrency).toBe(3)
   })
 
   it("clamps out-of-range values and falls back on garbage", () => {
@@ -115,6 +116,11 @@ describe("project-store general config normalization", () => {
     expect(
       __projectStoreTest.normalizeGeneralConfig({ ingestConcurrency: Number.NaN }).ingestConcurrency,
     ).toBe(1)
+    expect(__projectStoreTest.normalizeGeneralConfig({ reviewRebuildConcurrency: 99 }).reviewRebuildConcurrency).toBe(8)
+    expect(__projectStoreTest.normalizeGeneralConfig({ reviewRebuildConcurrency: 0 }).reviewRebuildConcurrency).toBe(1)
+    expect(
+      __projectStoreTest.normalizeGeneralConfig({ reviewRebuildConcurrency: Number.NaN }).reviewRebuildConcurrency,
+    ).toBe(3)
   })
 
   it("keeps the concurrency fields through the whitelist projection", () => {
@@ -125,12 +131,14 @@ describe("project-store general config normalization", () => {
       closeBehavior: "exit",
       parsingConcurrency: 6,
       ingestConcurrency: 3,
+      reviewRebuildConcurrency: 5,
     })
     expect(normalized).toEqual({
       autostart: true,
       closeBehavior: "exit",
       parsingConcurrency: 6,
       ingestConcurrency: 3,
+      reviewRebuildConcurrency: 5,
     })
   })
 })

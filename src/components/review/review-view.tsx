@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { queueResearch, queueResearchBatch } from "@/lib/deep-research"
 import {
   AlertTriangle,
@@ -11,6 +11,7 @@ import {
   RefreshCw,
   X,
   Check,
+  Clock,
   Trash2,
   RotateCcw,
 } from "lucide-react"
@@ -25,8 +26,14 @@ import {
 } from "@/components/ui/dialog"
 import { useReviewStore, type ReviewItem } from "@/stores/review-store"
 import { useWikiStore } from "@/stores/wiki-store"
-import { getTaskLlmConfig } from "@/lib/llm-task-routing"
-import { applyReviewRebuild, runReviewRebuild, type ReviewRebuildOutcome } from "@/lib/review-rebuild"
+import {
+  isReviewRebuildTaskResult,
+  type ReviewRebuildSnapshotItem,
+  type ReviewRebuildTaskResult,
+} from "@/lib/task-payloads"
+import {
+  cancelTasks, enqueueReviewRebuild, getQueue, subscribeIngestQueue, type IngestTask,
+} from "@/lib/ingest-queue"
 import { writeFile, readFile, deleteFile, fileExists } from "@/commands/fs"
 import { normalizePath } from "@/lib/path-utils"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
@@ -38,6 +45,32 @@ import { useTranslation } from "react-i18next"
 import { useAppDialog } from "@/stores/app-dialog-store"
 import { useResearchStore } from "@/stores/research-store"
 import { reviewResearchQueries, reviewResearchTopic, selectedResearchReviews } from "@/lib/review-batch-research"
+
+/** Completed rebuild task ids already surfaced (summary / error / refresh). */
+const handledRebuildTaskIds = new Set<string>()
+
+function rebuildProgressOf(task: IngestTask): {
+  phase: "queued" | "rules" | "llm"
+  done: number
+  total: number
+} {
+  if (task.status === "pending") return { phase: "queued", done: 0, total: 0 }
+  const result = task.result
+  if (
+    typeof result === "object"
+    && result !== null
+    && !Array.isArray(result)
+    && "phase" in result
+    && (result.phase === "rules" || result.phase === "llm")
+    && "done" in result
+    && typeof result.done === "number"
+    && "total" in result
+    && typeof result.total === "number"
+  ) {
+    return { phase: result.phase, done: result.done, total: result.total }
+  }
+  return { phase: "rules", done: 0, total: 0 }
+}
 
 const typeConfig: Record<ReviewItem["type"], { icon: typeof AlertTriangle; color: string }> = {
   contradiction: { icon: AlertTriangle, color: "text-amber-500" },
@@ -61,16 +94,21 @@ export function ReviewView() {
   const [workingReviewIds, setWorkingReviewIds] = useState<Set<string>>(() => new Set())
   const [reviewErrors, setReviewErrors] = useState<Record<string, string>>({})
   const researchTasks = useResearchStore((s) => s.tasks)
-  const [rebuildProgress, setRebuildProgress] = useState<
-    { phase: "rules" | "llm"; done: number; total: number } | null
-  >(null)
-  const [rebuildSummary, setRebuildSummary] = useState<ReviewRebuildOutcome | null>(null)
-  const rebuildAbortRef = useRef<AbortController | null>(null)
+  const [queueTasks, setQueueTasks] = useState<IngestTask[]>(() => [...getQueue()])
+  const [rebuildSummary, setRebuildSummary] = useState<ReviewRebuildTaskResult | null>(null)
 
-  // Leaving the review page must cancel an in-flight rebuild: the progress
-  // bar and its cancel button disappear with the component, so the abort
-  // controller would otherwise be unreachable while LLM calls keep running.
-  useEffect(() => () => rebuildAbortRef.current?.abort(), [])
+  useEffect(() => subscribeIngestQueue((tasks) => setQueueTasks([...tasks])), [])
+
+  const rebuildTasks = useMemo(
+    () => queueTasks.filter((task) => task.kind === "review-rebuild"),
+    [queueTasks],
+  )
+  const activeRebuildTask = useMemo(
+    () => rebuildTasks.find((task) => task.status === "pending" || task.status === "processing"),
+    [rebuildTasks],
+  )
+  const rebuildActive = activeRebuildTask !== undefined
+  const rebuildProgress = activeRebuildTask ? rebuildProgressOf(activeRebuildTask) : null
 
   const setReviewWorking = useCallback((id: string, working: boolean) => {
     setWorkingReviewIds((current) => {
@@ -95,7 +133,7 @@ export function ReviewView() {
   // a manual edit of review.json — would otherwise stay invisible until
   // the project is reopened.
   const handleRefresh = useCallback(async () => {
-    if (!project || refreshing) return
+    if (!project) return
     setRefreshing(true)
     try {
       const { loadReviewItems } = await import("@/lib/persist")
@@ -107,52 +145,50 @@ export function ReviewView() {
     } finally {
       setRefreshing(false)
     }
-  }, [project, refreshing, setItems])
+  }, [project, setItems])
 
-  const handleRebuildAll = useCallback(async () => {
-    if (!project || rebuildProgress) return
-    const confirmed = await appDialog.confirm({
-      message: t("review.rebuild.confirm"),
-      variant: "destructive",
-    })
-    if (!confirmed) return
+  // Surface terminal rebuild outcomes once and show the summary for
+  // done/cancelled runs. The reload of disk state plus the auto-save
+  // suspension/resume live in the review-rebuild gate module, which covers the
+  // task's whole lifetime — not just while this view is mounted.
+  useEffect(() => {
+    for (const task of rebuildTasks) {
+      if (task.status === "pending" || task.status === "processing") {
+        // Retry reuses the same task id; let its next terminal state surface again.
+        handledRebuildTaskIds.delete(task.id)
+        continue
+      }
+      if (handledRebuildTaskIds.has(task.id)) continue
+      if (task.status === "failed") {
+        handledRebuildTaskIds.add(task.id)
+        void appDialog.alert({
+          message: t("review.rebuild.failed", { error: task.error ?? "" }),
+        })
+        continue
+      }
+      const result = isReviewRebuildTaskResult(task.result) ? task.result : null
+      // Selection references processed rows; drop it either way. A cancelled
+      // task whose final result never landed (worker died) gets no summary.
+      handledRebuildTaskIds.add(task.id)
+      setSelectedReviewIds(new Set())
+      if (result) setRebuildSummary(result)
+    }
+  }, [appDialog, rebuildTasks, setSelectedReviewIds, t])
 
-    const projectPath = project.path
-    const controller = new AbortController()
-    rebuildAbortRef.current = controller
-    setRebuildProgress({ phase: "rules", done: 0, total: 0 })
-    try {
-      const outcome = await runReviewRebuild({
-        projectPath,
-        llmConfig: getTaskLlmConfig("ingest"),
-        items: useReviewStore.getState().items,
-        signal: controller.signal,
-        onProgress: (done, total) => {
-          setRebuildProgress({ phase: "llm", done, total })
-        },
-      })
-      const currentPath = useWikiStore.getState().project?.path
-      if (!currentPath || normalizePath(currentPath) !== normalizePath(projectPath)) return
-      setItems(applyReviewRebuild(useReviewStore.getState().items, outcome))
-      setRebuildSummary(outcome)
-    } catch (error) {
-      console.error("Failed to rebuild review items:", error)
-      await appDialog.alert({
+  const handleCancelRebuild = useCallback(() => {
+    if (!activeRebuildTask) return
+    void cancelTasks([activeRebuildTask.id]).catch((error) => {
+      console.error("Failed to cancel review rebuild:", error)
+      void appDialog.alert({
         message: t("review.rebuild.failed", {
           error: error instanceof Error ? error.message : String(error),
         }),
       })
-    } finally {
-      rebuildAbortRef.current = null
-      setRebuildProgress(null)
-    }
-  }, [appDialog, project, rebuildProgress, setItems, t])
-
-  const handleCancelRebuild = useCallback(() => {
-    rebuildAbortRef.current?.abort()
-  }, [])
+    })
+  }, [activeRebuildTask, appDialog, t])
 
   const handleResolve = useCallback(async (id: string, action: string) => {
+    if (rebuildActive) return
     const pp = project ? normalizePath(project.path) : ""
     const item = items.find((i) => i.id === id)
     // Deep Research — must be checked FIRST before any fuzzy matching
@@ -378,7 +414,7 @@ export function ReviewView() {
     } else {
       resolveItem(id, action)
     }
-  }, [appDialog, project, items, resolveItem, setReviewError, setReviewWorking, t])
+  }, [appDialog, project, items, rebuildActive, resolveItem, setReviewError, setReviewWorking, t])
 
   const pending = items.filter((i) => !i.resolved)
   const resolved = items.filter((i) => i.resolved)
@@ -455,6 +491,35 @@ export function ReviewView() {
     setSelectedReviewIds((current) => new Set([...current].filter((id) => !queuedIds.has(id))))
   }, [appDialog, items, project, selectedReviewIds, t])
 
+  const handleBatchRebuild = useCallback(async () => {
+    if (!project || rebuildActive || selectedPendingIds.length === 0) return
+    const items = pending
+      .filter((item) => selectedPendingIds.includes(item.id))
+      .map((item): ReviewRebuildSnapshotItem => ({
+        id: item.id,
+        type: item.type,
+        title: item.title,
+        description: item.description,
+        ...(item.affectedPages ? { affectedPages: [...item.affectedPages] } : {}),
+      }))
+    const confirmed = await appDialog.confirm({
+      message: t("review.rebuild.confirm", { count: items.length }),
+      variant: "destructive",
+    })
+    if (!confirmed) return
+    try {
+      await enqueueReviewRebuild(project.id, items)
+      setSelectedReviewIds(new Set())
+    } catch (error) {
+      console.error("Failed to enqueue review rebuild:", error)
+      await appDialog.alert({
+        message: t("review.rebuild.failed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      })
+    }
+  }, [appDialog, pending, project, rebuildActive, selectedPendingIds, t])
+
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center justify-between border-b px-4 py-3">
@@ -470,19 +535,6 @@ export function ReviewView() {
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => void handleRebuildAll()}
-            disabled={!project || pending.length === 0 || rebuildProgress !== null}
-            className="text-xs"
-            title={t("review.rebuild.hint")}
-          >
-            {rebuildProgress
-              ? <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-              : <RefreshCw className="mr-1 h-3 w-3" />}
-            {t("review.rebuild.button")}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
             onClick={handleRefresh}
             disabled={refreshing}
             className="text-xs"
@@ -492,7 +544,14 @@ export function ReviewView() {
             {t("review.refresh", "Refresh")}
           </Button>
           {resolved.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={clearResolved} className="text-xs">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={clearResolved}
+              disabled={rebuildActive}
+              className="text-xs"
+              title={rebuildActive ? t("review.rebuild.inProgressHint") : undefined}
+            >
               <Trash2 className="mr-1 h-3 w-3" />
               {t("review.clearResolved")}
             </Button>
@@ -502,7 +561,12 @@ export function ReviewView() {
 
       {rebuildProgress && (
         <div className="flex items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs text-muted-foreground">
-          {rebuildProgress.phase === "rules" ? (
+          {rebuildProgress.phase === "queued" ? (
+            <span className="flex flex-1 items-center gap-1.5">
+              <Clock className="h-3 w-3" />
+              {t("review.rebuild.queued")}
+            </span>
+          ) : rebuildProgress.phase === "rules" ? (
             <span className="flex-1">{t("review.rebuild.runningRules")}</span>
           ) : (
             <span className="flex flex-1 items-center gap-1.5">
@@ -542,8 +606,20 @@ export function ReviewView() {
             variant="outline"
             size="sm"
             className="h-7 text-xs"
-            disabled={batchResearchItems.length === 0}
-            onClick={handleBatchResearch}
+            disabled={selectedPendingIds.length === 0 || rebuildActive}
+            title={rebuildActive ? t("review.rebuild.inProgressHint") : t("review.rebuild.hint")}
+            onClick={() => void handleBatchRebuild()}
+          >
+            <RefreshCw className="mr-1 h-3 w-3" />
+            {t("review.rebuild.button")}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs"
+            disabled={batchResearchItems.length === 0 || rebuildActive}
+            title={rebuildActive ? t("review.rebuild.inProgressHint") : undefined}
+            onClick={() => void handleBatchResearch()}
           >
             {t("review.researchSelected", { count: batchResearchItems.length })}
           </Button>
@@ -551,7 +627,8 @@ export function ReviewView() {
             variant="outline"
             size="sm"
             className="h-7 text-xs"
-            disabled={selectedPendingIds.length === 0}
+            disabled={selectedPendingIds.length === 0 || rebuildActive}
+            title={rebuildActive ? t("review.rebuild.inProgressHint") : undefined}
             onClick={handleBatchResolve}
           >
             {t("review.markSelectedResolved")}
@@ -560,7 +637,8 @@ export function ReviewView() {
             variant="outline"
             size="sm"
             className="h-7 text-xs text-destructive hover:text-destructive"
-            disabled={selectedPendingIds.length === 0}
+            disabled={selectedPendingIds.length === 0 || rebuildActive}
+            title={rebuildActive ? t("review.rebuild.inProgressHint") : undefined}
             onClick={handleBatchDismiss}
           >
             {t("review.dismissSelected")}
@@ -586,6 +664,7 @@ export function ReviewView() {
                 onSelectedChange={setReviewSelected}
                 working={workingReviewIds.has(item.id)}
                 error={reviewErrors[item.id]}
+                actionsDisabled={rebuildActive}
               />
             ))}
             {resolved.length > 0 && pending.length > 0 && (
@@ -603,6 +682,7 @@ export function ReviewView() {
                 onSelectedChange={setReviewSelected}
                 working={workingReviewIds.has(item.id)}
                 error={reviewErrors[item.id]}
+                actionsDisabled={rebuildActive}
               />
             ))}
           </div>
@@ -620,7 +700,7 @@ export function ReviewView() {
             <DialogTitle>{t("review.rebuild.summaryTitle")}</DialogTitle>
             <DialogDescription>{t("review.rebuild.summaryDescription")}</DialogDescription>
           </DialogHeader>
-          {rebuildSummary && (
+          {rebuildSummary?.counts && (
             <div className="space-y-3 text-xs">
               <div className="rounded-md border bg-muted/30 px-3 py-2 tabular-nums">
                 {t("review.rebuild.summaryCounts", {
@@ -643,7 +723,7 @@ export function ReviewView() {
               {rebuildSummary.cancelled && (
                 <p className="text-muted-foreground">{t("review.rebuild.cancelled")}</p>
               )}
-              {rebuildSummary.failures.length > 0 && (
+              {rebuildSummary.failures && rebuildSummary.failures.length > 0 && (
                 <div className="space-y-1">
                   <div className="font-medium text-destructive">
                     {t("review.rebuild.failuresTitle", { count: rebuildSummary.failures.length })}
@@ -679,6 +759,7 @@ function ReviewCard({
   onSelectedChange,
   working,
   error,
+  actionsDisabled,
 }: {
   item: ReviewItem
   onResolve: (id: string, action: string) => void
@@ -687,6 +768,7 @@ function ReviewCard({
   onSelectedChange: (id: string, selected: boolean) => void
   working: boolean
   error?: string
+  actionsDisabled?: boolean
 }) {
   const { t } = useTranslation()
   const config = typeConfig[item.type]
@@ -729,7 +811,9 @@ function ReviewCard({
         </div>
         <button
           onClick={() => onDismiss(item.id)}
-          className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted"
+          disabled={actionsDisabled}
+          title={actionsDisabled ? t("review.rebuild.inProgressHint") : undefined}
+          className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -761,7 +845,8 @@ function ReviewCard({
               variant="default"
               size="sm"
               className="h-7 text-xs gap-1"
-              disabled={researchRunning || working}
+              disabled={researchRunning || working || actionsDisabled}
+              title={actionsDisabled ? t("review.rebuild.inProgressHint") : undefined}
               onClick={() => onResolve(item.id, "__deep_research__")}
             >
               🔍 {t("research.title")}
@@ -773,7 +858,8 @@ function ReviewCard({
               variant="outline"
               size="sm"
               className="h-7 text-xs"
-              disabled={researchRunning || working}
+              disabled={researchRunning || working || actionsDisabled}
+              title={actionsDisabled ? t("review.rebuild.inProgressHint") : undefined}
               onClick={() => onResolve(item.id, opt.action)}
             >
               {opt.label}

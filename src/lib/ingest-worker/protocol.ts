@@ -3,14 +3,16 @@
  * headless Node ingest worker (see docs/plans/2026-12-22-background-ingest-worker-design.md §4.3–4.4).
  */
 
-export interface IngestTaskInput {
+export type TaskKind = "ingest" | "review-rebuild" | "dedup-merge"
+
+export interface QueueTaskInput {
   id?: string
-  sourcePath: string
-  folderContext?: string | null
+  kind: TaskKind
+  payload: unknown
 }
 
 export type IngestCommand =
-  | { type: "enqueue"; tasks: IngestTaskInput[] }
+  | { type: "enqueue"; tasks: QueueTaskInput[] }
   | { type: "cancel"; taskIds: string[] }
   | { type: "cancelAll" }
   | { type: "retry"; taskIds: string[] }
@@ -19,6 +21,7 @@ export type IngestCommand =
   | { type: "move"; taskId: string; toIndex: number }
   | { type: "remove"; taskIds: string[] }
   | { type: "clearCompleted" }
+  | { type: "clearHeld" }
   | { type: "pause" }
   | { type: "resume" }
   | { type: "setLimit"; n: number }

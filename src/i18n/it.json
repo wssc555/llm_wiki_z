@@ -510,9 +510,11 @@
     "resolvedDivider": "— Risolti —",
     "actionFailed": "L'azione non è riuscita e resta in sospeso. Puoi riprovare: {{error}}",
     "rebuild": {
-      "button": "Ricostruisci tutto",
-      "hint": "Ricontrolla le voci in sospeso con regole e LLM",
-      "confirm": "Ricostruire le voci di revisione in sospeso? Prima le regole eliminano le voci obsolete, poi l'LLM esamina le restanti; le voci possono essere eliminate o aggiornate nella descrizione. Se è in corso un'importazione, è meglio attendere.",
+      "button": "Ricostruisci selezionate",
+      "hint": "Ricontrolla le voci selezionate con regole e LLM",
+      "confirm": "Ricostruire le {{count}} voci selezionate? Prima le regole eliminano quelle obsolete, poi l'LLM esamina le restanti; le voci possono essere eliminate o aggiornate nella descrizione. Se è in corso un'importazione, è meglio attendere.",
+      "queued": "In coda — in attesa del worker",
+      "inProgressHint": "Ricostruzione in corso",
       "runningRules": "Controllo delle voci con le regole…",
       "runningLlm": "Revisione LLM {{done}} / {{total}}",
       "cancel": "Annulla",
@@ -583,6 +585,8 @@
         "parsingConcurrencyDescription": "Analizza fino a questo numero di documenti importati alla volta. Per sicurezza l'analisi dei PDF resta serializzata internamente.",
         "ingestConcurrency": "Attività di importazione simultanee",
         "ingestConcurrencyDescription": "Prepara questo numero di fonti in parallelo. Le scritture nel wiki restano ordinate. Valori superiori usano più capacità del modello e memoria.",
+        "reviewRebuildConcurrency": "Concorrenza ricostruzione revisioni",
+        "reviewRebuildConcurrencyDescription": "Quante voci di revisione l'LLM controlla contemporaneamente in un'attività di ricostruzione (1–8). Le modifiche valgono dal prossimo task.",
         "concurrencyHint": "La concorrenza si applica subito, senza salvare. L'importazione agisce immediatamente sulla coda in esecuzione; l'analisi dei documenti vale dal lotto successivo e non interrompe le attività in corso."
       },
       "skills": {
@@ -1284,6 +1288,11 @@
       "failed": "Non riuscita",
       "cancelled": "Annullata"
     },
+    "taskKinds": {
+      "reviewRebuild": "Ricostruzione revisioni ({{count}} voci)",
+      "rebuildProgress": "{{done}} / {{total}} esaminate",
+      "dedupMerge": "Unione duplicati"
+    },
     "taskDetails": {
       "title": "Dettagli attività",
       "source": "Origine",
@@ -1464,6 +1473,17 @@
     "requestsLegend": "Richieste",
     "trendEmpty": "Nessuna richiesta completata in questo intervallo",
     "trendLoadFailed": "Caricamento andamento non riuscito",
+    "trend24h": "Ultime 24 ore",
+    "trend3d": "Ultimi 3 giorni",
+    "trend7d": "Ultimi 7 giorni",
+    "trendStart": "Inizio",
+    "trendEnd": "Fine",
+    "trendApply": "Applica",
+    "trendRangeRequired": "Inserisci sia l'inizio sia la fine",
+    "trendDateInvalid": "Data o ora non valida, incluso un orario ambiguo per l'ora legale",
+    "trendRangeInvalid": "L'inizio deve precedere la fine",
+    "trendRangeTooLong": "L'intervallo non può superare 366 giorni",
+    "trendRangeTooManyBuckets": "L'intervallo genera troppi bucket",
     "streamBadge": "Stream",
     "nonStreamBadge": "Non-stream",
     "totalRequests": "Richieste totali",

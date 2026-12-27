@@ -270,7 +270,7 @@ export function SourcesView() {
       statuses.set(`${pp}/raw/sources/${normalizePath(identity)}`, "ingested")
     }
     for (const task of queueSnapshot) {
-      if (task.projectId !== project.id || task.status === "done") continue
+      if (task.kind !== "ingest" || task.projectId !== project.id || task.status === "done") continue
       const path = normalizePath(task.sourcePath)
       statuses.set(path.startsWith("/") || /^[A-Za-z]:\//.test(path) ? path : `${pp}/${path}`, task.status)
     }
@@ -1114,7 +1114,7 @@ async function cancelQueuedSourcesForPaths(
   const pp = normalizePath(projectPath)
   const wanted = new Set(paths.map((path) => normalizePath(path)))
   const ids = getQueue()
-    .filter((task) => task.projectId === projectId)
+    .filter((task) => task.kind === "ingest" && task.projectId === projectId)
     .filter((task) => task.status === "pending" || task.status === "processing")
     .filter((task) => {
       const queued = normalizePath(task.sourcePath)

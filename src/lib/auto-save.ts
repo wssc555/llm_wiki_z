@@ -15,6 +15,10 @@ let chatTimer: ReturnType<typeof setTimeout> | null = null
 // review / deep-research items. The switch flow flushes real data to disk via
 // flushAndSuspendAutoSave() first, then resumes once the new project loads.
 let suspended = false
+// Review-rebuild window: pause only the review store's auto-save without
+// clearing the project-switch guard (`suspended`), so an unmount during a
+// project switch can resume review saving without un-suspending everything.
+let reviewSuspended = false
 
 function clearTimers(): void {
   if (reviewTimer) { clearTimeout(reviewTimer); reviewTimer = null }
@@ -54,6 +58,18 @@ export async function flushAndSuspendAutoSave(): Promise<void> {
 
 export function resumeAutoSave(): void {
   suspended = false
+  reviewSuspended = false
+}
+
+/** Suspend review auto-save while a background review rebuild writes review.json. */
+export function suspendAutoSave(): void {
+  reviewSuspended = true
+  if (reviewTimer) { clearTimeout(reviewTimer); reviewTimer = null }
+}
+
+/** Resume only the review rebuild suspension (safe during project switches). */
+export function resumeReviewAutoSave(): void {
+  reviewSuspended = false
 }
 
 /**
@@ -83,10 +99,11 @@ export async function runWithSuspendedAutoSave<T>(
 export function setupAutoSave(): void {
   // Auto-save review items (debounced 1s)
   useReviewStore.subscribe((state) => {
-    if (suspended) return
+    if (suspended || reviewSuspended) return
     const projectPath = useWikiStore.getState().project?.path
     if (reviewTimer) clearTimeout(reviewTimer)
     reviewTimer = setTimeout(() => {
+      if (suspended || reviewSuspended) return
       if (projectPath) {
         saveReviewItems(projectPath, state.items).catch(() => {})
       }

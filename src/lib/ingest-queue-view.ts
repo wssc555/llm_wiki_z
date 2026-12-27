@@ -1,12 +1,13 @@
 import { listen } from "./transport"
 import { fetchIngestResource } from "./ingest-queue-commands"
 import { getBackendConnectionSnapshot } from "./backend-connection"
-import type { IngestTask } from "./ingest-queue"
+import type { QueueTask } from "./task-queue-core"
 import { useTaskTraceStore, replayIngestTraceEvent } from "@/stores/task-trace-store"
 
 export interface QueueSnapshot {
+  version?: number
   revision: number
-  tasks: IngestTask[]
+  tasks: QueueTask[]
   paused?: boolean
   userPaused?: boolean
   blockedOnLlmConfig?: boolean
@@ -36,7 +37,7 @@ let status: IngestWorkerStatus = {}
 let timer: ReturnType<typeof setTimeout> | undefined
 let unlisteners: Array<() => void> = []
 let refreshInFlight: Promise<void> | undefined
-const listeners = new Set<(tasks: readonly IngestTask[]) => void>()
+const listeners = new Set<(tasks: readonly QueueTask[]) => void>()
 
 function notify(): void {
   for (const listener of listeners) {
@@ -49,14 +50,14 @@ export function getQueueSnapshot(): QueueSnapshot { return snapshot }
 export function getIngestWorkerStatus(): IngestWorkerStatus { return status }
 export function getViewedProjectId(): string | null { return projectId }
 
-export function subscribeQueueSnapshot(listener: (tasks: readonly IngestTask[]) => void): () => void {
+export function subscribeQueueSnapshot(listener: (tasks: readonly QueueTask[]) => void): () => void {
   listeners.add(listener)
   listener(snapshot.tasks.map((task) => ({ ...task })))
   return () => { listeners.delete(listener) }
 }
 
 export async function readQueueSnapshot(id: string): Promise<QueueSnapshot> {
-  const result = await fetchIngestResource<{ queue: QueueSnapshot | IngestTask[] }>(id, "queue")
+  const result = await fetchIngestResource<{ queue: QueueSnapshot | QueueTask[] }>(id, "queue")
   const value = result.queue
   if (Array.isArray(value)) return { revision: 0, tasks: value }
   return { ...value, revision: value.revision ?? 0, tasks: value.tasks ?? [] }
@@ -198,9 +199,9 @@ function scheduleNextRefresh(): void {
 
 export class IngestCommandPendingError extends Error {
   readonly commandId: string
-  readonly pendingTasks: readonly IngestTask[]
+  readonly pendingTasks: readonly QueueTask[]
 
-  constructor(commandId: string, pendingTasks: readonly IngestTask[] = []) {
+  constructor(commandId: string, pendingTasks: readonly QueueTask[] = []) {
     super(
       `The ingest command was accepted (${commandId}), but the ingest worker has not `
       + "applied the command; background work may still be active",

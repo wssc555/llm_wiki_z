@@ -510,9 +510,11 @@
     "resolvedDivider": "— Resolved —",
     "actionFailed": "The action failed and remains pending. You can retry: {{error}}",
     "rebuild": {
-      "button": "Rebuild all",
-      "hint": "Re-check pending items with rules and the LLM",
-      "confirm": "Rebuild pending review items? Rules run first to drop stale items, then the LLM reviews the rest; items may be deleted or have their descriptions updated. If an ingest is running, consider waiting until it finishes.",
+      "button": "Rebuild selected",
+      "hint": "Re-check selected pending items with rules and the LLM",
+      "confirm": "Rebuild {{count}} selected pending review items? Rules run first to drop stale items, then the LLM reviews the rest; items may be deleted or have their descriptions updated. If an ingest is running, consider waiting until it finishes.",
+      "queued": "Queued — waiting for the worker",
+      "inProgressHint": "Review rebuild in progress",
       "runningRules": "Checking items against rules…",
       "runningLlm": "LLM review {{done}} / {{total}}",
       "cancel": "Cancel",
@@ -583,6 +585,8 @@
         "parsingConcurrencyDescription": "Parse up to this many imported documents at once before enqueueing (does not increase the number of concurrently running tasks). PDF parsing remains internally serialized for safety.",
         "ingestConcurrency": "Concurrent ingest tasks (parallel running tasks)",
         "ingestConcurrencyDescription": "How many ingest tasks run at the same time in the task queue — i.e. how many tasks spin simultaneously. Wiki writes remain ordered. Higher values use more LLM capacity and memory.",
+        "reviewRebuildConcurrency": "Review rebuild concurrency",
+        "reviewRebuildConcurrencyDescription": "How many review items the LLM checks at the same time inside one bulk rebuild task (1–8). Changes apply from the next task.",
         "concurrencyHint": "Concurrency applies immediately — no Save needed. Ingest concurrency takes effect on the running queue at once; document parsing concurrency applies from the next parse batch and never interrupts running tasks."
       },
       "skills": {
@@ -1284,6 +1288,11 @@
       "failed": "Failed",
       "cancelled": "Cancelled"
     },
+    "taskKinds": {
+      "reviewRebuild": "Review rebuild ({{count}} items)",
+      "rebuildProgress": "{{done}} / {{total}} reviewed",
+      "dedupMerge": "Dedup merge"
+    },
     "taskDetails": {
       "title": "Task details",
       "source": "Source",
@@ -1464,6 +1473,17 @@
     "requestsLegend": "Requests",
     "trendEmpty": "No completed requests in this range",
     "trendLoadFailed": "Failed to load trend",
+    "trend24h": "Last 24 hours",
+    "trend3d": "Last 3 days",
+    "trend7d": "Last 7 days",
+    "trendStart": "Start",
+    "trendEnd": "End",
+    "trendApply": "Apply",
+    "trendRangeRequired": "Enter both start and end times",
+    "trendDateInvalid": "Invalid date or time, including an ambiguous daylight-saving time",
+    "trendRangeInvalid": "Start time must be before end time",
+    "trendRangeTooLong": "The time range cannot exceed 366 days",
+    "trendRangeTooManyBuckets": "The time range produces too many buckets",
     "streamBadge": "Stream",
     "nonStreamBadge": "Non-stream",
     "totalRequests": "Total Requests",

@@ -2,13 +2,23 @@ import { randomUUID } from "node:crypto"
 import { resolve, relative, isAbsolute } from "node:path"
 import { IngestCommitCoordinator } from "./ingest-commit-coordinator"
 import { isLlmBlockedError } from "./ingest-llm-banner"
-import type { IngestCommand, InboxCommandRecord } from "./ingest-worker/protocol"
+import { groupKey } from "./dedup-keys"
+import {
+  validateDedupMergePayload,
+  validateReviewRebuildPayload,
+  type DedupMergePayload,
+  type IngestPayload,
+} from "./task-payloads"
+import type { IngestCommand, InboxCommandRecord, QueueTaskInput, TaskKind } from "./ingest-worker/protocol"
 
-export interface IngestTask {
+export type { TaskKind } from "./ingest-worker/protocol"
+
+export interface QueueTask {
   id: string
   projectId: string
-  sourcePath: string
-  folderContext: string
+  kind: TaskKind
+  /** Validated per-kind payload; persisted verbatim in the snapshot. */
+  payload: unknown
   status: "pending" | "processing" | "done" | "failed" | "cancelled"
   addedAt: number
   error: string | null
@@ -16,16 +26,20 @@ export interface IngestTask {
   /** Consecutive lease-busy requeues; never consumes `retryCount`. */
   transientFails?: number
   retryAt?: number
-  writtenFiles?: string[]
+  /** Per-kind result data (ingest: written file paths; rebuild: counts/failures). */
+  result?: unknown
   completedAt?: number
+  /** Restored dedup-merge backlog stays queued until explicitly released. */
+  held?: boolean
+  /** Legacy ingest cleanup intent; removed once the cleanup checkpoint lands. */
   needsCleanup?: boolean
 }
 
 export interface QueueSnapshot {
-  version: 1
+  version: 2
   revision: number
   projectId: string
-  tasks: IngestTask[]
+  tasks: QueueTask[]
   paused: boolean
   userPaused: boolean
   blockedOnLlmConfig: boolean
@@ -33,20 +47,40 @@ export interface QueueSnapshot {
   appliedCommandIds: string[]
 }
 
-export interface IngestExecution {
-  task: IngestTask
+export interface TaskExecution {
+  task: QueueTask
   signal: AbortSignal
-  onFileWritten: (path: string) => void
-  onCleanupComplete: () => Promise<void>
-  runCommit: <T>(operation: () => Promise<T>) => Promise<T>
+  /** Persist an intermediate/final result and publish it to the queue view. */
+  onResult: (result: unknown) => Promise<void>
+  /** Ingest-only checkpoint after the legacy derived-data cleanup completes. */
+  onCleanupComplete?: () => Promise<void>
+  /** Ingest-only coordinated wiki commit turn. */
+  runCommit?: <T>(operation: () => Promise<T>) => Promise<T>
 }
 
-export interface IngestQueueDependencies {
+export interface TaskKindHandler {
+  /** Validate an enqueue payload; a failure rejects the whole batch. */
+  validate(payload: unknown): void
+  /** Optional canonicalization applied before storage (e.g. ingest path normalization). */
+  normalize?(payload: unknown): unknown
+  /** Scheduling mutex + enqueue idempotency key. */
+  conflictKey(payload: unknown): string
+  /** Ingest allows one queued rerun behind a processing task with the same key. */
+  queueWhileRunning?: boolean
+}
+
+export type TaskExecutor = (execution: TaskExecution) => Promise<unknown>
+
+export interface TaskQueueDependencies {
   persist: (snapshot: QueueSnapshot) => Promise<void>
-  execute: (execution: IngestExecution) => Promise<string[]>
+  /** Executor registry keyed by task kind. */
+  executors: Partial<Record<TaskKind, TaskExecutor>>
+  /** Kind registry; defaults to the built-in handlers for this project. */
+  handlers?: Record<TaskKind, TaskKindHandler>
   /** Refresh configuration and check credentials immediately before dispatch. */
   canExecute: () => Promise<boolean>
-  cleanup?: (task: IngestTask, signal: AbortSignal) => Promise<void>
+  /** Ingest-only cleanup before a completed row is rerun. */
+  cleanup?: (task: QueueTask, signal: AbortSignal) => Promise<void>
   onDrain?: (signal: AbortSignal) => Promise<void>
   publish?: (snapshot: QueueSnapshot) => void
   onError?: (error: unknown) => void
@@ -73,16 +107,81 @@ function clampLimit(limit: number): number {
   return Number.isFinite(limit) ? Math.max(1, Math.min(8, Math.floor(limit))) : 1
 }
 
+const TASK_KINDS: Record<string, true> = {
+  ingest: true,
+  "review-rebuild": true,
+  "dedup-merge": true,
+}
+
+function isTaskKind(value: unknown): value is TaskKind {
+  return typeof value === "string" && TASK_KINDS[value] === true
+}
+
+function createSourcePathResolver(projectPath: string): (source: string) => string {
+  const root = resolve(projectPath)
+  return (source: string): string => {
+    const path = relative(root, resolve(root, source.replace(/\\/g, "/")))
+    if (!path || isAbsolute(path) || path === ".." || path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`)) {
+      throw new Error(`Ingest source is outside project: ${source}`)
+    }
+    return path.replace(/\\/g, "/")
+  }
+}
+
+/** Built-in per-kind validation + conflict-key registry bound to one project. */
+export function createTaskKindHandlers(projectPath: string): Record<TaskKind, TaskKindHandler> {
+  const sourcePath = createSourcePathResolver(projectPath)
+  return {
+    ingest: {
+      queueWhileRunning: true,
+      validate(payload) {
+        if (typeof payload !== "object" || payload === null || Array.isArray(payload) || !("sourcePath" in payload)) {
+          throw new Error("Invalid ingest task payload: sourcePath is required")
+        }
+        if (typeof payload.sourcePath !== "string") {
+          throw new Error("Invalid ingest task payload: sourcePath is required")
+        }
+        sourcePath(payload.sourcePath)
+        if (
+          "folderContext" in payload
+          && payload.folderContext !== undefined
+          && payload.folderContext !== null
+          && typeof payload.folderContext !== "string"
+        ) {
+          throw new Error("Invalid ingest task payload: folderContext must be a string")
+        }
+      },
+      normalize(payload) {
+        const ingest = payload as IngestPayload & { folderContext?: string | null }
+        return { sourcePath: sourcePath(ingest.sourcePath), folderContext: ingest.folderContext ?? "" }
+      },
+      conflictKey(payload) {
+        const source = (payload as IngestPayload).sourcePath
+        return process.platform === "win32" ? source.toLowerCase() : source
+      },
+    },
+    "review-rebuild": {
+      validate: validateReviewRebuildPayload,
+      conflictKey: () => "review-rebuild",
+    },
+    "dedup-merge": {
+      validate: validateDedupMergePayload,
+      conflictKey: (payload) => groupKey((payload as DedupMergePayload).group.slugs),
+    },
+  }
+}
+
 interface ActiveRun {
-  sourcePath: string
+  kind: TaskKind
+  conflictKey: string
   controller: AbortController
   completion: Promise<void>
   release: () => void
 }
 
 /** One isolated project state machine. No selected-project or UI state exists here. */
-export class IngestQueueCore {
-  private tasks: IngestTask[] = []
+export class TaskQueueCore {
+  private tasks: QueueTask[] = []
   private revision = 0
   private paused = false
   private blocked = false
@@ -99,46 +198,102 @@ export class IngestQueueCore {
   private cleanupController: AbortController | undefined
   private fatal: unknown
   private now: () => number
+  private handlers: Record<TaskKind, TaskKindHandler>
 
   constructor(
     readonly project: { id: string; path: string },
-    private dependencies: IngestQueueDependencies,
+    private dependencies: TaskQueueDependencies,
   ) {
     this.now = dependencies.now ?? Date.now
+    this.handlers = dependencies.handlers ?? createTaskKindHandlers(project.path)
+  }
+
+  private handlerFor(kind: TaskKind): TaskKindHandler {
+    const handler = this.handlers[kind]
+    if (!handler) throw new Error(`Unknown task kind: ${kind}`)
+    return handler
+  }
+
+  private normalizePayload(kind: TaskKind, payload: unknown): unknown {
+    const handler = this.handlerFor(kind)
+    handler.validate(payload)
+    return handler.normalize ? handler.normalize(payload) : payload
+  }
+
+  private conflictKey(task: Pick<QueueTask, "kind" | "payload">): string {
+    return this.handlerFor(task.kind).conflictKey(task.payload)
   }
 
   restore(saved: unknown): void {
     if (saved == null) return
-    const data: Partial<QueueSnapshot> = Array.isArray(saved) ? { tasks: saved } : saved as Partial<QueueSnapshot>
+    const data: Record<string, unknown> = Array.isArray(saved) ? { tasks: saved } : saved as Record<string, unknown>
     if (!data || !Array.isArray(data.tasks)) throw new Error("Invalid ingest queue snapshot")
     if (data.tasks.some((task) => !task || typeof task !== "object")) {
       throw new Error("Invalid ingest task in queue snapshot")
     }
-    this.tasks = data.tasks.filter((task) => !task.projectId || task.projectId === this.project.id)
+    this.tasks = (data.tasks as Record<string, unknown>[])
+      .filter((task) => !task.projectId || task.projectId === this.project.id)
       .filter((task) => task.status !== "done")
-      .map((task) => {
-        if (!task || typeof task.id !== "string" || typeof task.sourcePath !== "string"
-          || !["pending", "processing", "failed", "cancelled"].includes(task.status)) {
-          throw new Error("Invalid ingest task in queue snapshot")
-        }
-        return {
-          ...task,
-          projectId: this.project.id,
-          sourcePath: this.sourcePath(task.sourcePath),
-          folderContext: task.folderContext || "",
-          retryCount: task.retryCount || 0,
-          status: task.status === "processing" ? "pending" as const : task.status,
-        }
-      })
-    this.revision = data.revision ?? 0
-    this.paused = data.userPaused ?? data.paused ?? false
-    this.limit = clampLimit(data.workerLimit ?? 1)
-    this.applied = new Set(data.appliedCommandIds ?? [])
+      .map((task) => this.restoreTask(task))
+    this.revision = typeof data.revision === "number" ? data.revision : 0
+    const userPaused = typeof data.userPaused === "boolean" ? data.userPaused : undefined
+    this.paused = userPaused ?? (typeof data.paused === "boolean" ? data.paused : false)
+    this.limit = clampLimit(typeof data.workerLimit === "number" ? data.workerLimit : 1)
+    this.applied = new Set(
+      Array.isArray(data.appliedCommandIds)
+        ? data.appliedCommandIds.filter((id): id is string => typeof id === "string")
+        : [],
+    )
+  }
+
+  private restoreTask(raw: Record<string, unknown>): QueueTask {
+    const status = raw.status
+    if (
+      typeof raw.id !== "string"
+      || (status !== "pending" && status !== "processing" && status !== "failed" && status !== "cancelled")
+    ) {
+      throw new Error("Invalid ingest task in queue snapshot")
+    }
+    const legacy = raw.kind === undefined
+    if (!legacy && !isTaskKind(raw.kind)) throw new Error("Invalid ingest task in queue snapshot")
+    const kind: TaskKind = legacy ? "ingest" : raw.kind as TaskKind
+    let payload: unknown
+    if (legacy) {
+      if (typeof raw.sourcePath !== "string") throw new Error("Invalid ingest task in queue snapshot")
+      payload = {
+        sourcePath: raw.sourcePath,
+        folderContext: typeof raw.folderContext === "string" ? raw.folderContext : "",
+      }
+    } else {
+      payload = raw.payload
+    }
+    const normalized = this.normalizePayload(kind, payload)
+    const normalizedStatus = status === "processing" ? "pending" : status
+    const task: QueueTask = {
+      id: raw.id,
+      projectId: this.project.id,
+      kind,
+      payload: normalized,
+      status: normalizedStatus,
+      addedAt: typeof raw.addedAt === "number" ? raw.addedAt : this.now(),
+      error: typeof raw.error === "string" ? raw.error : null,
+      retryCount: typeof raw.retryCount === "number" ? raw.retryCount : 0,
+    }
+    if (typeof raw.transientFails === "number") task.transientFails = raw.transientFails
+    if (typeof raw.retryAt === "number") task.retryAt = raw.retryAt
+    if (typeof raw.completedAt === "number") task.completedAt = raw.completedAt
+    if (raw.result !== undefined) task.result = raw.result
+    if (typeof raw.needsCleanup === "boolean") task.needsCleanup = raw.needsCleanup
+    // Restored dedup-merge backlog never auto-runs, regardless of source
+    // (v2 snapshot or legacy dedup-queue.json import).
+    if (kind === "dedup-merge" && normalizedStatus === "pending") task.held = true
+    else if (raw.held === true) task.held = true
+    return task
   }
 
   snapshot(): QueueSnapshot {
     return structuredClone({
-      version: 1 as const,
+      version: 2 as const,
       projectId: this.project.id,
       revision: this.revision,
       tasks: this.tasks,
@@ -148,15 +303,6 @@ export class IngestQueueCore {
       workerLimit: this.limit,
       appliedCommandIds: [...this.applied],
     })
-  }
-
-  private sourcePath(source: string): string {
-    const root = resolve(this.project.path)
-    const path = relative(root, resolve(root, source.replace(/\\/g, "/")))
-    if (!path || isAbsolute(path) || path === ".." || path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`)) {
-      throw new Error(`Ingest source is outside project: ${source}`)
-    }
-    return path.replace(/\\/g, "/")
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -190,8 +336,8 @@ export class IngestQueueCore {
       if (this.applied.has(record.commandId)) return
       const command = record.command
       if (command.type === "reingest") {
-        const task = this.tasks.find((task) => task.id === command.taskId)
-        if (task?.status === "done") {
+        const task = this.tasks.find((candidate) => candidate.id === command.taskId)
+        if (task?.kind === "ingest" && task.status === "done") {
           if (!this.dependencies.cleanup) throw new Error("Ingest rerun cleanup is unavailable")
           const controller = new AbortController()
           this.cleanupController = controller
@@ -241,42 +387,53 @@ export class IngestQueueCore {
     return changed
   }
 
-  private resetTask(task: IngestTask): void {
+  private resetTask(task: QueueTask): void {
     task.status = "pending"
     task.error = null
     task.retryCount = 0
     delete task.transientFails
     delete task.retryAt
     delete task.completedAt
-    delete task.writtenFiles
+    delete task.held
+    delete task.result
   }
 
-  private cancel(task: IngestTask): void {
+  private cancel(task: QueueTask): void {
     if (task.status !== "pending" && task.status !== "processing") return
     task.status = "cancelled"
     task.error = null
     delete task.retryAt
+    delete task.held
     this.active.get(task.id)?.controller.abort()
   }
 
-  private enqueue(source: string, folderContext = "", requestedId?: string): void {
-    const sourcePath = this.sourcePath(source)
-    const sameSource = (task: IngestTask) => process.platform === "win32"
-      ? task.sourcePath.toLowerCase() === sourcePath.toLowerCase()
-      : task.sourcePath === sourcePath
-    const existing = this.tasks.find((task) => sameSource(task)
-      && ["pending", "failed", "cancelled"].includes(task.status))
-    this.tasks = this.tasks.filter((task) => task.status !== "done" || !sameSource(task))
+  private enqueueTask(input: QueueTaskInput): void {
+    if (!isTaskKind(input.kind)) throw new Error(`Unknown task kind: ${String(input.kind)}`)
+    const handler = this.handlerFor(input.kind)
+    const payload = this.normalizePayload(input.kind, input.payload)
+    const key = handler.conflictKey(payload)
+    const matches = (task: QueueTask) => task.kind === input.kind && this.conflictKey(task) === key
+    const existing = this.tasks.find((task) => matches(task) && ["pending", "failed", "cancelled"].includes(task.status))
+    const processing = this.tasks.find((task) => matches(task) && task.status === "processing")
+    this.tasks = this.tasks.filter((task) => task.status !== "done" || !matches(task))
     if (existing) {
-      existing.folderContext = folderContext || existing.folderContext
+      existing.payload = payload
       this.resetTask(existing)
       return
     }
+    // Single-flight kinds (review-rebuild, dedup-merge group) ignore an enqueue
+    // while the same conflict key is already running.
+    if (processing && !handler.queueWhileRunning) return
     if (this.tasks.every((task) => task.status === "done") && !this.active.size) this.tasks = []
     this.tasks.push({
-      id: requestedId && !this.tasks.some((task) => task.id === requestedId) ? requestedId : randomUUID(),
-      projectId: this.project.id, sourcePath, folderContext,
-      status: "pending", addedAt: this.now(), error: null, retryCount: 0,
+      id: input.id && !this.tasks.some((task) => task.id === input.id) ? input.id : randomUUID(),
+      projectId: this.project.id,
+      kind: input.kind,
+      payload,
+      status: "pending",
+      addedAt: this.now(),
+      error: null,
+      retryCount: 0,
     })
   }
 
@@ -285,8 +442,11 @@ export class IngestQueueCore {
     switch (command.type) {
       case "enqueue":
         // Validate the entire batch before changing state.
-        command.tasks.forEach((task) => this.sourcePath(task.sourcePath))
-        command.tasks.forEach((task) => this.enqueue(task.sourcePath, task.folderContext ?? "", task.id))
+        for (const task of command.tasks) {
+          if (!isTaskKind(task.kind)) throw new Error(`Unknown task kind: ${String(task.kind)}`)
+          this.handlerFor(task.kind).validate(task.payload)
+        }
+        command.tasks.forEach((task) => this.enqueueTask(task))
         break
       case "cancel":
       case "cancelAll": {
@@ -299,6 +459,10 @@ export class IngestQueueCore {
         selected(command.taskIds).forEach((task) => {
           if (task.status === "failed" || task.status === "cancelled") {
             this.resetTask(task)
+          } else if (task.status === "pending" && task.held) {
+            delete task.held
+            delete task.retryAt
+            if (isLlmBlockedError(task.error)) task.error = null
           } else if (task.status === "pending" && isLlmBlockedError(task.error)) {
             // Legacy banner: clear only the error so retryCount/retryAt survive.
             task.error = null
@@ -308,17 +472,24 @@ export class IngestQueueCore {
       case "retryAllFailed":
         this.tasks.filter((task) => task.status === "failed").forEach((task) => this.resetTask(task))
         break
+      case "clearHeld":
+        this.tasks.forEach((task) => {
+          if (task.kind !== "dedup-merge" || !task.held) return
+          delete task.held
+          delete task.retryAt
+        })
+        break
       case "reingest": {
         const task = this.tasks.find((candidate) => candidate.id === command.taskId)
-        if (task && ["done", "failed", "cancelled"].includes(task.status)) {
+        if (task && task.kind === "ingest" && ["done", "failed", "cancelled"].includes(task.status)) {
           if (task.status === "done") this.tasks = this.tasks.filter((candidate) => candidate !== task)
-          this.enqueue(task.sourcePath, task.folderContext)
+          this.enqueueTask({ kind: "ingest", payload: task.payload })
         }
         break
       }
       case "move": {
         const index = this.tasks.findIndex((task) => task.id === command.taskId)
-        if (index >= 0 && this.tasks[index].status === "pending") {
+        if (index >= 0 && this.tasks[index].kind === "ingest" && this.tasks[index].status === "pending") {
           const target = Math.max(0, Math.min(this.tasks.length - 1, command.toIndex))
           if (this.tasks[target].status === "pending") {
             ;[this.tasks[index], this.tasks[target]] = [this.tasks[target], this.tasks[index]]
@@ -326,17 +497,19 @@ export class IngestQueueCore {
         }
         break
       }
-      case "remove":
-        selected(command.taskIds).forEach((task) => this.cancel(task))
-        this.tasks = this.tasks.filter((task) => !command.taskIds.includes(task.id))
+      case "remove": {
+        const removable = selected(command.taskIds).filter((task) => task.kind === "ingest")
+        removable.forEach((task) => this.cancel(task))
+        this.tasks = this.tasks.filter((task) => !removable.includes(task))
         break
+      }
       case "clearCompleted":
         this.tasks = this.tasks.filter((task) => task.status === "pending" || task.status === "processing" || this.active.has(task.id))
         break
       case "pause":
         this.paused = true
         for (const [id, run] of this.active) {
-          const task = this.tasks.find((task) => task.id === id)
+          const task = this.tasks.find((candidate) => candidate.id === id)
           if (task?.status === "processing") task.status = "pending"
           run.controller.abort()
         }
@@ -355,18 +528,24 @@ export class IngestQueueCore {
     return this.scheduling
   }
 
+  private hasConflictingRun(task: QueueTask): boolean {
+    const key = this.conflictKey(task)
+    return [...this.active.values()].some((run) => run.kind === task.kind && run.conflictKey === key)
+  }
+
   private async schedule(): Promise<void> {
     clearTimeout(this.retryTimer)
-    if (this.drain && this.tasks.some((task) => task.status === "pending")) {
+    if (this.drain && this.tasks.some((task) => task.status === "pending" && !task.held)) {
       this.drain.controller.abort()
       await this.drain.completion
     }
     let ready: boolean | undefined
     while (!this.stopping && !this.paused && this.active.size < this.limit) {
-      if (this.tasks.some((task) => task.status === "pending" && (task.retryAt ?? 0) > this.now())) break
+      const now = this.now()
+      if (this.tasks.some((task) => task.status === "pending" && !task.held && (task.retryAt ?? 0) > now)) break
       const task = this.tasks.find((candidate) => candidate.status === "pending"
-        && !this.active.has(candidate.id) && (candidate.retryAt ?? 0) <= this.now()
-        && ![...this.active.values()].some((run) => this.sameSource(run.sourcePath, candidate.sourcePath)))
+        && !candidate.held && !this.active.has(candidate.id)
+        && (candidate.retryAt ?? 0) <= now && !this.hasConflictingRun(candidate))
       if (!task) break
       ready = await this.dependencies.canExecute()
       await this.serialize(async () => {
@@ -375,21 +554,34 @@ export class IngestQueueCore {
         // The worker never writes the legacy per-task banner; drop any left by
         // old snapshots once an LLM is available, keeping the retry budget.
         if (ready && this.sweepLlmBanners()) changed = true
-        const dispatch = ready && !this.stopping && !this.paused && task.status === "pending"
-          && this.tasks.includes(task) && this.active.size < this.limit
+        const dispatch = ready && !this.stopping && !this.paused && task.status === "pending" && !task.held
+          && this.tasks.includes(task) && this.active.size < this.limit && !this.hasConflictingRun(task)
         if (dispatch) {
           task.status = "processing"
           task.error = null
           delete task.retryAt
+          delete task.result
           changed = true
         }
         if (changed) await this.save()
         if (!dispatch) return
         const controller = new AbortController()
-        const reservation = this.commits.reserve()
-        const run: ActiveRun = { sourcePath: task.sourcePath, controller, release: reservation.release, completion: Promise.resolve() }
+        const reservation = task.kind === "ingest" ? this.commits.reserve() : undefined
+        const runCommit = reservation
+          ? <T>(operation: () => Promise<T>) => reservation.runCommit(async () => {
+              if (controller.signal.aborted) throw new Error("Ingest cancelled")
+              return operation()
+            })
+          : undefined
+        const run: ActiveRun = {
+          kind: task.kind,
+          conflictKey: this.conflictKey(task),
+          controller,
+          release: reservation?.release ?? (() => {}),
+          completion: Promise.resolve(),
+        }
         this.active.set(task.id, run)
-        run.completion = this.run(task, run, reservation.runCommit)
+        run.completion = this.run(task, run, runCommit)
       })
       if (!ready) break
     }
@@ -406,13 +598,14 @@ export class IngestQueueCore {
         if (changed) await this.save()
       })
     }
-    const retryAt = this.tasks.filter((task) => task.status === "pending" && !this.active.has(task.id))
+    const retryAt = this.tasks.filter((task) => task.status === "pending"
+      && !task.held && !this.active.has(task.id))
       .map((task) => task.retryAt ?? 0).filter((at) => at > this.now())
     if (retryAt.length && !this.stopping && !this.paused) {
       this.retryTimer = setTimeout(() => { void this.kick().catch(this.reportError) }, Math.min(...retryAt) - this.now())
     }
     if (!this.stopping && !this.paused && !this.blocked && !this.active.size && !this.drain
-      && this.processedSinceDrain && !this.tasks.some((task) => task.status === "pending")) {
+      && this.processedSinceDrain && !this.tasks.some((task) => task.status === "pending" && !task.held)) {
       this.processedSinceDrain = false
       if (this.dependencies.onDrain) {
         const controller = new AbortController()
@@ -424,30 +617,38 @@ export class IngestQueueCore {
     }
   }
 
-  private sameSource(first: string, second: string): boolean {
-    return process.platform === "win32" ? first.toLowerCase() === second.toLowerCase() : first === second
-  }
-
   private reportError = (error: unknown): void => { this.dependencies.onError?.(error) }
 
-  private async run(task: IngestTask, run: ActiveRun, runCommit: IngestExecution["runCommit"]): Promise<void> {
-    const written = new Set<string>()
-    let files: string[] = []
+  private async run(
+    task: QueueTask,
+    run: ActiveRun,
+    runCommit: TaskExecution["runCommit"],
+  ): Promise<void> {
+    let result: unknown
     let failure: unknown
+    const onResult = (partial: unknown) => this.serialize(async () => {
+      if (!this.tasks.includes(task)) return
+      task.result = partial
+      await this.save()
+    })
     try {
-      files = await this.dependencies.execute({
-        task: structuredClone(task), signal: run.controller.signal,
-        onFileWritten: (path) => written.add(path),
-        onCleanupComplete: () => this.serialize(async () => {
-          delete task.needsCleanup
-          await this.save()
-        }),
-        runCommit: (operation) => runCommit(async () => {
-          if (run.controller.signal.aborted) throw new Error("Ingest cancelled")
-          return operation()
-        }),
-      })
-      if (!files.length) throw new Error("Ingest produced no output files")
+      const executor = this.dependencies.executors[task.kind]
+      if (!executor) {
+        throw Object.assign(new Error(`No executor registered for task kind: ${task.kind}`), { nonRetryable: true })
+      }
+      const execution: TaskExecution = {
+        task: structuredClone(task),
+        signal: run.controller.signal,
+        onResult,
+        ...(task.kind === "ingest" ? {
+          onCleanupComplete: () => this.serialize(async () => {
+            delete task.needsCleanup
+            await this.save()
+          }),
+          runCommit,
+        } : {}),
+      }
+      result = await executor(execution)
     } catch (error) { failure = error }
     try {
       await this.serialize(async () => {
@@ -467,10 +668,11 @@ export class IngestQueueCore {
               this.processedSinceDrain = true
               task.error = null
               delete task.transientFails
-              task.writtenFiles = [...new Set([...files, ...written])]
+              if (result !== undefined) task.result = result
               task.completedAt = this.now()
             }
           } else {
+            delete task.result
             task.error = failure instanceof Error ? failure.message : String(failure)
             const transient = (failure as { transient?: boolean }).transient === true
             if (transient) {

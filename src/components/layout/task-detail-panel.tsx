@@ -16,6 +16,7 @@ import {
 } from "@/lib/task-trace"
 import { useTaskTraceStore } from "@/stores/task-trace-store"
 import { getFileName } from "@/lib/path-utils"
+import { dedupTaskInfo, reviewRebuildItemCount, reviewRebuildProgress } from "@/lib/task-dock-rows"
 import type { IngestTask } from "@/lib/ingest-queue"
 
 /** Clock tick for the live elapsed time of a running trace. */
@@ -110,7 +111,16 @@ export function TaskDetailPanel({ task, onClose }: { task: IngestTask; onClose: 
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [onClose])
 
-  const fileName = getFileName(task.sourcePath)
+  const isIngest = task.kind === "ingest"
+  const dedupInfo = task.kind === "dedup-merge" ? dedupTaskInfo(task.payload) : null
+  const rebuildProgress = task.kind === "review-rebuild" ? reviewRebuildProgress(task.result) : null
+  const fileName = isIngest
+    ? getFileName(task.sourcePath)
+    : task.kind === "review-rebuild"
+      ? t("activity.taskKinds.reviewRebuild", { count: reviewRebuildItemCount(task.payload) })
+      : dedupInfo
+        ? `${dedupInfo.slugs.join(", ")} → ${dedupInfo.canonicalSlug}`
+        : t("activity.taskKinds.dedupMerge")
   const steps = useMemo(() => orderedSteps(trace), [trace])
   const totalMs = trace ? traceElapsedMs(trace, clock) : 0
 
@@ -121,12 +131,14 @@ export function TaskDetailPanel({ task, onClose }: { task: IngestTask; onClose: 
     >
       <header className="flex items-start gap-2 border-b bg-muted/40 px-3 py-2">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-xs font-medium" title={task.sourcePath}>{fileName}</div>
+          <div className="truncate text-xs font-medium" title={isIngest ? task.sourcePath : fileName}>{fileName}</div>
           <div className="mt-0.5 flex items-center gap-2 text-[10px] text-muted-foreground">
             <span>{t(`activity.taskStatus.${task.status}`, { defaultValue: task.status })}</span>
-            <span className="tabular-nums">
-              {t("activity.taskDetails.totalDuration", { duration: formatDuration(totalMs) })}
-            </span>
+            {isIngest && (
+              <span className="tabular-nums">
+                {t("activity.taskDetails.totalDuration", { duration: formatDuration(totalMs) })}
+              </span>
+            )}
           </div>
         </div>
         <button
@@ -141,22 +153,47 @@ export function TaskDetailPanel({ task, onClose }: { task: IngestTask; onClose: 
       </header>
 
       <div className="overflow-y-auto px-3 py-2">
-        {!trace && (
-          <p className="py-2 text-[11px] text-muted-foreground">
-            {t("activity.taskDetails.noTrace")}
-          </p>
+        {!isIngest ? (
+          <div className="space-y-1.5 py-1 text-[11px]">
+            {task.kind === "review-rebuild" ? (
+              <>
+                <div>{t("activity.taskKinds.reviewRebuild", { count: reviewRebuildItemCount(task.payload) })}</div>
+                {rebuildProgress && (
+                  <div className="text-muted-foreground">
+                    {t("activity.taskKinds.rebuildProgress", rebuildProgress)}
+                  </div>
+                )}
+              </>
+            ) : dedupInfo ? (
+              <div className="break-all">
+                <code className="font-mono">{dedupInfo.slugs.join(", ")}</code>
+                {" → "}
+                <code className="font-mono">{dedupInfo.canonicalSlug}</code>
+              </div>
+            ) : (
+              <div>{t("activity.taskKinds.dedupMerge")}</div>
+            )}
+          </div>
+        ) : (
+          <>
+            {!trace && (
+              <p className="py-2 text-[11px] text-muted-foreground">
+                {t("activity.taskDetails.noTrace")}
+              </p>
+            )}
+            <ol className="space-y-1">
+              {steps.map((step, index) => (
+                <TraceStepRow
+                  key={step.id}
+                  step={step}
+                  index={index + 1}
+                  active={trace?.currentStepId === step.id}
+                  nowMs={clock}
+                />
+              ))}
+            </ol>
+          </>
         )}
-        <ol className="space-y-1">
-          {steps.map((step, index) => (
-            <TraceStepRow
-              key={step.id}
-              step={step}
-              index={index + 1}
-              active={trace?.currentStepId === step.id}
-              nowMs={clock}
-            />
-          ))}
-        </ol>
       </div>
     </section>
   )

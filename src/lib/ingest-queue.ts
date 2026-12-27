@@ -2,31 +2,117 @@
 import { fetchIngestResource, sendIngestCommand } from "./ingest-queue-commands"
 import { randomUUID } from "./uuid"
 import { isLlmBlockedError } from "./ingest-llm-banner"
-import type { IngestCommand, IngestTaskInput } from "./ingest-worker/protocol"
+import type { IngestCommand, QueueTaskInput, TaskKind } from "./ingest-worker/protocol"
+import type { QueueTask } from "./task-queue-core"
+import type { ReviewRebuildPayload, ReviewRebuildSnapshotItem } from "./task-payloads"
 import {
-  attachQueueView, clearQueueView, getQueueSnapshot, getViewedProjectId,
+  attachQueueView, clearQueueView, getQueueSnapshot as getRawQueueSnapshot, getViewedProjectId,
   getIngestWorkerStatus, IngestCommandPendingError, readQueueSnapshot, refreshQueueView,
-  subscribeQueueSnapshot, waitForIngestCommand,
+  subscribeQueueSnapshot as subscribeRawQueueSnapshot, waitForIngestCommand,
+  type QueueSnapshot,
 } from "./ingest-queue-view"
 
 export interface IngestTask {
   id: string
   projectId: string
+  kind: TaskKind
+  /** Raw per-kind payload (ingest: sourcePath/folderContext; rebuild: items; dedup: group/canonicalSlug). */
+  payload: unknown
+  /** Per-kind result data (ingest: written file paths; rebuild: progress/counts/failures). */
+  result?: unknown
+  held?: boolean
   sourcePath: string
   folderContext: string
   status: "pending" | "processing" | "done" | "failed" | "cancelled"
   addedAt: number
   error: string | null
   retryCount: number
+  transientFails?: number
   writtenFiles?: string[]
   completedAt?: number
   retryAt?: number
+  needsCleanup?: boolean
 }
 
 export { getIngestWorkerStatus, IngestCommandPendingError }
 export const subscribeIngestQueue = subscribeQueueSnapshot
-export function getQueue(): readonly IngestTask[] { return getQueueSnapshot().tasks }
+export function getQueue(): readonly IngestTask[] {
+  return getRawQueueSnapshot().tasks.map(projectTask)
+}
 export function getCompletedTasks(): readonly IngestTask[] { return getQueue().filter((task) => task.status === "done") }
+
+function rawTaskKind(task: QueueTask): TaskKind {
+  return task.kind === "review-rebuild" || task.kind === "dedup-merge" ? task.kind : "ingest"
+}
+
+function rawIngestSource(task: QueueTask): string {
+  if (rawTaskKind(task) !== "ingest") return ""
+  if (
+    typeof task.payload === "object"
+    && task.payload !== null
+    && !Array.isArray(task.payload)
+    && "sourcePath" in task.payload
+    && typeof task.payload.sourcePath === "string"
+  ) {
+    return task.payload.sourcePath
+  }
+  // Legacy v1 snapshots held sourcePath at the top level.
+  return "sourcePath" in task && typeof task.sourcePath === "string" ? task.sourcePath : ""
+}
+
+function projectTask(task: QueueTask): IngestTask {
+  const kind = rawTaskKind(task)
+  let sourcePath = ""
+  let folderContext = ""
+  if (
+    kind === "ingest"
+    && typeof task.payload === "object"
+    && task.payload !== null
+    && !Array.isArray(task.payload)
+    && "sourcePath" in task.payload
+    && typeof task.payload.sourcePath === "string"
+  ) {
+    sourcePath = task.payload.sourcePath
+    if ("folderContext" in task.payload && typeof task.payload.folderContext === "string") {
+      folderContext = task.payload.folderContext
+    }
+  } else if (kind === "ingest") {
+    if ("sourcePath" in task && typeof task.sourcePath === "string") sourcePath = task.sourcePath
+    if ("folderContext" in task && typeof task.folderContext === "string") folderContext = task.folderContext
+  }
+  const writtenFiles = kind === "ingest"
+    ? Array.isArray(task.result)
+      ? task.result.filter((file): file is string => typeof file === "string")
+      : "writtenFiles" in task && Array.isArray(task.writtenFiles)
+        ? task.writtenFiles.filter((file): file is string => typeof file === "string")
+        : undefined
+    : undefined
+  return {
+    id: task.id,
+    projectId: task.projectId,
+    kind,
+    payload: !("payload" in task) && "sourcePath" in task
+      ? { sourcePath, folderContext }
+      : task.payload,
+    result: task.result,
+    held: task.held,
+    sourcePath,
+    folderContext,
+    status: task.status,
+    addedAt: task.addedAt,
+    error: task.error,
+    retryCount: task.retryCount,
+    transientFails: task.transientFails,
+    writtenFiles,
+    completedAt: task.completedAt,
+    retryAt: task.retryAt,
+    needsCleanup: task.needsCleanup,
+  }
+}
+
+function subscribeQueueSnapshot(listener: (tasks: readonly IngestTask[]) => void): () => void {
+  return subscribeRawQueueSnapshot((tasks) => listener(tasks.map(projectTask)))
+}
 
 function activeProject(): string {
   const id = getViewedProjectId()
@@ -48,17 +134,20 @@ function sendControl(value: IngestCommand): void {
 export function setIngestWorkerLimit(limit: number): void {
   sendControl({ type: "setLimit", n: Math.max(1, Math.min(8, Math.floor(limit) || 1)) })
 }
-export function getIngestWorkerLimit(): number { return getQueueSnapshot().workerLimit ?? 1 }
+export function getIngestWorkerLimit(): number { return getRawQueueSnapshot().workerLimit ?? 1 }
 export function pauseProcessing(): void { sendControl({ type: "pause" }) }
 export function resumeProcessing(): void { sendControl({ type: "resume" }) }
-export function isQueuePaused(): boolean { return getQueueSnapshot().userPaused ?? getQueueSnapshot().paused ?? false }
+export function isQueuePaused(): boolean {
+  const snapshot = getRawQueueSnapshot()
+  return snapshot.userPaused ?? snapshot.paused ?? false
+}
 export async function reloadIngestConfig(configRevision: number): Promise<void> {
   if (getViewedProjectId()) await command({ type: "reloadConfig", configRevision })
 }
 
 export function getQueueSummary() {
   const tasks = getQueue()
-  const value = getQueueSnapshot()
+  const value = getRawQueueSnapshot()
   const worker = getIngestWorkerStatus()
   return {
     pending: tasks.filter((task) => task.status === "pending").length,
@@ -118,37 +207,46 @@ export async function ensureIngestWorkerReady(projectId: string): Promise<void> 
   if (status.error) throw new Error(status.error)
 }
 
-async function enqueue(projectId: string, files: IngestTaskInput[]): Promise<string[]> {
+async function enqueue(projectId: string, files: Array<{ sourcePath: string; folderContext: string }>): Promise<string[]> {
   if (files.length === 0) return []
   const before = await readQueueSnapshot(projectId)
   const proposedIds = new Map<string, string>()
   const requested = files.map((file) => {
     const source = file.sourcePath.replace(/\\/g, "/")
-    const existing = before.tasks.find((task) => sameSource(task.sourcePath, source)
+    const existing = before.tasks.find((task) => rawTaskKind(task) === "ingest"
+      && sameSource(rawIngestSource(task), source)
       && ["pending", "failed", "cancelled"].includes(task.status))
     const id = existing?.id ?? proposedIds.get(source) ?? randomUUID()
     proposedIds.set(source, id)
-    return { ...file, id }
+    return {
+      id,
+      source,
+      input: {
+        id,
+        kind: "ingest" as const,
+        payload: { sourcePath: file.sourcePath, folderContext: file.folderContext ?? "" },
+      },
+    }
   })
-  const receipt = await sendIngestCommand(projectId, { type: "enqueue", tasks: requested })
+  const receipt = await sendIngestCommand(projectId, { type: "enqueue", tasks: requested.map((entry) => entry.input) })
   // Offline enqueue is intentionally accepted into the durable inbox for
   // non-destructive callers; there is no worker application to wait for.
   const workerKnownOffline = projectId === getViewedProjectId()
     && getIngestWorkerStatus().workerOnline === false
-  let confirmedTasks: readonly IngestTask[] | undefined
+  let confirmed: QueueSnapshot | undefined
   if (!workerKnownOffline) {
     // waitForIngestCommand always tags its pending error with the requested
     // command ID, so there is nothing to rewrite before rethrowing.
-    const confirmed = await waitForIngestCommand(projectId, receipt.commandId, 15_000)
-    confirmedTasks = confirmed.tasks
+    confirmed = await waitForIngestCommand(projectId, receipt.commandId, 15_000)
   }
   if (projectId === getViewedProjectId()) {
     await refreshQueueView().catch((error) => console.warn("[Ingest view] accepted enqueue; refresh failed", error))
   }
-  const tasks = confirmedTasks ?? (projectId === getViewedProjectId() ? getQueue() : before.tasks)
-  return requested.map((file) => tasks.find((task) => task.id === file.id)?.id
-    ?? tasks.find((task) => sameSource(task.sourcePath, file.sourcePath)
-      && ["pending", "failed", "cancelled"].includes(task.status))?.id ?? file.id)
+  const tasks = confirmed?.tasks ?? (projectId === getViewedProjectId() ? getRawQueueSnapshot().tasks : before.tasks)
+  return requested.map((entry) => tasks.find((task) => task.id === entry.id)?.id
+    ?? tasks.find((task) => rawTaskKind(task) === "ingest"
+      && sameSource(rawIngestSource(task), entry.source)
+      && ["pending", "failed", "cancelled"].includes(task.status))?.id ?? entry.id)
 }
 
 export async function enqueueIngest(projectId: string, sourcePath: string, folderContext = ""): Promise<string> {
@@ -161,6 +259,46 @@ export async function enqueueBatch(projectId: string, files: Array<{ sourcePath:
 }
 export async function enqueueInactiveProjectBatch(projectId: string, _projectPath: string, files: Array<{ sourcePath: string; folderContext: string }>): Promise<string[]> {
   return enqueue(projectId, files)
+}
+
+/**
+ * Queue a review-rebuild task for a snapshot of selected pending items.
+ * Single-flight: an existing pending/failed task is reused; a processing task
+ * rejects the new request (the engine also refuses a second concurrent row).
+ */
+export async function enqueueReviewRebuild(
+  projectId: string,
+  items: readonly ReviewRebuildSnapshotItem[],
+): Promise<string> {
+  if (projectId !== activeProject()) {
+    throw new Error(`enqueueReviewRebuild: project ${projectId} is not the active project`)
+  }
+  if (items.length === 0) throw new Error("enqueueReviewRebuild: at least one review item is required")
+  const before = await readQueueSnapshot(projectId)
+  const existing = before.tasks.find((task) => rawTaskKind(task) === "review-rebuild"
+    && ["pending", "processing", "failed", "cancelled"].includes(task.status))
+  if (existing?.status === "processing") {
+    throw new Error("A review rebuild task is already running for this project")
+  }
+  const id = existing?.id ?? randomUUID()
+  const payload: ReviewRebuildPayload = {
+    items: items.map((item) => ({
+      id: item.id,
+      type: item.type,
+      title: item.title,
+      description: item.description,
+      ...(item.affectedPages ? { affectedPages: [...item.affectedPages] } : {}),
+    })),
+  }
+  const task: QueueTaskInput = { id, kind: "review-rebuild", payload }
+  const receipt = await sendIngestCommand(projectId, { type: "enqueue", tasks: [task] })
+  const workerKnownOffline = projectId === getViewedProjectId()
+    && getIngestWorkerStatus().workerOnline === false
+  if (!workerKnownOffline) await waitForIngestCommand(projectId, receipt.commandId, 15_000)
+  if (projectId === getViewedProjectId()) {
+    await refreshQueueView().catch((error) => console.warn("[Ingest view] accepted enqueue; refresh failed", error))
+  }
+  return id
 }
 
 function isRestartable(task: IngestTask): boolean {
@@ -183,15 +321,17 @@ export async function retryAllStoppedTasks(): Promise<number> {
   return retryTasks(getQueue().filter(isRestartable).map((task) => task.id))
 }
 export async function reingestTask(taskId: string): Promise<boolean> {
-  if (!getQueue().some((task) => task.id === taskId && ["done", "failed", "cancelled"].includes(task.status))) return false
+  const task = getQueue().find((candidate) => candidate.id === taskId)
+  if (!task || task.kind !== "ingest" || !["done", "failed", "cancelled"].includes(task.status)) return false
   await command({ type: "reingest", taskId })
   return true
 }
 export async function movePendingTask(taskId: string, direction: "up" | "down"): Promise<boolean> {
-  const pending = getQueue().filter((task) => task.status === "pending")
+  const pending = getQueue().filter((task) => task.kind === "ingest" && task.status === "pending")
   const index = pending.findIndex((task) => task.id === taskId)
+  if (index < 0) return false
   const target = index + (direction === "up" ? -1 : 1)
-  if (index < 0 || target < 0 || target >= pending.length) return false
+  if (target < 0 || target >= pending.length) return false
   await command({ type: "move", taskId, toIndex: getQueue().findIndex((task) => task.id === pending[target].id) })
   return true
 }
@@ -204,7 +344,7 @@ export function hasActiveRun(taskId: string): boolean {
   return getQueue().some((task) => task.id === taskId && task.status === "processing")
 }
 export function retainQueuedSelection(selected: Set<string>, tasks: readonly IngestTask[]): Set<string> {
-  const live = new Set(tasks.map((task) => task.id))
+  const live = new Set(tasks.filter((task) => task.kind === "ingest").map((task) => task.id))
   const next = new Set([...selected].filter((id) => live.has(id)))
   return next.size === selected.size ? selected : next
 }
@@ -225,7 +365,7 @@ export async function cancelAllTasks(): Promise<number> {
   return count
 }
 export async function removeTasks(taskIds: readonly string[]): Promise<number> {
-  const ids = eligible(taskIds, (task) => task.status === "failed" || task.status === "cancelled")
+  const ids = eligible(taskIds, (task) => task.kind === "ingest" && (task.status === "failed" || task.status === "cancelled"))
   if (!ids.length) return 0
   const projectId = activeProject()
   const receipt = await sendIngestCommand(projectId, { type: "remove", taskIds: ids })
@@ -248,7 +388,8 @@ export async function discardTasksForSources(sourcePaths: readonly string[]): Pr
 export async function discardInactiveProjectTasksForSources(projectId: string, _projectPath: string, sourcePaths: readonly string[]): Promise<number> {
   if (!sourcePaths.length) return 0
   const value = await readQueueSnapshot(projectId)
-  const ids = value.tasks.filter((task) => sourcePaths.some((source) => sameSource(task.sourcePath, source))).map((task) => task.id)
+  const ids = value.tasks.filter((task) => rawTaskKind(task) === "ingest"
+    && sourcePaths.some((source) => sameSource(rawIngestSource(task), source))).map((task) => task.id)
   if (!ids.length) return 0
   // Cancellation must complete before removal or source deletion can proceed.
   const cancelled = await sendIngestCommand(projectId, { type: "cancel", taskIds: ids })

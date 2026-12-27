@@ -510,9 +510,11 @@
     "resolvedDivider": "— 已解决 —",
     "actionFailed": "操作失败，该条目仍保持待处理，可以重试：{{error}}",
     "rebuild": {
-      "button": "一键重建",
-      "hint": "先用规则、再用 LLM 复核未解决条目",
-      "confirm": "一键重建待审阅条目？将先按规则筛除失效条目，再调用 LLM 复核剩余条目，可能删除条目或更新其描述。若摄取任务正在进行，建议暂缓执行。",
+      "button": "批量重建",
+      "hint": "先用规则、再用 LLM 复核选中的待审阅条目",
+      "confirm": "重建选中的 {{count}} 条待审阅条目？将先按规则筛除失效条目，再调用 LLM 复核剩余条目，可能删除条目或更新其描述。若提取任务正在进行，建议暂缓执行。",
+      "queued": "已排队，等待后台 worker 执行",
+      "inProgressHint": "重建进行中",
       "runningRules": "正在按规则复核…",
       "runningLlm": "LLM 复核 {{done}} / {{total}}",
       "cancel": "取消",
@@ -583,6 +585,8 @@
         "parsingConcurrencyDescription": "入队前同时解析这些数量的导入文档（仅影响文档解析阶段，不增加同时运行的任务数）。为保证安全，PDF 解析器内部仍会串行执行。",
         "ingestConcurrency": "资料提取并发数（同时运行的任务数）",
         "ingestConcurrencyDescription": "任务队列中同时运行的提取任务数，即任务列表里同时转圈的任务数。Wiki 写入仍会保持顺序；更高的数值会占用更多模型容量和内存。",
+        "reviewRebuildConcurrency": "审阅重建并发数",
+        "reviewRebuildConcurrencyDescription": "单个批量重建任务中 LLM 同时复核的条目数（1–8）。修改后从下一个任务起生效。",
         "concurrencyHint": "并发设置立即生效，无需点击保存。资料提取并发即时作用于队列；文档解析并发从下一个解析批次起生效，运行中的任务不会被打断。"
       },
       "skills": {
@@ -1284,6 +1288,11 @@
       "failed": "失败",
       "cancelled": "已取消"
     },
+    "taskKinds": {
+      "reviewRebuild": "审阅重建（{{count}} 条）",
+      "rebuildProgress": "已复核 {{done}} / {{total}}",
+      "dedupMerge": "去重合并"
+    },
     "taskDetails": {
       "title": "任务详情",
       "source": "来源",
@@ -1464,6 +1473,17 @@
     "requestsLegend": "请求数",
     "trendEmpty": "该时间范围内没有已完成的请求",
     "trendLoadFailed": "加载趋势失败",
+    "trend24h": "近 24 小时",
+    "trend3d": "近 3 天",
+    "trend7d": "近 7 天",
+    "trendStart": "开始时间",
+    "trendEnd": "结束时间",
+    "trendApply": "应用",
+    "trendRangeRequired": "请输入开始和结束时间",
+    "trendDateInvalid": "时间格式无效或处于夏令时重复时段",
+    "trendRangeInvalid": "开始时间必须早于结束时间",
+    "trendRangeTooLong": "时间范围不能超过 366 天",
+    "trendRangeTooManyBuckets": "时间范围过大，无法生成图表",
     "streamBadge": "流式",
     "nonStreamBadge": "非流式",
     "totalRequests": "请求总数",

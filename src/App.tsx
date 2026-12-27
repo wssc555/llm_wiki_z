@@ -16,6 +16,7 @@ import { openProject } from "@/commands/fs"
 import { getLastProject, getRecentProjects, saveLastProject, loadLlmConfig, loadLanguage, loadSearchApiConfig, loadEmbeddingConfig, loadMineruConfig, loadPdfEngineConfig, loadMultimodalConfig, loadOutputLanguage, loadProviderConfigs, loadCustomLlmPresets, loadActivePresetId, loadTaskModelRouting, loadProjectLlmOverride, loadProxyConfig, loadScheduledImportConfig, saveScheduledImportConfig, loadSourceWatchAllProjects, loadSourceWatchConfig, loadApiConfig, loadGeneralConfig, loadZoomLevel } from "@/lib/project-store"
 import { loadReviewItems, loadLintItems, loadChatHistory, loadChatPreferences } from "@/lib/persist"
 import { setupAutoSave } from "@/lib/auto-save"
+import { setupReviewRebuildGate } from "@/lib/review-rebuild-gate"
 import { startClipWatcher } from "@/lib/clip-watcher"
 import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
 import { useGlobalShortcut } from "@/hooks/use-global-shortcut"
@@ -219,6 +220,7 @@ function App() {
   // Set up auto-save and clip watcher once on mount
   useEffect(() => {
     setupAutoSave()
+    setupReviewRebuildGate()
     startClipWatcher()
   }, [])
 
@@ -615,12 +617,15 @@ function App() {
       } catch (err) {
         console.error("Failed to restore ingest queue:", err)
       }
-      // Same handshake for the dedup-merge queue.
-      import("@/lib/dedup-queue").then(({ restoreQueue }) => {
-        restoreQueue(proj.id, proj.path).catch((err) =>
-          console.error("Failed to restore dedup queue:", err)
-        )
-      })
+      // Same handshake for the dedup-merge view (shares the attached queue view).
+      try {
+        if (isCurrentProject(proj)) {
+          const { restoreQueue: restoreDedupQueue } = await import("@/lib/dedup-queue")
+          await restoreDedupQueue(proj.id, proj.path)
+        }
+      } catch (err) {
+        console.error("Failed to restore dedup queue:", err)
+      }
       // Start project source watch if enabled
       import("@/lib/project-file-sync").then(async ({
         startAllProjectFileSync,

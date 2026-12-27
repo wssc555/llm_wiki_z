@@ -2,7 +2,13 @@ import { useCallback, useEffect, useRef } from "react"
 import { useTranslation } from "react-i18next"
 import { Label } from "@/components/ui/label"
 import { useWikiStore, type CloseBehavior, type GeneralConfig } from "@/stores/wiki-store"
-import { MAX_USER_CONCURRENCY, MIN_USER_CONCURRENCY, clampUserConcurrency } from "@/lib/concurrency-limits"
+import {
+  MAX_REVIEW_REBUILD_CONCURRENCY,
+  MAX_USER_CONCURRENCY,
+  MIN_USER_CONCURRENCY,
+  clampReviewRebuildConcurrency,
+  clampUserConcurrency,
+} from "@/lib/concurrency-limits"
 import { setIngestWorkerLimit } from "@/lib/ingest-queue"
 import type { SettingsDraft, DraftSetter } from "../settings-types"
 
@@ -74,29 +80,33 @@ export function GeneralSection({ draft, setDraft }: Props) {
   }, [flushPersist])
 
   const concurrencyInput = (
-    key: "parsingConcurrency" | "ingestConcurrency",
+    key: "parsingConcurrency" | "ingestConcurrency" | "reviewRebuildConcurrency",
     labelKey: string,
     hintKey: string,
-  ) => (
-    <label className="block space-y-1.5">
-      <span className="text-sm font-semibold">{t(labelKey)}</span>
-      <input
-        type="number"
-        min={MIN_USER_CONCURRENCY}
-        max={MAX_USER_CONCURRENCY}
-        value={generalConfig[key]}
-        onChange={(event) => {
-          const parsed = Number(event.target.value)
-          // An empty/garbage field keeps the previous value instead of
-          // snapping to 1 mid-typing.
-          if (!Number.isFinite(parsed) || parsed === 0) return
-          updateConcurrency({ [key]: clampUserConcurrency(parsed) } as Partial<GeneralConfig>)
-        }}
-        className="w-24 rounded-md border border-input bg-background px-2 py-1 text-sm"
-      />
-      <p className="text-xs leading-relaxed text-muted-foreground">{t(hintKey)}</p>
-    </label>
-  )
+  ) => {
+    const max = key === "reviewRebuildConcurrency" ? MAX_REVIEW_REBUILD_CONCURRENCY : MAX_USER_CONCURRENCY
+    const clamp = key === "reviewRebuildConcurrency" ? clampReviewRebuildConcurrency : clampUserConcurrency
+    return (
+      <label className="block space-y-1.5">
+        <span className="text-sm font-semibold">{t(labelKey)}</span>
+        <input
+          type="number"
+          min={MIN_USER_CONCURRENCY}
+          max={max}
+          value={generalConfig[key]}
+          onChange={(event) => {
+            const parsed = Number(event.target.value)
+            // An empty/garbage field keeps the previous value instead of
+            // snapping to 1 mid-typing.
+            if (!Number.isFinite(parsed) || parsed === 0) return
+            updateConcurrency({ [key]: clamp(parsed) } as Partial<GeneralConfig>)
+          }}
+          className="w-24 rounded-md border border-input bg-background px-2 py-1 text-sm"
+        />
+        <p className="text-xs leading-relaxed text-muted-foreground">{t(hintKey)}</p>
+      </label>
+    )
+  }
 
   return (
     <div className="space-y-6">
@@ -163,6 +173,11 @@ export function GeneralSection({ draft, setDraft }: Props) {
           "ingestConcurrency",
           "settings.sections.general.ingestConcurrency",
           "settings.sections.general.ingestConcurrencyDescription",
+        )}
+        {concurrencyInput(
+          "reviewRebuildConcurrency",
+          "settings.sections.general.reviewRebuildConcurrency",
+          "settings.sections.general.reviewRebuildConcurrencyDescription",
         )}
       </div>
     </div>

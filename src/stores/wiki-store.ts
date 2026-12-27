@@ -10,6 +10,7 @@ import { DEFAULT_GRAPH_FILTERS, type GraphFilterState } from "@/lib/graph-filter
 import {
   DEFAULT_INGEST_CONCURRENCY,
   DEFAULT_PARSING_CONCURRENCY,
+  DEFAULT_REVIEW_REBUILD_CONCURRENCY,
 } from "@/lib/concurrency-defaults"
 import type { OutputLanguage } from "@/lib/output-language-options"
 
@@ -300,6 +301,11 @@ export interface GeneralConfig {
    * lowering it never interrupts in-flight runs.
    */
   ingestConcurrency: number
+  /**
+   * Concurrency of LLM review calls inside a review-rebuild task. Clamped to
+   * 1–8; the worker reads the latest persisted value when a task starts.
+   */
+  reviewRebuildConcurrency: number
 }
 
 interface SourceWatchConfig {
@@ -839,6 +845,7 @@ export const useWikiStore = create<WikiState>((set) => ({
     closeBehavior: "minimize",
     parsingConcurrency: DEFAULT_PARSING_CONCURRENCY,
     ingestConcurrency: DEFAULT_INGEST_CONCURRENCY,
+    reviewRebuildConcurrency: DEFAULT_REVIEW_REBUILD_CONCURRENCY,
   },
 
   graphUiState: createDefaultGraphUiState(),

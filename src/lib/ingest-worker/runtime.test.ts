@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { IngestWorkerRuntime } from "./runtime"
 import { configureWorkerClient, WorkerSessionExpired } from "./client"
-import type { QueueSnapshot } from "../ingest-queue-core"
+import type { QueueSnapshot, TaskQueueCore } from "../task-queue-core"
 import type { InboxCommandRecord, WorkerEvent } from "./protocol"
 import { cleanupIngestSource, sweepIngestReviews } from "./pipeline"
 
@@ -47,7 +47,14 @@ function harness(failPersistence = false) {
   runtimes.push(runtime)
   return {
     runtime, saved, events, execute, postJson, requestJson,
-    enqueue() { records.push({ commandId: "once", idempotencyKey: "once", ts: 1, command: { type: "enqueue", tasks: [{ sourcePath: "raw/sources/test.txt" }] } }) },
+    enqueue() {
+      records.push({
+        commandId: "once",
+        idempotencyKey: "once",
+        ts: 1,
+        command: { type: "enqueue", tasks: [{ kind: "ingest", payload: { sourcePath: "raw/sources/test.txt", folderContext: "" } }] },
+      })
+    },
     stopAtServer() { shutdown = true },
   }
 }
@@ -63,7 +70,7 @@ describe("ingest worker lifecycle", () => {
     expect(sweepIngestReviews).toHaveBeenCalledWith(
       expect.objectContaining({ project: expect.objectContaining({ id: "a" }) }), expect.any(AbortSignal), expect.any(Function),
     )
-    const core = (h.runtime as unknown as { projects: Map<string, { core: import("../ingest-queue-core").IngestQueueCore }> }).projects.get("a")!.core
+    const core = (h.runtime as unknown as { projects: Map<string, { core: TaskQueueCore }> }).projects.get("a")!.core
     const taskId = core.snapshot().tasks[0].id
     await core.applyCommand({ commandId: "rerun", idempotencyKey: "rerun", ts: 2, command: { type: "reingest", taskId } })
     expect(cleanupIngestSource).toHaveBeenCalledWith(

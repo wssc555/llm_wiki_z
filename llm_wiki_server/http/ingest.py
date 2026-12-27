@@ -41,15 +41,16 @@ def _validate_command(command: dict[str, Any]) -> None:
     kind = command.get("type")
     if not isinstance(kind, str):
         raise ApiError(400, "Invalid ingest command or payload")
-    empty_commands = {"cancelAll", "retryAllFailed", "clearCompleted", "pause", "resume"}
+    empty_commands = {"cancelAll", "retryAllFailed", "clearCompleted", "clearHeld", "pause", "resume"}
     if kind in empty_commands:
         return
     if kind == "enqueue":
         tasks = command.get("tasks")
         if isinstance(tasks, list) and all(
-            isinstance(task, dict) and isinstance(task.get("sourcePath"), str)
-            and task["sourcePath"].strip()
-            and (task.get("folderContext") is None or isinstance(task["folderContext"], str))
+            isinstance(task, dict)
+            and task.get("kind") in {"ingest", "review-rebuild", "dedup-merge"}
+            and isinstance(task.get("payload"), dict)
+            and (task.get("id") is None or isinstance(task.get("id"), str))
             for task in tasks
         ):
             return

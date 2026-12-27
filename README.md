@@ -25,6 +25,16 @@
 
 ## Project Changes
 
+**2026.12.27**
+
+- **Batch review rebuild** — the pending-review page rebuilds only the selected items as a background queue task with progress, cancel and a result summary.
+- **One-click rebuild removed** — the header "Rebuild all" action and its in-page abort state are gone in favor of the selection toolbar action.
+- **Generalized task queue** — the queue engine now runs ingest, review-rebuild and dedup-merge tasks through one persisted, kind-aware queue.
+- **Dedup merge migration** — duplicate merges move from the browser-local queue to the background worker, keeping restored backlogs held until resumed.
+- **Review rebuild concurrency setting** — Settings → General adds a 1–8 concurrency knob (default 3) for the LLM checks inside one rebuild task.
+- **Rebuild write-path guard** — browser auto-save of the review list is suspended while a rebuild runs and the disk state is reloaded afterwards, so stale lists cannot overwrite the worker's results.
+- **Usage log trend presets** — the trend chart gains 24h/3d/7d presets plus validated custom ranges with auto-fitted buckets aligned to the range start.
+
 **2026.12.26**
 
 - **File-sync watcher crash fix** — the watchdog event handler referenced `EVENT_TYPE_DELETED` without importing it, so every directory delete/move killed the watcher dispatch thread (six crashes in a 26h run). File watching then fell back to full rescans every 10s until the next `/file-sync/start`; the constant is now imported and directory events are handled correctly.
