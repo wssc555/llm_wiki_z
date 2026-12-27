@@ -340,12 +340,17 @@ class UsageStore:
         bucket_ms: int,
         start_ms: int,
         end_ms: int,
+        bucket_origin_ms: int | None = None,
         source: str | None = None,
         provider: str | None = None,
         model: str | None = None,
         status: str | None = None,
     ) -> list[dict[str, int]]:
-        """Completion-time token/request buckets aligned to epoch multiples."""
+        """Completion-time token/request buckets.
+
+        Buckets align to epoch multiples by default. When ``bucket_origin_ms``
+        is provided it must equal ``start_ms`` and buckets start at that point.
+        """
         bucket = int(bucket_ms)
         start = int(start_ms)
         end = int(end_ms)
@@ -355,9 +360,17 @@ class UsageStore:
             raise ValueError("startMs must be less than endMs")
         if end - start > MAX_TIMESERIES_RANGE_MS:
             raise ValueError("time range exceeds maximum")
-        first_bucket = (start // bucket) * bucket
-        bucket_count = ((end - 1) // bucket) * bucket
-        if (bucket_count - first_bucket) // bucket + 1 > MAX_TIMESERIES_BUCKETS:
+        origin: int | None = None
+        if bucket_origin_ms is not None:
+            origin = int(bucket_origin_ms)
+            if origin != start:
+                raise ValueError("bucketOriginMs must equal startMs")
+            first_bucket = start
+            last_bucket = start + ((end - 1 - start) // bucket) * bucket
+        else:
+            first_bucket = (start // bucket) * bucket
+            last_bucket = ((end - 1) // bucket) * bucket
+        if (last_bucket - first_bucket) // bucket + 1 > MAX_TIMESERIES_BUCKETS:
             raise ValueError("too many buckets")
         clauses = ["ended_at_ms IS NOT NULL", "ended_at_ms >= ?", "ended_at_ms < ?"]
         params: list[Any] = [start, end]
@@ -367,15 +380,31 @@ class UsageStore:
         clauses.extend(filter_clauses)
         params.extend(filter_params)
         token_expr = "(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))"
-        sql = (
-            "SELECT ended_at_ms - (ended_at_ms % ?) AS bucket_start, COUNT(*), "
-            "COALESCE(SUM(" + token_expr + "), 0) "
-            "FROM llm_usage_logs WHERE " + " AND ".join(clauses) +
-            " GROUP BY bucket_start ORDER BY bucket_start"
-        )
+        if origin is not None:
+            sql = (
+                "SELECT ((ended_at_ms - ?) / ?) AS bucket_index, COUNT(*), "
+                "COALESCE(SUM(" + token_expr + "), 0) "
+                "FROM llm_usage_logs WHERE " + " AND ".join(clauses) +
+                " GROUP BY bucket_index ORDER BY bucket_index"
+            )
+            query_params: list[Any] = [start, bucket, *params]
+        else:
+            sql = (
+                "SELECT ended_at_ms - (ended_at_ms % ?) AS bucket_start, COUNT(*), "
+                "COALESCE(SUM(" + token_expr + "), 0) "
+                "FROM llm_usage_logs WHERE " + " AND ".join(clauses) +
+                " GROUP BY bucket_start ORDER BY bucket_start"
+            )
+            query_params = [bucket, *params]
         with self._lock:
-            rows = self._conn.execute(sql, [bucket, *params]).fetchall()
-        counts = {int(row[0]): (int(row[1] or 0), int(row[2] or 0)) for row in rows}
+            rows = self._conn.execute(sql, query_params).fetchall()
+        if origin is not None:
+            counts = {
+                first_bucket + int(row[0]) * bucket: (int(row[1] or 0), int(row[2] or 0))
+                for row in rows
+            }
+        else:
+            counts = {int(row[0]): (int(row[1] or 0), int(row[2] or 0)) for row in rows}
         buckets: list[dict[str, int]] = []
         cursor = first_bucket
         while cursor < end:

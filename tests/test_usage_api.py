@@ -201,9 +201,106 @@ def test_usage_api_list_detail_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
             headers=_auth(settings),
         ).status_code == 200
 
+        # Explicit bucketOriginMs anchors preset ranges at the request start.
+        origin = base - 7_123  # deliberately not aligned to any preset bucket
+        presets = (
+            (24 * 3_600_000, 7_200_000, 12),
+            (72 * 3_600_000, 86_400_000, 3),
+            (168 * 3_600_000, 86_400_000, 7),
+        )
+        for span_ms, bucket_ms, expected_buckets in presets:
+            r = client.get(
+                "/api/v1/usage/timeseries",
+                params={
+                    "bucketMs": bucket_ms,
+                    "startMs": origin,
+                    "endMs": origin + span_ms,
+                    "bucketOriginMs": origin,
+                },
+                headers=_auth(settings),
+            )
+            assert r.status_code == 200
+            origin_buckets = r.json()["buckets"]
+            assert len(origin_buckets) == expected_buckets
+            assert [bucket["bucketStart"] for bucket in origin_buckets] == [
+                origin + index * bucket_ms for index in range(expected_buckets)
+            ]
+        r = client.get(
+            "/api/v1/usage/timeseries",
+            params={
+                "bucketMs": 7_200_000,
+                "startMs": origin,
+                "endMs": origin + 24 * 3_600_000,
+            },
+            headers=_auth(settings),
+        )
+        assert r.status_code == 200
+        epoch_buckets = r.json()["buckets"]
+        assert len(epoch_buckets) in (12, 13)
+        assert all(
+            bucket["bucketStart"] % 7_200_000 == 0 for bucket in epoch_buckets
+        )
+        assert client.get(
+            "/api/v1/usage/timeseries",
+            params={
+                "bucketMs": 60_000,
+                "startMs": base,
+                "endMs": base + 120_000,
+                "bucketOriginMs": base + 1,
+            },
+            headers=_auth(settings),
+        ).status_code == 400
+        assert client.get(
+            "/api/v1/usage/timeseries",
+            params={
+                "bucketMs": 1_000,
+                "startMs": base,
+                "endMs": base + 2_001_000,
+                "bucketOriginMs": base,
+            },
+            headers=_auth(settings),
+        ).status_code == 400
+        # Zero is a valid origin (no truthiness confusion).
+        r = client.get(
+            "/api/v1/usage/timeseries",
+            params={
+                "bucketMs": 1_000,
+                "startMs": 0,
+                "endMs": 2_000,
+                "bucketOriginMs": 0,
+            },
+            headers=_auth(settings),
+        )
+        assert r.status_code == 200
+        assert [bucket["bucketStart"] for bucket in r.json()["buckets"]] == [0, 1_000]
+
         # Invalid detail id still returns JSON envelope (no Starlette 422).
         r = client.get("/api/v1/usage/metrics", params={"x": 1}, headers=_auth(settings))
         assert r.status_code == 200
+    finally:
+        usage.reset_usage()
+
+
+def test_usage_api_timeseries_origin_without_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, settings, _ = _make_client(monkeypatch)
+    try:
+        start = 1_800_000_001_234
+        r = client.get(
+            "/api/v1/usage/timeseries",
+            params={
+                "bucketMs": 7_200_000,
+                "startMs": start,
+                "endMs": start + 24 * 3_600_000,
+                "bucketOriginMs": start,
+            },
+            headers=_auth(settings),
+        )
+        assert r.status_code == 200
+        buckets = r.json()["buckets"]
+        assert [bucket["bucketStart"] for bucket in buckets] == [
+            start + index * 7_200_000 for index in range(12)
+        ]
+        assert all(bucket["requests"] == 0 and bucket["tokens"] == 0 for bucket in buckets)
     finally:
         usage.reset_usage()
 

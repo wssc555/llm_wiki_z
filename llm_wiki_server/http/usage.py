@@ -63,15 +63,26 @@ def _validate_filters(params: dict[str, str]) -> tuple[str | None, str | None, s
     return source, provider, model, status
 
 
-def _validate_timeseries_window(bucket_ms: int, start_ms: int, end_ms: int) -> None:
+def _validate_timeseries_window(
+    bucket_ms: int,
+    start_ms: int,
+    end_ms: int,
+    bucket_origin_ms: int | None = None,
+) -> None:
     if bucket_ms <= 0:
         raise ApiError(400, "bucketMs must be a positive integer")
     if start_ms >= end_ms:
         raise ApiError(400, "startMs must be less than endMs")
+    if bucket_origin_ms is not None and bucket_origin_ms != start_ms:
+        raise ApiError(400, "bucketOriginMs must equal startMs")
     if end_ms - start_ms > MAX_TIMESERIES_RANGE_MS:
         raise ApiError(400, "Time range exceeds maximum")
-    first_bucket = (start_ms // bucket_ms) * bucket_ms
-    last_bucket = ((end_ms - 1) // bucket_ms) * bucket_ms
+    if bucket_origin_ms is not None:
+        first_bucket = start_ms
+        last_bucket = start_ms + ((end_ms - 1 - start_ms) // bucket_ms) * bucket_ms
+    else:
+        first_bucket = (start_ms // bucket_ms) * bucket_ms
+        last_bucket = ((end_ms - 1) // bucket_ms) * bucket_ms
     if (last_bucket - first_bucket) // bucket_ms + 1 > MAX_TIMESERIES_BUCKETS:
         raise ApiError(400, "Too many time buckets")
 
@@ -160,14 +171,19 @@ async def get_usage_timeseries(request: Request) -> JSONResponse:
     bucket_ms = _int_query(params, "bucketMs")
     start_ms = _int_query(params, "startMs")
     end_ms = _int_query(params, "endMs")
+    bucket_origin_ms = _int_query(params, "bucketOriginMs")
     if bucket_ms is None or start_ms is None or end_ms is None:
         raise ApiError(400, "bucketMs, startMs and endMs are required")
-    _validate_timeseries_window(bucket_ms, start_ms, end_ms)
+    _validate_timeseries_window(bucket_ms, start_ms, end_ms, bucket_origin_ms)
     source, provider, model, status = _validate_filters(params)
     store = get_store()
     if store is None:
         buckets: list[dict[str, int]] = []
-        cursor = (start_ms // bucket_ms) * bucket_ms
+        cursor = (
+            start_ms
+            if bucket_origin_ms is not None
+            else (start_ms // bucket_ms) * bucket_ms
+        )
         while cursor < end_ms:
             buckets.append({"bucketStart": cursor, "requests": 0, "tokens": 0})
             cursor += bucket_ms
@@ -178,6 +194,7 @@ async def get_usage_timeseries(request: Request) -> JSONResponse:
                     bucket_ms=bucket_ms,
                     start_ms=start_ms,
                     end_ms=end_ms,
+                    bucket_origin_ms=bucket_origin_ms,
                     source=source,
                     provider=provider,
                     model=model,

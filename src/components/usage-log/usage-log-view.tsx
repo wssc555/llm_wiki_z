@@ -15,12 +15,19 @@ import {
 import { requestJson } from "@/lib/transport/http"
 import { apiPath } from "@/lib/transport/runtime"
 import {
+  crossesLocalYear,
+  customTrendBucketMs,
   formatDurationCell,
   formatLocalTime,
   formatMetricNumber,
   formatTokens,
+  formatTrendTick,
   localDayEndMs,
   localDayStartMs,
+  parseLocalDateTimeInput,
+  trendTickIndices,
+  validateTrendRangeInput,
+  type TrendRangeErrorReason,
   type UsageLogSummary,
   type UsageLogsResponse,
   type UsageMetrics,
@@ -30,11 +37,34 @@ import { UsageLogDetail } from "./usage-log-detail"
 
 const PAGE_SIZE = 50
 const ALL = "all"
+const HOUR_MS = 3_600_000
+const DAY_MS = 24 * HOUR_MS
 const WINDOW_OPTIONS = [
   { value: 60_000, labelKey: "usageLog.window1m" },
   { value: 300_000, labelKey: "usageLog.window5m" },
   { value: 3_600_000, labelKey: "usageLog.window1h" },
 ] as const
+
+type TrendRange = "24h" | "3d" | "7d" | "custom"
+
+const TREND_RANGE_OPTIONS = [
+  { value: "24h", labelKey: "usageLog.trend24h", rangeMs: 24 * HOUR_MS, bucketMs: 2 * HOUR_MS },
+  { value: "3d", labelKey: "usageLog.trend3d", rangeMs: 72 * HOUR_MS, bucketMs: DAY_MS },
+  { value: "7d", labelKey: "usageLog.trend7d", rangeMs: 168 * HOUR_MS, bucketMs: DAY_MS },
+] as const
+
+// A custom range with hour-scale buckets is thinned to this many "MM-DD HH:mm"
+// labels: the 666-unit plot fits at most ~11 of them (~58 units each) without
+// overlap. Day-scale "MM-DD" labels are narrow enough that 16 still fit.
+const TREND_MAX_DATETIME_TICKS = 11
+
+const TREND_RANGE_ERROR_KEYS: Record<TrendRangeErrorReason, string> = {
+  required: "usageLog.trendRangeRequired",
+  invalidDate: "usageLog.trendDateInvalid",
+  order: "usageLog.trendRangeInvalid",
+  tooLong: "usageLog.trendRangeTooLong",
+  tooManyBuckets: "usageLog.trendRangeTooManyBuckets",
+}
 
 interface SelectOption {
   value: string
@@ -83,6 +113,12 @@ export function UsageLogView() {
   const [reloadTick, setReloadTick] = useState(0)
   const [windowMs, setWindowMs] = useState<number>(60_000)
   const [trendTick, setTrendTick] = useState(0)
+  const [trendRange, setTrendRange] = useState<TrendRange>("24h")
+  const [trendStartDraft, setTrendStartDraft] = useState("")
+  const [trendEndDraft, setTrendEndDraft] = useState("")
+  const [trendStartApplied, setTrendStartApplied] = useState("")
+  const [trendEndApplied, setTrendEndApplied] = useState("")
+  const [trendRangeError, setTrendRangeError] = useState<string | null>(null)
   const [timeseries, setTimeseries] = useState<UsageTimeseriesResponse | null>(null)
   const [trendLoading, setTrendLoading] = useState(false)
   const [trendError, setTrendError] = useState<string | null>(null)
@@ -111,30 +147,36 @@ export function UsageLogView() {
     }
   }, [reloadTick, windowMs])
 
-  // Trend uses the same source/provider/model/status filters and the same
-  // date bounds as the list. Without explicit date bounds it falls back to
-  // the selected rolling window ending now; with an end date only, the
-  // window ends at that day's end instead of silently showing all-zero
-  // buckets for a range outside the rolling window.
+  // The trend chart owns its time range (independent from the list's day
+  // filters): preset ranges slide with the current time, while a custom range
+  // only changes when the user applies new bounds. Every request anchors
+  // buckets at the range start via bucketOriginMs so preset ranges keep a
+  // fixed bucket count regardless of the wall clock.
   useEffect(() => {
     const requestId = ++trendRequest.current
-    const now = Date.now()
-    const dayStart = localDayStartMs(startDate)
-    const dayEnd = localDayEndMs(endDate)
-    // Derive the end first, then anchor the start to it: an endDate-only
-    // filter with today/future bounds would otherwise invert the range.
-    const rangeEnd = dayStart !== null || dayEnd !== null ? Math.min(dayEnd ?? now, now) : now
-    const rangeStart = dayStart ?? rangeEnd - windowMs
-    if (rangeStart >= rangeEnd) {
-      setTimeseries(null)
-      setTrendError(null)
-      setTrendLoading(false)
-      return
+    let rangeStart: number
+    let rangeEnd: number
+    let bucketMs: number
+    if (trendRange === "custom") {
+      const appliedStart = parseLocalDateTimeInput(trendStartApplied)
+      const appliedEnd = parseLocalDateTimeInput(trendEndApplied)
+      if (appliedStart === null || appliedEnd === null || appliedStart >= appliedEnd) {
+        setTimeseries(null)
+        setTrendError(null)
+        setTrendLoading(false)
+        return
+      }
+      rangeStart = appliedStart
+      rangeEnd = appliedEnd
+      bucketMs = customTrendBucketMs(rangeEnd - rangeStart)
+    } else {
+      const preset =
+        TREND_RANGE_OPTIONS.find((option) => option.value === trendRange) ??
+        TREND_RANGE_OPTIONS[0]
+      rangeEnd = Date.now()
+      rangeStart = rangeEnd - preset.rangeMs
+      bucketMs = preset.bucketMs
     }
-    // Mirror the server's range cap so a very old start date fails here
-    // instead of producing a persistent 400 in the chart.
-    const span = Math.min(rangeEnd - rangeStart, 366 * 24 * 60 * 60 * 1000)
-    const bucketMs = Math.max(1000, Math.ceil(span / 12))
     setTrendLoading(true)
     setTrendError(null)
     let cancelled = false
@@ -143,6 +185,7 @@ export function UsageLogView() {
         bucketMs,
         startMs: rangeStart,
         endMs: rangeEnd,
+        bucketOriginMs: rangeStart,
         source: source === ALL ? undefined : source,
         provider: provider === ALL ? undefined : provider,
         model: model === ALL ? undefined : model,
@@ -161,16 +204,26 @@ export function UsageLogView() {
         if (!cancelled && requestId === trendRequest.current) setTrendLoading(false)
       })
     return () => { cancelled = true }
-  }, [windowMs, startDate, endDate, source, provider, model, status, reloadTick, trendTick])
+  }, [
+    trendRange,
+    trendStartApplied,
+    trendEndApplied,
+    source,
+    provider,
+    model,
+    status,
+    reloadTick,
+    trendTick,
+  ])
 
-  // Keep the rolling trend window sliding with the metrics poll so a view
-  // left open does not show a stale end time. A fixed date range never
-  // moves, so it must not refetch every 10 seconds.
+  // Preset ranges slide with the metrics poll so a view left open does not
+  // show stale data. A custom range stays fixed, so it must not refetch every
+  // 10 seconds (manual refresh still refetches the applied window).
   useEffect(() => {
-    if (localDayStartMs(startDate) !== null || localDayEndMs(endDate) !== null) return
+    if (trendRange === "custom") return
     const timer = window.setInterval(() => setTrendTick((value) => value + 1), 10_000)
     return () => window.clearInterval(timer)
-  }, [startDate, endDate])
+  }, [trendRange])
 
   const loadLogs = useCallback(async () => {
     setLoading(true)
@@ -259,6 +312,33 @@ export function UsageLogView() {
     setter(value)
   }
 
+  const handleTrendRangeChange = (range: TrendRange) => {
+    setTrendRange(range)
+    setTrendRangeError(null)
+  }
+
+  const handleTrendStartDraftChange = (value: string) => {
+    setTrendStartDraft(value)
+    setTrendRangeError(null)
+  }
+
+  const handleTrendEndDraftChange = (value: string) => {
+    setTrendEndDraft(value)
+    setTrendRangeError(null)
+  }
+
+  const handleTrendApply = () => {
+    const result = validateTrendRangeInput(trendStartDraft, trendEndDraft)
+    if (!result.ok) {
+      setTrendRangeError(t(TREND_RANGE_ERROR_KEYS[result.reason]))
+      return
+    }
+    setTrendRangeError(null)
+    setTrendStartApplied(trendStartDraft.trim())
+    setTrendEndApplied(trendEndDraft.trim())
+    setTrendRange("custom")
+  }
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       <header className="flex items-center justify-between gap-3 border-b px-6 py-4">
@@ -318,6 +398,14 @@ export function UsageLogView() {
           data={timeseries}
           loading={trendLoading}
           error={trendError}
+          trendRange={trendRange}
+          startDraft={trendStartDraft}
+          endDraft={trendEndDraft}
+          rangeError={trendRangeError}
+          onRangeChange={handleTrendRangeChange}
+          onStartDraftChange={handleTrendStartDraftChange}
+          onEndDraftChange={handleTrendEndDraftChange}
+          onApply={handleTrendApply}
         />
 
         {metrics && metrics.droppedCount > 0 && (
@@ -503,10 +591,26 @@ function UsageTrendChart({
   data,
   loading,
   error,
+  trendRange,
+  startDraft,
+  endDraft,
+  rangeError,
+  onRangeChange,
+  onStartDraftChange,
+  onEndDraftChange,
+  onApply,
 }: {
   data: UsageTimeseriesResponse | null
   loading: boolean
   error: string | null
+  trendRange: TrendRange
+  startDraft: string
+  endDraft: string
+  rangeError: string | null
+  onRangeChange: (range: TrendRange) => void
+  onStartDraftChange: (value: string) => void
+  onEndDraftChange: (value: string) => void
+  onApply: () => void
 }) {
   const { t } = useTranslation()
   const buckets = data?.buckets ?? []
@@ -525,31 +629,75 @@ function UsageTrendChart({
     const y = baseline - (bucket.requests / maxRequests) * plotHeight
     return `${x.toFixed(1)},${y.toFixed(1)}`
   }).join(" ")
-  const formatBucketTime = (ms: number) => {
-    const date = new Date(ms)
-    if (data && data.endMs - data.startMs > 24 * 60 * 60 * 1000) {
-      return date.toLocaleDateString()
-    }
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-  }
+  // Hour-scale buckets show date + time; day-scale buckets show the date.
+  const tickMode = data && data.bucketMs < DAY_MS ? "datetime" : "date"
+  // Custom ranges crossing a year include the year in ticks and the summary.
+  const includeYear =
+    trendRange === "custom" && data !== null && crossesLocalYear(data.startMs, data.endMs)
   const rangeLabel = data
-    ? `${formatBucketTime(data.startMs)} – ${formatBucketTime(data.endMs)}`
+    ? `${formatTrendTick(data.startMs, tickMode, includeYear)} – ${formatTrendTick(data.endMs, tickMode, includeYear)}`
     : ""
+  // Preset ranges label every bucket (A2/A3). Custom ranges thin labels so
+  // wide "MM-DD HH:mm" text never overlaps; day-scale labels keep 16.
+  const maxTickLabels =
+    trendRange === "custom" && tickMode === "datetime" ? TREND_MAX_DATETIME_TICKS : buckets.length
+  const tickIndices = trendTickIndices(buckets.length, maxTickLabels)
+  const rangeInputClass =
+    "h-8 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
 
   return (
     <div className="rounded-lg border bg-background px-4 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs font-medium">{t("usageLog.trendTitle")}</div>
-        <div className="flex items-center gap-3 text-[10px] text-muted-foreground">
-          <span>{rangeLabel}</span>
-          <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2 w-3 rounded-sm bg-primary/40" />
-            {t("usageLog.tokensLegend")}
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-0.5 w-3 bg-amber-500" />
-            {t("usageLog.requestsLegend")}
-          </span>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="text-xs font-medium">{t("usageLog.trendTitle")}</div>
+          <div className="flex items-center gap-1" role="group">
+            {TREND_RANGE_OPTIONS.map((option) => {
+              const active = trendRange === option.value
+              return (
+                <Button
+                  key={option.value}
+                  size="sm"
+                  variant={active ? "default" : "outline"}
+                  aria-pressed={active}
+                  onClick={() => onRangeChange(option.value)}
+                >
+                  {t(option.labelKey)}
+                </Button>
+              )
+            })}
+          </div>
+        </div>
+        <div className="flex flex-col items-end gap-1">
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+              {t("usageLog.trendStart")}
+              <input
+                type="datetime-local"
+                step={60}
+                value={startDraft}
+                onChange={(event) => onStartDraftChange(event.target.value)}
+                className={rangeInputClass}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+              {t("usageLog.trendEnd")}
+              <input
+                type="datetime-local"
+                step={60}
+                value={endDraft}
+                onChange={(event) => onEndDraftChange(event.target.value)}
+                className={rangeInputClass}
+              />
+            </label>
+            <Button variant="outline" size="sm" className="h-8" onClick={onApply}>
+              {t("usageLog.trendApply")}
+            </Button>
+          </div>
+          {rangeError && (
+            <div role="alert" className="text-[11px] text-red-600">
+              {rangeError}
+            </div>
+          )}
         </div>
       </div>
       {error ? (
@@ -602,7 +750,7 @@ function UsageTrendChart({
                   rx="1"
                 >
                   <title>
-                    {`${formatBucketTime(bucket.bucketStart)} · ${bucket.tokens} ${t("usageLog.tokensLegend")} · ${bucket.requests} ${t("usageLog.requestsLegend")}`}
+                    {`${formatTrendTick(bucket.bucketStart, tickMode, includeYear)} · ${bucket.tokens} ${t("usageLog.tokensLegend")} · ${bucket.requests} ${t("usageLog.requestsLegend")}`}
                   </title>
                 </rect>
               )
@@ -631,23 +779,33 @@ function UsageTrendChart({
           >
             0
           </text>
-          <text
-            x={padding.left}
-            y={height - 6}
-            className="fill-muted-foreground text-[9px]"
-          >
-            {formatBucketTime(data!.startMs)}
-          </text>
-          <text
-            x={width - padding.right}
-            y={height - 6}
-            textAnchor="end"
-            className="fill-muted-foreground text-[9px]"
-          >
-            {formatBucketTime(data!.endMs)}
-          </text>
+          {tickIndices.map((index) => {
+            const bucket = buckets[index]
+            return (
+              <text
+                key={bucket.bucketStart}
+                x={padding.left + slotWidth * (index + 0.5)}
+                y={height - 6}
+                textAnchor="middle"
+                className="fill-muted-foreground text-[9px]"
+              >
+                {formatTrendTick(bucket.bucketStart, tickMode, includeYear)}
+              </text>
+            )
+          })}
         </svg>
       )}
+      <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-muted-foreground">
+        <span>{rangeLabel}</span>
+        <span className="inline-flex items-center gap-1">
+          <span className="inline-block h-2 w-3 rounded-sm bg-primary/40" />
+          {t("usageLog.tokensLegend")}
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span className="inline-block h-0.5 w-3 bg-amber-500" />
+          {t("usageLog.requestsLegend")}
+        </span>
+      </div>
     </div>
   )
 }

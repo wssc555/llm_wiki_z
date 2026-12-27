@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
 from llm_wiki_server.usage.recorder import iso_from_ms
 from llm_wiki_server.usage.schema import UsageStore
 
@@ -186,6 +187,64 @@ def test_completion_time_backfill_and_timeseries(tmp_path: Path) -> None:
     )
     assert filtered[0]["requests"] == 0 and filtered[0]["tokens"] == 0
     assert filtered[1]["requests"] == 1 and filtered[1]["tokens"] == 20
+    store.close()
+
+
+def test_timeseries_bucket_origin_and_epoch_alignment(tmp_path: Path) -> None:
+    store = UsageStore(tmp_path / "usage.sqlite3")
+    base = 1_800_000_001_234  # deliberately not aligned to the bucket size
+    store.insert_many([
+        _row(base, duration_ms=1_000, input_tokens=10, output_tokens=0),
+        _row(base + 60_000, duration_ms=1_000, input_tokens=20, output_tokens=0),
+        _row(base + 90_000, duration_ms=1_000, input_tokens=30, output_tokens=0),
+    ])
+
+    origin_buckets = store.query_timeseries(
+        bucket_ms=60_000,
+        start_ms=base,
+        end_ms=base + 120_000,
+        bucket_origin_ms=base,
+    )
+    assert [bucket["bucketStart"] for bucket in origin_buckets] == [base, base + 60_000]
+    assert [bucket["requests"] for bucket in origin_buckets] == [1, 2]
+    assert [bucket["tokens"] for bucket in origin_buckets] == [10, 50]
+
+    # Omitting the origin preserves the legacy epoch-aligned buckets.
+    epoch_buckets = store.query_timeseries(
+        bucket_ms=60_000,
+        start_ms=base,
+        end_ms=base + 120_000,
+    )
+    assert len(epoch_buckets) == 3
+    assert all(
+        bucket["bucketStart"] % 60_000 == 0 for bucket in epoch_buckets
+    )
+    assert sum(bucket["requests"] for bucket in epoch_buckets) == 3
+
+    # The origin must equal start_ms and respects the bucket cap.
+    with pytest.raises(ValueError):
+        store.query_timeseries(
+            bucket_ms=60_000,
+            start_ms=base,
+            end_ms=base + 120_000,
+            bucket_origin_ms=base + 1,
+        )
+    with pytest.raises(ValueError):
+        store.query_timeseries(
+            bucket_ms=1_000,
+            start_ms=base,
+            end_ms=base + 2_001_000,
+            bucket_origin_ms=base,
+        )
+
+    # Zero is a valid origin (no truthiness confusion).
+    zero_buckets = store.query_timeseries(
+        bucket_ms=1_000,
+        start_ms=0,
+        end_ms=2_000,
+        bucket_origin_ms=0,
+    )
+    assert [bucket["bucketStart"] for bucket in zero_buckets] == [0, 1_000]
     store.close()
 
 
